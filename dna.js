@@ -1,7 +1,7 @@
 /**
- * 档案库 · 由 st-chatu8 的 index.js 加载
- * 角色 DNA 2.9.33，原作者 moran99123。
- * 2026-11-26 Codex：适配智绘姬 3.2.3 的模块入口、ToolCall 和 Vertex，分批读取同人资料包。
+ * 档案库 · 角色 DNA 3.0（原作者 moran99123 / 漠漠君）
+ * 上游 momojun2002/st-chatu8-dna@7930a22910bb4070987c91a8c9d4f2769723d036
+ * 2026-12-02 Codex：适配智绘姬 3.2.4 的模块入口、楼层操作和融合版更新。
  * ---------------------------------------------------------------
  * 本文件是原扩展的构建产物（原 st-chatu8-dna/index.js）。
  * 字段规则已经内联在下方，不需要再跑构建脚本。
@@ -69,6 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
+const DNA_VERSION = '3.0';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -131,11 +132,13 @@ const DEFAULTS = {
        不写回智绘姬的 current_llm_profile，两边各选各的。 */
     llmProfile: '',            // 档案库（自动记录）用哪份 LLM 配置
     llmProfileGen: '',         // 手动生成用哪份 LLM 配置（和档案库分开选）
+    profileOverrides: {},    // 按智绘姬 LLM 配置名保存档案库自己的设置
     /* 手动生成：勾世界书条目 + 勾角色 → 生成 DNA */
     genSource: 'st',           // st = 酒馆世界书（书 + 条目）；chatu8 = 智绘姬世界书（条目列表）
     genBook: '',               // 选中的酒馆世界书名
     genBookFollowCard: true,   // 进入角色卡时把世界书自动切到这张卡的主世界书（手动选书会关掉它）
     genEntries: [],            // 勾选的条目：st 存 '书::uid'，chatu8 存条目名
+    worldBookOverrides: {},  // 档案库保存的智绘姬世界书条目副本
     genChars: [],              // 勾选的智绘姬「角色管理」角色预设名
     genOutfits: [],            // 勾选的智绘姬「服装」服装预设名
     dnaTemplate: '',           // 当前用的档案模板名（'' = 内置默认模板）
@@ -161,6 +164,7 @@ const DEFAULTS = {
     seedRanobePresetVer: '',
     llmProfileRanobe: '',      // 同人库用哪份 LLM 配置（空 = 跟着手动生成）
     ipTagMigrated: false,      // 档案字段「ip」改名「同人标签」的旧数据迁移只做一次
+    fusionDnaRemoteVersion: '', // 本融合版仓库发布的档案库版本
 };
 
 /* 这几块默认收起（第一次进来看到的是收起状态）；没列在这里的块默认展开。
@@ -239,6 +243,9 @@ function loadSettings() {
     /* 老版本遗留字段，直接丢掉 */
     for (const k of LEGACY_KEYS) delete out[k];
     if (!out.records || typeof out.records !== 'object' || Array.isArray(out.records)) out.records = {};
+    for (const key of ['profileOverrides', 'worldBookOverrides']) {
+        if (!out[key] || typeof out[key] !== 'object' || Array.isArray(out[key])) out[key] = {};
+    }
     delete out.sendTargets;      // 发送范围设置已删掉（现在所有请求类型都发）
     if (!out.fieldLocks || typeof out.fieldLocks !== 'object' || Array.isArray(out.fieldLocks)) out.fieldLocks = {};
     if (!out.sendFields || typeof out.sendFields !== 'object' || Array.isArray(out.sendFields)) out.sendFields = {};
@@ -1455,10 +1462,10 @@ function snapshotChatu8RegexUI() {
 }
 
 function restoreChatu8RegexUI(scene) {
+    /* 独立版降级为弱操作：找不到对应 DOM / 字段时静默跳过，绝不阻断正则主流程 */
     if (!scene) return;
     try {
-        const ch = extension_settings[CHATU8];
-        if (ch && scene.log !== undefined) ch.log = scene.log;
+        /* 不写智绘姬的 ch.log：只还原 DOM 上的输入框内容 */
         const orig = document.querySelector('#ch-regex-test-original-text');
         if (orig && scene.orig !== undefined) orig.value = scene.orig;
         const res = document.querySelector('#ch-regex-test-result-text');
@@ -2186,21 +2193,11 @@ function pickPresetsFromFile(data) {
 }
 
 /* 导入时顺手登记到智绘姬「LLM」页签的上下文预设列表，那边也能直接选到 */
+/* 独立版只读智绘姬：三套上下文预设完全由档案库自己维护，
+   不再往智绘姬的 test_context_profiles 里同步登记（那会污染它的测试区）。
+   要拿到智绘姬那边用，走「导出」按钮导 JSON 再手动导入。 */
 function mirrorToChatu8(names, scope) {
-    if (scope === 'gen' || scope === 'ranobe') return false;   // 手动生成 / 同人库那两套是 DNA 专用，不登记到智绘姬，免得互相覆盖
-    try {
-        const ch = extension_settings[CHATU8];
-        if (!ch) return false;
-        if (!ch.test_context_profiles || typeof ch.test_context_profiles !== 'object') ch.test_context_profiles = {};
-        for (const n of names) {
-            const src = presetBag(scope)[n];
-            if (src) ch.test_context_profiles[n] = { entries: JSON.parse(JSON.stringify(src.entries)) };
-        }
-        saveSettingsDebounced();
-        return true;
-    } catch (e) {
-        return false;
-    }
+    return false;
 }
 
 function importPreset(ev, scope) {
@@ -2295,17 +2292,7 @@ function renamePreset(scope) {
         return;
     }
 
-    /* 智绘姬「LLM」页签里那份副本同步改名（原来那键删掉，新键写上最新内容） */
-    try {
-        const ch = extension_settings[CHATU8];
-        if (ch && ch.test_context_profiles && typeof ch.test_context_profiles === 'object') {
-            delete ch.test_context_profiles[old];
-            ch.test_context_profiles[next] = { entries: JSON.parse(JSON.stringify(S.presets[next].entries || [])) };
-            /* 智绘姬自己正选中这份的话，指针也跟着挪，不然它那边会指向一个不存在的名字 */
-            if (ch.current_test_context_profile === old) ch.current_test_context_profile = next;
-            saveSettingsDebounced();
-        }
-    } catch (e) { /* 智绘姬没就绪就算了，DNA 这边已经改好 */ }
+    /* 独立版只读：不再同步改智绘姬 test_context_profiles 里的那份副本。 */
 
     renderPresetCard(scope);
     log('预设改名：' + old + ' → ' + next);
@@ -2324,17 +2311,9 @@ function onPresetSave(scope) {
     if (!cur || !Array.isArray(cur.entries) || !cur.entries.length) { toast('这份预设里没有内容', 'error'); return; }
     const total = cur.entries.length;
     const on = cur.entries.filter((e) => e && e.enabled).length;
-    let synced = false;
-    /* 只同步档案库那份：另外两套只在本插件里用，不往智绘姬那边塞，免得撞名覆盖 */
-    if (scope === 'lib') {
-        try {
-            const ch = extension_settings[CHATU8];
-            if (ch && ch.test_context_profiles && typeof ch.test_context_profiles === 'object') {
-                ch.test_context_profiles[n] = { entries: JSON.parse(JSON.stringify(cur.entries)) };
-                synced = true;
-            }
-        } catch (e) { /* 智绘姬没就绪就算了，DNA 这边已经存好 */ }
-    }
+    /* 独立版只读：预设只存档案库自己的命名空间，不再写智绘姬 test_context_profiles。
+       需要给智绘姬用时，用「导出」成 JSON 再手动导入。 */
+    const synced = false;
     try { saveSettings(true); } catch (e) { /* 忽略 */ }
     log('已保存预设「' + n + '」（' + presetScopeLabel(scope) + '，' + on + '/' + total + ' 条启用）');
     toast('已保存「' + n + '」 · ' + on + '/' + total + ' 条启用' + (synced ? '，智绘姬那边已同步' : ''));
@@ -2940,17 +2919,8 @@ function libState(scope) {
 let RANOBE_BUILTIN = null;
 let RANOBE_LOADING = null;
 
-/* 智绘姬加载 JSZip 后才会启动档案库。 */
-function libZipCtor() {
-    const w = (typeof window !== 'undefined') ? window : null;
-    const C = w ? (w.stChatu8JSZip || w.JSZip) : null;
-    return (typeof C === 'function') ? C : null;
-}
-
-/* 重载时从分类 ZIP 中读取内置库，按文件名顺序合并分类。 */
 async function loadRanobeFromZip() {
-    const C = libZipCtor();
-    if (!C) throw new Error('JSZip 还没准备好（刷新一下页面再试）');
+    const C = await chatu8Adapters.loadJSZip();
     const url = new URL(RANOBE_ZIP_FILE, import.meta.url).toString();
     log('正在读取分类条目包…');
     const res = await fetch(url, { cache: 'no-cache' });
@@ -3596,6 +3566,10 @@ function ensurePresetEntryStyle() {
 #st-chatu8-settings #dna-tab .dna-entry-item.is-on{border-color:var(--dna-ok-line,rgba(80,200,120,.45));box-shadow:inset 3px 0 0 var(--dna-ok-line,rgba(80,200,120,.55))}
 #st-chatu8-settings #dna-tab .dna-lib-row{transition:border-color .16s,box-shadow .16s,background-color .16s}
 #st-chatu8-settings #dna-tab .dna-lib-row:hover{border-color:var(--st-chatu8-accent-secondary,rgba(128,128,128,.6))}
+#st-chatu8-settings #dna-tab .dna-item-name-row{display:flex;align-items:center;gap:6px;min-width:0}
+#st-chatu8-settings #dna-tab .dna-item-name-row .dna-item-name{flex:1 1 auto;min-width:0}
+#st-chatu8-settings #dna-tab .dna-item-name-row .dna-mini-formcur{flex:0 0 auto;margin-left:auto;display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 6px;color:var(--st-chatu8-accent-primary,#4a90e2)}
+#st-chatu8-settings #dna-tab .dna-item-name-row .dna-mini-formcur:hover{background:var(--st-chatu8-accent-primary,#4a90e2);border-color:var(--st-chatu8-accent-primary,#4a90e2);color:var(--st-chatu8-text-highlight,#fff)}
 .st-chatu8-edit-backdrop.dna-modal-mask .st-chatu8-edit-dialog{border-radius:12px;box-shadow:0 24px 60px -20px rgba(0,0,0,.65),0 0 0 1px var(--st-chatu8-border-color,rgba(128,128,128,.25))}
 .st-chatu8-edit-backdrop.dna-modal-mask .dna-modal-title{display:flex;align-items:center;justify-content:center;padding:2px 32px 10px;font-size:1rem;font-weight:600;letter-spacing:.01em;border-bottom:1px solid var(--st-chatu8-border-color,rgba(128,128,128,.22))}
 .st-chatu8-edit-backdrop.dna-modal-mask .dna-modal-tname{display:inline-flex;align-items:center;gap:8px;min-width:0}
@@ -3693,6 +3667,20 @@ dialog.dna-modal-mask::backdrop{background:transparent!important}
 #st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-lib-row{margin:0}
 #st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-lib-name,
 #st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-lib-name{overflow-wrap:anywhere}
+
+/* ===== 版本与更新 ===== */
+.dna-update-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#e5484d;margin-left:6px;vertical-align:middle;box-shadow:0 0 0 2px rgba(229,72,77,.22);animation:dnaUpdPulse 1.6s ease-in-out infinite}
+@keyframes dnaUpdPulse{0%,100%{opacity:1}50%{opacity:.42}}
+#st-chatu8-settings #dna-tab .dna-btn-update{background:#e5484d;border-color:#e5484d;color:#fff}
+#st-chatu8-settings #dna-tab .dna-btn-update:hover{filter:brightness(1.08)}
+#st-chatu8-settings #dna-tab .dna-update-note a{color:var(--st-chatu8-accent-primary,#7aa2f7);text-decoration:underline}
+#st-chatu8-settings #dna-tab .dna-update-note b{color:#e5484d}
+
+
+/* ===== 署名「漠漠君」：独占一行，落在操作按钮上方 ===== */
+#st-chatu8-settings #dna-tab .dna-status-section .dna-sec-actions{flex-flow:row wrap;justify-content:flex-end}
+#st-chatu8-settings #dna-tab .dna-status-section .dna-sec-actions .dna-author-mark{flex:0 0 100%;order:-1;text-align:right;font-size:.7rem;line-height:1.25;letter-spacing:.12em;opacity:.5;margin:0 0 3px}
+
 `;
         if (document.getElementById('dna-preset-entry-style')) return;
         const st = document.createElement('style');
@@ -3996,12 +3984,33 @@ function normalizeProfile(raw, name) {
 /* ------------------------------ AI 调用 ------------------------------ */
 
 /* 智绘姬 LLM 配置列表（全部） */
+/* 档案库自己的「配置覆盖层」：在档案库页签里切渠道 / 填 Vertex 凭据 / 改模型，
+   只写这张表，智绘姬的 llm_profiles 一个字都不动。读的时候合并成生效配置。
+   表结构：{ 配置名: { channel_type, vertex_credentials, vertex_location, vertex_model, ... } } */
+function profileOverride(name, create) {
+    if (!name) return null;
+    const saved = Object.hasOwn(S.profileOverrides, name) ? S.profileOverrides[name] : null;
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) return saved;
+    if (!create) return null;
+    const override = {};
+    S.profileOverrides = { ...S.profileOverrides, [name]: override };
+    return override;
+}
+
 function allProfiles() {
+    let base = {};
     try {
         const ch = extension_settings[CHATU8];
-        if (!ch || !ch.llm_profiles || typeof ch.llm_profiles !== 'object') return {};
-        return ch.llm_profiles;
-    } catch (e) { return {}; }
+        if (ch && ch.llm_profiles && typeof ch.llm_profiles === 'object') base = ch.llm_profiles;
+    } catch (e) { base = {}; }
+    const names = new Set([...Object.keys(base), ...Object.keys(S.profileOverrides)]);
+    const out = Object.create(null);
+    for (const name of names) {
+        const override = profileOverride(name, false);
+        if (override) out[name] = { ...base[name], ...override };
+        else if (Object.hasOwn(base, name)) out[name] = base[name];
+    }
+    return out;
 }
 
 /* DNA 自己选的那份配置名；没选过就跟着智绘姬当前那份走（只读，不写回）。
@@ -4149,8 +4158,10 @@ function setProfileChannel(scope, channel) {
     if (!p) { toast('上面还没选中 LLM 配置', 'error'); return; }
     const want = channel === 'vertex' ? 'vertex' : 'openai';
     if (String(p.channel_type || 'openai') === want) return;
-    p.channel_type = want;
-    try { saveSettingsDebounced(); } catch (e) { /* 忽略 */ }
+    const ov = profileOverride(name, true);
+    if (!ov) { toast('上面还没选中 LLM 配置', 'error'); return; }
+    ov.channel_type = want;   /* 只写档案库自己的覆盖层 */
+    saveSettings(true);
     renderConfigDetail(scope);
     updateModelHint(scope);
     toast(want === 'vertex' ? '已切到 Vertex 渠道：在这块里导入凭据、填地区与模型' : '已切到 OpenAI 渠道');
@@ -4159,9 +4170,11 @@ function setProfileChannel(scope, channel) {
 function setProfileVertexField(scope, key, value) {
     const name = currentProfileName(scope);
     const p = name ? allProfiles()[name] : null;
-    if (!p) return;
-    p[key] = value;
-    try { saveSettingsDebounced(); } catch (e) { /* 忽略 */ }
+    if (!p || !name) return;
+    const ov = profileOverride(name, true);
+    if (!ov) return;
+    ov[key] = value;   /* 只写档案库自己的覆盖层 */
+    saveSettings(true);
     renderConfigDetail(scope);
     updateModelHint(scope);
 }
@@ -4177,9 +4190,11 @@ function importProfileCredentials(scope, file) {
             if (!j || !j.client_email || !j.private_key) {
                 throw new Error('这不像 GCP 服务账号 JSON（缺 client_email / private_key）');
             }
-            p.vertex_credentials = j;
-            if (!String(p.vertex_model || '').trim()) p.vertex_model = 'gemini-2.5-flash';
-            try { saveSettingsDebounced(); } catch (e) { /* 忽略 */ }
+            const ov = profileOverride(name, true);
+            if (!ov) throw new Error('配置名丢失了，重新选一次上面的配置');
+            ov.vertex_credentials = j;   /* 只写档案库自己的覆盖层 */
+            if (!String(p.vertex_model || ov.vertex_model || '').trim()) ov.vertex_model = 'gemini-2.5-flash';
+            saveSettings(true);
             renderConfigDetail(scope);
             updateModelHint(scope);
             toast('凭据已导入' + (j.project_id ? '（项目 ' + j.project_id + '）' : ''));
@@ -5748,7 +5763,7 @@ function pickSendRecords(text) {
 /* 连点正文 → 智绘姬的操作弹窗里点「档案生成」时走到这里：
    只把这一个楼层交给自动记录那套流程（提示词、预设、正则、形态切换全都不变）。
    楼层号拿不到就退回「只记录最近 1 层 AI 回复」。 */
-export function recordFloor(floor) {
+function recordFloor(floor) {
     if (!S.enabled) {
         toast('档案库已停用，先到「设置」里打开', 'error');
         return false;
@@ -8153,6 +8168,7 @@ const PANEL_HTML = `
     <div class="dna-sec-head">
       <h3><i class="fa-solid fa-dna"></i> 档案库</h3>
       <div class="dna-sec-actions">
+        <span class="dna-author-mark">漠漠君</span>
         <button class="st-chatu8-btn" data-dna="scanNow"><i class="fa-solid fa-bolt"></i><span data-dna="scanLabel">立即记录</span></button>
         <button class="st-chatu8-btn dna-btn-abort" data-dna="abortScan" disabled><i class="fa-solid fa-stop"></i>中断请求</button>
         <a class="st-chatu8-btn dna-help-btn" data-dna="helpLink"
@@ -8744,6 +8760,23 @@ const PANEL_HTML = `
 
       </div>
     </div>
+
+    <!-- ===== 版本与更新 ===== -->
+    <div class="st-chatu8-settings-section dna-update-section">
+      <div class="dna-sec-head">
+        <h3><i class="fa-solid fa-code-branch"></i> 版本与更新 <span class="dna-update-dot" data-dna="updDot" style="display:none"></span></h3>
+        <div class="dna-sec-actions">
+          <button class="st-chatu8-btn" data-dna="checkUpdate"><i class="fa-solid fa-rotate"></i><span data-dna="checkLabel">检查融合版更新</span></button>
+          <button class="st-chatu8-btn dna-btn-update" data-dna="doUpdate" style="display:none"><i class="fa-solid fa-cloud-arrow-down"></i>更新融合版</button>
+        </div>
+      </div>
+      <div class="dna-status-row">
+        <span class="dna-badge" data-dna="curVer">档案库 v${DNA_VERSION}</span>
+        <span class="dna-badge" data-dna="newVer" style="display:none"></span>
+      </div>
+      <div class="dna-update-note" data-dna="updNote" style="font-size:.85rem;opacity:.78;margin-top:8px;line-height:1.7;"></div>
+    </div>
+
   </div>
 
 </div>
@@ -8814,12 +8847,12 @@ function chatu8WorldEntries() {
     let ch = null;
     try { ch = extension_settings[CHATU8]; } catch (e) { ch = null; }
     const list = (ch && ch.worldBookList && typeof ch.worldBookList === 'object') ? ch.worldBookList : {};
-    return Object.keys(list).map((name) => ({
-        key: name,
-        title: name,
-        keywords: '',
-        content: String((list[name] && list[name].content) || '')
-    })).filter((e) => e.content.trim());
+    const overrides = S.worldBookOverrides || {};
+    return Object.keys(list).map((name) => {
+        const original = String(list[name]?.content || '');
+        const override = Object.hasOwn(overrides, name) ? overrides[name] : undefined;
+        return { key: name, title: name, keywords: '', original, content: typeof override === 'string' ? override : original };
+    }).filter((e) => e.original.trim() || e.content.trim());
 }
 
 /* 智绘姬「角色管理」里的角色预设 */
@@ -9701,7 +9734,7 @@ function injectIntoChatu8() {
     link.href = '#';
     link.className = 'st-chatu8-nav-link';
     link.dataset.tab = 'dna';
-    link.innerHTML = '<i class="fa-solid fa-dna" style="margin-right:6px"></i>档案库';
+    link.innerHTML = '<i class="fa-solid fa-dna" style="margin-right:6px"></i>档案库<span class="dna-update-dot" data-dna-navdot style="display:none"></span>';
     /* 放在「LLM」页签右边；老版本没有 LLM 页签时还是退回到「关于」前面 */
     const llmLink = nav.querySelector('.st-chatu8-nav-link[data-tab="llm"]') || nav.querySelector('[data-tab="llm"]');
     const aboutLink = nav.querySelector('[data-tab="about"]');
@@ -10056,42 +10089,49 @@ function genEntryByKey(key) {
 function openGenEntryViewer(key) {
     const e = genEntryByKey(key);
     if (!e) { toast('这条已经不在列表里了，点「重新读取」再试', 'error'); return; }
-    const isCh = S.genSource === 'chatu8';
+    const source = S.genSource;
+    const isCh = source === 'chatu8';
     const srcName = isCh ? '智绘姬世界书' : '酒馆世界书';
+    const destination = isCh ? '档案库' : srcName;
+    const reset = isCh && e.content !== e.original
+        ? '<button type="button" class="st-chatu8-btn" data-mv="reset">恢复原文</button>' : '';
     dnaModalOpen('查看 / 编辑：' + e.title,
         '<div class="dna-modal-meta">来源：' + esc(srcName)
             + (e.keywords ? (' · 关键词：' + esc(e.keywords)) : '')
             + ' · ' + e.content.length + ' 字</div>' +
-        '<div class="dna-modal-field"><label>条目内容（改完点右下角保存，会写回' + esc(srcName) + '）</label>' +
+        '<div class="dna-modal-field"><label>条目内容</label>' +
             '<textarea class="st-chatu8-edit-input dna-mono" data-mv="content" rows="20">' + esc(e.content) + '</textarea></div>' +
         '<div class="st-chatu8-edit-buttons dna-modal-foot">' +
+            reset +
             '<button type="button" class="st-chatu8-edit-button cancel" data-modal-cancel>关闭</button>' +
-            '<button type="button" class="st-chatu8-edit-button send" data-modal-save>保存到' + esc(srcName) + '</button>' +
+            '<button type="button" class="st-chatu8-edit-button send" data-modal-save>保存到' + destination + '</button>' +
         '</div>');
+    document.querySelector('[data-mv="reset"]')?.addEventListener('click', () => {
+        document.querySelector('[data-mv="content"]').value = e.original;
+    });
     dnaModalWire(async (mask) => {
         const ta = mask.querySelector('[data-mv="content"]');
         const text = ta ? ta.value : '';
         if (text === e.content) { dnaModalClose(); toast('内容没变，没写入'); return; }
-        const done = await saveGenEntryContent(key, text);
+        const done = await saveGenEntryContent(key, text, source);
         if (done) dnaModalClose();
     });
 }
 
-async function saveGenEntryContent(key, text) {
+async function saveGenEntryContent(key, text, source) {
     const e = genEntryByKey(key);
-    if (!e) { toast('这条已经不在列表里了，点「重新读取」再试', 'error'); return false; }
+    if (!e || source !== S.genSource) { toast('条目来源已切换，请重新打开该条目', 'error'); return false; }
     const val = String(text == null ? '' : text);
     try {
-        if (S.genSource === 'chatu8') {
-            const ch = extension_settings[CHATU8];
-            const node = ch && ch.worldBookList ? ch.worldBookList[e.title] : null;
-            if (!node) throw new Error('智绘姬世界书里找不到「' + e.title + '」');
-            node.content = val;
-            saveSettingsDebounced();
+        if (source === 'chatu8') {
+            const overrides = { ...S.worldBookOverrides, [key]: val };
+            if (val === e.original) delete overrides[key];
+            S.worldBookOverrides = overrides;
             e.content = val;
+            saveSettings(true);
             renderGenEntries();
-            log('已保存智绘姬世界书「' + e.title + '」（' + val.length + ' 字）');
-            toast('已存回智绘姬世界书');
+            log('已保存「' + e.title + '」的档案库版本（' + val.length + ' 字）');
+            toast('已保存到档案库');
             return true;
         }
         /* 酒馆世界书：key = 书名::uid。整本取回来、只改这一条，再整体写回，别的东西不动。 */
@@ -10207,6 +10247,109 @@ function installDnaToggleSync() {
 }
 
 /* ------------------------------ 设置：手动保存 ------------------------------ */
+/* ------------------------------ 融合版更新 ------------------------------ */
+const FUSION_REPO = 'Morol1225/selfuse-zhihuiji';
+const DNA_UPDATE_SOURCES = [
+    { url: 'https://raw.githubusercontent.com/' + FUSION_REPO + '/main/manifest.json' },
+    { url: 'https://cdn.jsdelivr.net/gh/' + FUSION_REPO + '@main/manifest.json' },
+    { url: 'https://api.github.com/repos/' + FUSION_REPO + '/contents/manifest.json?ref=main', contents: true }
+];
+let checkingDnaUpdate = false;
+
+function hasDnaUpdate(version = S.fusionDnaRemoteVersion) {
+    if (typeof version !== 'string' || !/^\d+(\.\d+)+$/.test(version)) return false;
+    const remote = version.split('.').map(Number);
+    const local = DNA_VERSION.split('.').map(Number);
+    for (let i = 0; i < Math.max(remote.length, local.length); i++) {
+        const difference = (remote[i] || 0) - (local[i] || 0);
+        if (difference !== 0) return difference > 0;
+    }
+    return false;
+}
+
+function renderUpdateState(status = '') {
+    const remote = S.fusionDnaRemoteVersion;
+    const newer = hasDnaUpdate(remote);
+    const label = document.querySelector('#dna-tab [data-dna="newVer"]');
+    const update = document.querySelector('#dna-tab [data-dna="doUpdate"]');
+    const note = document.querySelector('#dna-tab [data-dna="updNote"]');
+    if (label) {
+        label.textContent = remote ? '远端融合版内置 v' + remote : '';
+        label.style.display = remote ? '' : 'none';
+    }
+    if (update) update.style.display = newer ? '' : 'none';
+    if (note) note.textContent = status || (newer
+        ? '融合版包含档案库新版本 v' + remote + '，可整包更新。'
+        : '档案库与智绘姬一起更新。');
+    document.querySelectorAll('#dna-tab [data-dna="updDot"], #ch-settings-modal [data-dna-navdot]').forEach((el) => {
+        el.style.display = newer ? 'inline-block' : 'none';
+    });
+}
+
+async function fetchFusedDnaVersion() {
+    for (const source of DNA_UPDATE_SOURCES) {
+        const url = new URL(source.url);
+        url.searchParams.set('t', Date.now());
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        try {
+            const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
+            if (!response.ok) continue;
+            let manifest = await response.json();
+            if (source.contents) {
+                const data = atob(String(manifest.content || '').replace(/\s+/g, ''));
+                const bytes = Uint8Array.from(data, (char) => char.charCodeAt(0));
+                manifest = JSON.parse(new TextDecoder().decode(bytes));
+            }
+            const version = manifest?.dna_version;
+            if (typeof version === 'string' && /^\d+(\.\d+)+$/.test(version)) return version;
+        } catch (error) {
+            console.warn('[DNA] 无法读取融合版版本', url.hostname, error);
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+    throw new Error('无法读取融合版的档案库版本');
+}
+
+async function checkDnaUpdate(manual) {
+    if (checkingDnaUpdate) return;
+    checkingDnaUpdate = true;
+    const btn = document.querySelector('#dna-tab [data-dna="checkUpdate"]');
+    const label = btn?.querySelector('[data-dna="checkLabel"]');
+    if (btn) btn.disabled = true;
+    if (label) label.textContent = '检查中…';
+    try {
+        const version = await fetchFusedDnaVersion();
+        if (version !== S.fusionDnaRemoteVersion) {
+            S.fusionDnaRemoteVersion = version;
+            saveSettings(true);
+        }
+        const newer = hasDnaUpdate(version);
+        renderUpdateState(newer ? '' : '当前档案库已是融合版最新版本。');
+        if (manual) toast(newer ? '融合版包含档案库新版本 v' + version : '档案库已是融合版最新版本');
+    } catch (error) {
+        renderUpdateState('暂时无法检查融合版，可在酒馆的「管理扩展」中更新。');
+        if (manual) toast(error.message, 'error');
+    } finally {
+        checkingDnaUpdate = false;
+        if (btn) btn.disabled = false;
+        if (label) label.textContent = '检查融合版更新';
+    }
+}
+
+async function applyDnaUpdate() {
+    if (!hasDnaUpdate()) return;
+    const update = document.querySelector('#dna-tab [data-dna="doUpdate"]');
+    if (update) update.disabled = true;
+    try {
+        const updated = await chatu8Adapters.updateExtension(S.fusionDnaRemoteVersion);
+        if (!updated) renderUpdateState('融合版更新未完成，可在酒馆的「管理扩展」中重试。');
+    } finally {
+        if (update) update.disabled = false;
+    }
+}
+
 function onSaveAll() {
     /* 先按界面上的真实状态同步一遍，再落盘（手快时开关同步的那一拍可能还没到） */
     try { syncTogglesFromDom(); } catch (e) { /* 忽略 */ }
@@ -10798,6 +10941,11 @@ function bindPanel() {
     tab.querySelector('[data-dna="aiReplyGenClear"]').addEventListener('click', () => clearAiReply('gen'));
     const saveAllBtn = tab.querySelector('[data-dna="saveAll"]');
     if (saveAllBtn) saveAllBtn.addEventListener('click', () => onSaveAll());
+    const checkUpdBtn = tab.querySelector('[data-dna="checkUpdate"]');
+    if (checkUpdBtn) checkUpdBtn.addEventListener('click', () => checkDnaUpdate(true));
+    const doUpdBtn = tab.querySelector('[data-dna="doUpdate"]');
+    if (doUpdBtn) doUpdBtn.addEventListener('click', () => applyDnaUpdate());
+    renderUpdateState();
     tab.querySelector('[data-dna="clearTest"]').addEventListener('click', () => {
         ['testInput', 'testCleaned', 'testPrompt', 'testResult'].forEach((k) => setTestField(k, ''));
         testHint('');
@@ -10881,6 +11029,23 @@ function bindPanel() {
         if (e.target.closest('[data-act="lock"]')) {
             e.stopPropagation();
             toggleLock(name);
+            return;
+        }
+        /* 手动选择当前形态：把 [当前] 挪到这条上，同组其它形态转 [非当前]。
+           发送数据本来只挑「正文点名的形态，没有就挑 [当前]」，所以切完立刻生效。 */
+        if (e.target.closest('[data-act="formcur"]')) {
+            e.stopPropagation();
+            const fi = formInfo(name);
+            if (isLocked(name)) { toast('「' + name + '」已锁定，先解锁再切换形态', 'error'); return; }
+            const changed = setCurrentForm(fi.base, name);
+            if (!changed.length) { toast('没有可切换的形态'); return; }
+            saveSettings(true);
+            const nowCur = changed.filter((c) => c.to.indexOf('[当前]') >= 0)[0];
+            if (nowCur && selected === name) selected = nowCur.to;
+            renderList();
+            const fname = fi.form || '本体';
+            toast('「' + fi.base + '」的当前形态已切到「' + fname + '」');
+            log('手动切换形态：' + fi.base + ' → ' + fname + '（[当前] 已移过去）');
             return;
         }
         if (e.target.closest('[data-act="force"]')) {
@@ -11184,7 +11349,12 @@ function renderList() {
         if (lk) subBits.push('已锁定');
         return '<div class="dna-item' + active + (lk ? ' dna-item-locked' : '') + (fi.isForm ? ' dna-item-form' : '') + '" data-name="' + esc(n) + '">' +
             '<span class="dna-item-main">' +
+            '<span class="dna-item-name-row">' +
             '<span class="dna-item-name">' + (lk ? '<i class="fa-solid fa-lock dna-lock-ico"></i>' : '') + nameHtml + aliasHtml + '</span>' +
+            (fi.isForm && !fi.isCurrent && !fi.isSealed
+                ? '<button class="dna-mini dna-mini-formcur" data-act="formcur" title="手动设为当前形态：切换后发送数据优先带这个形态，同组其它形态自动标成 [非当前]"><i class="fa-solid fa-thumbtack"></i></button>'
+                : '') +
+            '</span>' +
             '<span class="dna-item-sub">' + subBits.join(' · ') + '</span>' +
             '</span>' +
             '<span class="dna-item-acts">' +
@@ -12087,9 +12257,8 @@ function boot() {
             renderReqBreak();   /* 面板挂上之后再渲染一次「请求组成」 */
             return;
         }
-        if (tries > 240) {
-            clearInterval(timer);
-            console.warn('[DNA] 没等到智绘姬的设置面板，档案库页签未挂载（智绘姬没装或没启用？）');
+        if (tries === 240) {
+            console.warn('[DNA] 智绘姬设置面板加载后将自动挂载档案库。');
         }
     }, 500);
 
@@ -12116,7 +12285,7 @@ function boot() {
     renderReqBreak();
     setTimeout(installSendHooks, 5000);
     setTimeout(installSendHooks, 20000);
-    log('档案库已加载 v2.9.33');
+    log('档案库 v' + DNA_VERSION + ' 已随智绘姬加载');
 }
 
 /* 智绘姬重载页签内容时会把我们的页签冲掉，这里兜底重新挂载 */
@@ -12132,7 +12301,48 @@ function startWatchdog() {
     }, 3000);
 }
 
+/* 消息重绘或加载旧楼层时按需添加按钮。点击时读取楼层号，以适配删除或重排。 */
+function initDnaFloorButtons() {
+    const chat = document.getElementById('chat');
+    if (!chat) return;
+    const messageSelector = '.mes[is_user="false"][mesid]:not([is_system="true"])';
+    const attach = (buttons) => {
+        const message = buttons.closest(messageSelector);
+        if (!message || buttons.querySelector('.dna-mes-btn')) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'dna-mes-btn';
+        button.title = '用这一层正文生成或更新角色档案';
+        button.setAttribute('aria-label', '档案生成');
+        button.innerHTML = '<i class="fa-solid fa-dna" aria-hidden="true"></i>';
+        button.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const id = message.getAttribute('mesid');
+            const floor = id ? Number(id) : NaN;
+            if (Number.isInteger(floor) && floor >= 0) recordFloor(floor);
+        });
+        buttons.append(button);
+    };
+    chat.querySelectorAll('.mes_buttons').forEach(attach);
+    new MutationObserver((records) => {
+        for (const record of records) {
+            for (const node of record.addedNodes) {
+                if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                if (node.matches('.mes_buttons')) attach(node);
+                node.querySelectorAll('.mes_buttons').forEach(attach);
+            }
+        }
+    }).observe(chat, { childList: true, subtree: true });
+}
+
 export function initializeDna(adapters) {
+    if (window.__stChatu8DnaLoaded || typeof window.__DNA_RECORD_FLOOR__ === 'function') return;
     chatu8Adapters = adapters;
+    window.__stChatu8DnaLoaded = true;
+    window.__DNA_RECORD_FLOOR__ = recordFloor;
+    window.__ST_CHATU8_DNA_VERSION__ = DNA_VERSION;
     boot();
+    initDnaFloorButtons();
+    setTimeout(() => checkDnaUpdate(false), 8000);
+    setInterval(() => checkDnaUpdate(false), 6 * 60 * 60 * 1000);
 }

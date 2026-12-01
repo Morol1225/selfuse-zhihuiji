@@ -3183,3 +3183,44 @@ dialog.dna-modal-mask::backdrop {
     opacity: .7;
     white-space: nowrap;
 }
+
+/* 2026-12-02 Codex：接入角色 DNA 3.0 的楼层按钮、版本状态和署名。 */
+/* 消息栏「档案生成」按钮 */
+.dna-mes-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    margin: 0 2px;
+    padding: 0;
+    font-size: .82rem;
+    line-height: 1;
+    cursor: pointer;
+    opacity: .8;
+    border-radius: 5px;
+    color: var(--st-chatu8-text-secondary, #9aa4b2);
+    background: transparent;
+    border: 1px solid transparent;
+    transition: color .15s, background .15s, border-color .15s, opacity .15s;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.dna-mes-btn:hover {
+    opacity: 1;
+    color: var(--st-chatu8-accent-primary, #4a90e2);
+    border-color: var(--st-chatu8-accent-primary, #4a90e2);
+    background: rgba(74, 144, 226, .14);
+}
+
+/* ===== 版本与更新 ===== */
+.dna-update-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#e5484d;margin-left:6px;vertical-align:middle;box-shadow:0 0 0 2px rgba(229,72,77,.22);animation:dnaUpdPulse 1.6s ease-in-out infinite}
+@keyframes dnaUpdPulse{0%,100%{opacity:1}50%{opacity:.42}}
+#st-chatu8-settings #dna-tab .dna-btn-update{background:#e5484d;border-color:#e5484d;color:#fff}
+#st-chatu8-settings #dna-tab .dna-btn-update:hover{filter:brightness(1.08)}
+#st-chatu8-settings #dna-tab .dna-update-note a{color:var(--st-chatu8-accent-primary,#7aa2f7);text-decoration:underline}
+#st-chatu8-settings #dna-tab .dna-update-note b{color:#e5484d}
+
+/* ===== 署名「漠漠君」：独占一行，落在操作按钮上方 ===== */
+#st-chatu8-settings #dna-tab .dna-status-section .dna-sec-actions{flex-flow:row wrap;justify-content:flex-end}
+#st-chatu8-settings #dna-tab .dna-status-section .dna-sec-actions .dna-author-mark{flex:0 0 100%;order:-1;text-align:right;font-size:.7rem;line-height:1.25;letter-spacing:.12em;opacity:.5;margin:0 0 3px}

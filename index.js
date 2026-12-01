@@ -5,6 +5,7 @@
  * 2026-11-26 Codex：修复 V5 精准参考图分辨率并添加悬浮快捷开关，接入角色 DNA 2.9.33，适配私人仓库安装。
  * 2026-11-29 Codex：添加 LLM 生图标签完成提示音。
  * 2026-11-30 Codex：合入上游 3.2.4 并适配私人版功能。
+ * 2026-12-02 Codex：融合独立档案库 3.0，接入整包更新。
  *
  * 【授权声明】
  * 本程序依据 Aladdin Free Public License (AFPL) 第 9 版授权，
@@ -110741,7 +110742,6 @@ init_debugLogger();
 init_assistantFloorMessage();
 
 
-var recordDnaFloor;
 function collectElementInfo(element, label) {
   if (!element) return { label, element: null };
   const mesParent = element.closest?.(".mes");
@@ -110915,7 +110915,7 @@ function showClickActionBubble(point, targetElement) {
       icon: "fa-solid fa-dna",
       description: "根据这一层正文生成或更新角色档案",
       action: () => {
-        const recordFloor = recordDnaFloor ?? window.__DNA_RECORD_FLOOR__;
+        const recordFloor = window.__DNA_RECORD_FLOOR__;
         if (typeof recordFloor !== "function") {
           toastr.warning("角色档案库尚未加载");
           return;
@@ -119144,7 +119144,7 @@ function showReinstallGuide(reason) {
     }, 2e3);
   });
 }
-async function check_update() {
+async function check_update(expectedDnaVersion = "") {
   const type = extensionTypes[`third-party/${extensionFolderName}`] || extensionTypes[extensionFolderName];
   const global = type === "global";
   const reload = () => {
@@ -119205,6 +119205,12 @@ async function check_update() {
     return false;
   }
   if (result.isUpToDate) {
+    if (expectedDnaVersion) {
+      const message = `发现档案库 v${expectedDnaVersion}，融合版的 Git 更新未生效。`;
+      setUpdateStatus(message, "error");
+      showReinstallGuide(message);
+      return false;
+    }
     const local = window.chatu8LocalVersion;
     const remote = window.chatu8RemoteVersion;
     if (local && remote && compareVersion(remote, local) > 0) {
@@ -119379,22 +119385,24 @@ async function main() {
   await checkForUpdates2();
 }
 async function loadDnaIntegration() {
-  const standalone = Object.keys(extensionTypes).find(
-    (name) => name === "third-party/st-chatu8-dna" || name === "st-chatu8-dna"
+  const disabled = extension_settings119.disabledExtensions || [];
+  const standaloneEnabled = Object.keys(extensionTypes).some(
+    (name) => /^(?:third-party\/)?st-chatu8-dna(?:-main)?$/.test(name) && !disabled.includes(name)
   );
-  if (standalone && !extension_settings119.disabledExtensions?.includes(standalone)) return;
-  const { initializeDna, recordFloor } = await import("./dna.js");
+  if (standaloneEnabled || window.__stChatu8DnaLoaded || typeof window.__DNA_RECORD_FLOOR__ === "function") return;
+  const { initializeDna } = await import("./dna.js");
   initializeDna({
     transformToolCallRequest,
+    loadJSZip,
     vertex: {
       getToken: getVertexAccessToken,
       buildEndpoint: buildVertexEndpoint,
       convertRequest: convertOpenAIToVertexGemini,
       convertResponse: convertVertexToOpenAIResponse,
       convertSSE: convertVertexSSEToOpenAIChunk
-    }
+    },
+    updateExtension: check_update
   });
-  recordDnaFloor = recordFloor;
 }
 function addNewElement() {
   const targetElement = document.querySelector("#option_toggle_AN");
