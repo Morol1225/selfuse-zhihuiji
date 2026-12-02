@@ -8946,32 +8946,38 @@ function deepMerge(target, source) {
   }
   return output;
 }
-async function processReferenceImage(inputBase64, { v5PreciseReference = false } = {}) {
+// NovelAI V5 Precise Reference buckets (web client build fac57e6). Portrait sizes mirror the landscape sizes.
+var V5_PRECISE_REFERENCE_LANDSCAPE = [
+  [1024, 1024], [1088, 960], [1152, 896], [1216, 832], [1280, 768], [1344, 768], [1408, 704], [1472, 704],
+  [1536, 640], [1600, 640], [1664, 576], [1728, 576], [1792, 576], [1856, 512], [1920, 512], [1984, 512], [2048, 512],
+  [2112, 448], [2176, 448], [2240, 448], [2304, 448], [2368, 384], [2432, 384], [2496, 384], [2560, 384], [2624, 384], [2688, 384],
+  [2752, 320], [2816, 320], [2880, 320], [2944, 320], [3008, 320], [3072, 320], [3136, 320], [3200, 320], [3264, 320],
+  [3328, 256], [3392, 256], [3456, 256], [3520, 256], [3584, 256], [3648, 256], [3712, 256], [3776, 256], [3840, 256], [3904, 256], [3968, 256], [4032, 256], [4096, 256]
+];
+var V5_PRECISE_REFERENCE_BUCKETS = [
+  ...V5_PRECISE_REFERENCE_LANDSCAPE.slice(1).reverse().map(([width, height]) => [height, width]),
+  ...V5_PRECISE_REFERENCE_LANDSCAPE
+].map(([width, height]) => ({ width, height }));
+async function processReferenceImage(input, { v5PreciseReference = false } = {}) {
   addLog("\u5F00\u59CB\u5904\u7406\u53C2\u8003\u56FE...");
   const img = new Image();
-  await new Promise((resolve, reject) => {
-    img.onload = resolve;
-    img.onerror = (err) => {
-      const errorMessage = err instanceof Error ? err.message : "\u672A\u77E5\u9519\u8BEF";
-      addLog(`\u53C2\u8003\u56FE\u52A0\u8F7D\u5931\u8D25: ${errorMessage}`);
-      reject(new Error("\u56FE\u7247\u52A0\u8F7D\u5931\u8D25"));
-    };
-    let imgSrc = inputBase64;
-    if (inputBase64 && !inputBase64.startsWith("data:image")) {
-      addLog("\u8F93\u5165\u4E3A\u539F\u59CBbase64\uFF0C\u6B63\u5728\u6DFB\u52A0Data URL\u524D\u7F00...");
-      imgSrc = "data:image/png;base64," + inputBase64;
+  const objectUrl = input instanceof Blob ? URL.createObjectURL(input) : null;
+  try {
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error("参考图片解码失败"));
+      img.src = objectUrl || (input.startsWith("data:image") ? input : "data:image/png;base64," + input);
+    });
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
     }
-    img.src = imgSrc;
-  });
+  }
   const originalWidth = img.naturalWidth;
   const originalHeight = img.naturalHeight;
   const aspectRatio = originalWidth / originalHeight;
   addLog(`\u53C2\u8003\u56FE\u539F\u59CB\u5C3A\u5BF8: ${originalWidth}x${originalHeight}, \u5BBD\u9AD8\u6BD4: ${aspectRatio.toFixed(2)}`);
-  const targetSizes = v5PreciseReference ? [
-    { width: 832, height: 1216 },
-    { width: 1024, height: 1024 },
-    { width: 1216, height: 832 }
-  ] : [
+  const targetSizes = v5PreciseReference ? V5_PRECISE_REFERENCE_BUCKETS : [
     { width: 1024, height: 1536 },
     { width: 1472, height: 1472 },
     { width: 1536, height: 1024 }
@@ -8993,17 +8999,25 @@ async function processReferenceImage(inputBase64, { v5PreciseReference = false }
   const ctx = canvas.getContext("2d");
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
-  if (v5PreciseReference) {
-    const scale = Math.min(canvas.width / originalWidth, canvas.height / originalHeight);
-    const drawWidth = originalWidth * scale;
-    const drawHeight = originalHeight * scale;
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, (canvas.width - drawWidth) / 2, (canvas.height - drawHeight) / 2, drawWidth, drawHeight);
-  } else {
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  }
   addLog(`\u53C2\u8003\u56FE\u7F29\u653E\u81F3: ${canvas.width}x${canvas.height}`);
+  if (v5PreciseReference) {
+    const scale = Math.max(canvas.width / originalWidth, canvas.height / originalHeight);
+    const drawWidth = Math.round(originalWidth * scale);
+    const drawHeight = Math.round(originalHeight * scale);
+    const cropLeft = Math.floor((drawWidth - canvas.width) / 2);
+    const cropTop = Math.floor((drawHeight - canvas.height) / 2);
+    ctx.drawImage(img, -cropLeft, -cropTop, drawWidth, drawHeight);
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) {
+          resolve(blob);
+        } else {
+          reject(new Error("V5 精准参考 PNG 编码失败"));
+        }
+      }, "image/png");
+    });
+  }
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   if (isMobileDevice()) {
     return canvas.toDataURL("image/jpeg", 0.3).replace(/^data:image\/jpeg;base64,/, "");
   }
@@ -88136,6 +88150,7 @@ async function postNovelAIWithFallback({
   headers,
   body,
   signal,
+  preciseReferenceUpload,
   logPrefix = "[NovelAI]"
 }) {
   let lastError = null;
@@ -88154,9 +88169,23 @@ async function postNovelAIWithFallback({
         body,
         signal
       });
+      if (preciseReferenceUpload && response.status === 415) {
+        await response.body?.cancel().catch(() => {});
+        addLog(`${logPrefix} 接口拒绝 multipart（HTTP 415），改用 JSON 发送同一组参考图。`);
+        response = await fetch(currentUrl, {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: await preciseReferenceUpload.toJson(),
+          signal
+        });
+      }
     } catch (networkError) {
       if (signal && signal.aborted) {
         throw networkError;
+      }
+      if (preciseReferenceUpload) {
+        // A dropped connection can occur after the API has accepted the paid generation.
+        throw new Error(`V5 精准参考请求未收到浏览器可读取的 HTTP 响应（${preciseReferenceUpload.summary}）。${networkError.message}`, { cause: networkError });
       }
       if (isLast) {
         addLog(`${logPrefix} \u7F51\u7EDC\u9519\u8BEF: ${networkError.message}\u3002\u5C06\u57281\u79D2\u540E\u91CD\u8BD5...`);
@@ -88194,13 +88223,30 @@ async function postNovelAIWithFallback({
       } catch (e) {
         lastErrorText = "";
       }
-      if (!isLast) {
+      if (!isLast && (!preciseReferenceUpload || response.status === 404 || response.status === 405)) {
         addLog(`${logPrefix} \u7AEF\u70B9 ${currentUrl} \u8FD4\u56DE HTTP ${response.status}\uFF0C\u56DE\u9000\u5C1D\u8BD5\u5019\u9009\u7AEF\u70B9: ${nextUrl}`);
         continue;
       }
+      break;
     }
   }
   if (lastResponse) {
+    if (preciseReferenceUpload) {
+      const status = lastResponse.status;
+      let detail = lastErrorText.trim();
+      try {
+        const errorJson = JSON.parse(detail);
+        detail = errorJson?.message || errorJson?.error?.message || errorJson?.error || errorJson?.detail;
+      } catch (_) {
+      }
+      if (typeof detail !== "string" || detail.length > 500 || detail.startsWith("<") || detail.includes(";base64,")) {
+        detail = "";
+      }
+      if (status === 413) {
+        detail = "接口拒绝了过大的请求。请减少同组启用的参考图，或检查反向代理的上传限制。";
+      }
+      throw new Error(`V5 精准参考生图失败（HTTP ${status}，${preciseReferenceUpload.summary}）${detail ? `。${detail}` : ""}`);
+    }
     let userFriendlyError = `\u8BF7\u6C42\u5931\u8D25, \u72B6\u6001\u7801: ${lastResponse.status}, \u9519\u8BEF\u4FE1\u606F: ${lastErrorText}`;
     switch (lastResponse.status) {
       case 400:
@@ -88236,6 +88282,39 @@ async function postNovelAIWithFallback({
     throw lastError;
   }
   throw new Error(`${logPrefix} \u672A\u80FD\u83B7\u5F97\u6709\u6548\u54CD\u5E94`);
+}
+function buildPreciseReferenceUpload(payload, authorization) {
+  const parameters = { ...payload.parameters };
+  delete parameters.stream;
+  const references = parameters.director_reference_images_cached;
+  const form = new FormData();
+  const parts = references.map(({ cache_secret_key }, index) => ({ cache_secret_key, data: `director_ref_${index}` }));
+  form.append("request", new Blob([JSON.stringify({
+    ...payload,
+    parameters: { ...parameters, director_reference_images_cached: parts }
+  })], { type: "application/json" }), "request.json");
+  let imageBytes = 0;
+  for (const [index, reference] of references.entries()) {
+    const name = parts[index].data;
+    form.append(name, reference.data, `${name}.png`);
+    imageBytes += reference.data.size;
+  }
+  const summary = `${references.length} 张参考图，PNG 共 ${(imageBytes / 1048576).toFixed(2)} MiB`;
+  addLog(`[NovelAI] V5 精准参考使用 multipart 上传（${summary}）`);
+  return {
+    body: form,
+    headers: getDirectHeaders3(null, authorization),
+    preciseReferenceUpload: {
+      summary,
+      async toJson() {
+        const images = await Promise.all(references.map(async ({ cache_secret_key, data }) => ({
+          cache_secret_key,
+          data: (await blobToBase642(data)).split(",", 2)[1]
+        })));
+        return JSON.stringify({ ...payload, parameters: { ...parameters, director_reference_images_cached: images } });
+      }
+    }
+  };
 }
 var activeAbortControllers = /* @__PURE__ */ new Map();
 var currentCloudQueueInfo = null;
@@ -88413,7 +88492,7 @@ function createLoggableNovelAIPayload(payload) {
   if (Array.isArray(payload.director_reference_images_cached) && payload.director_reference_images_cached.length > 0) {
     loggablePayload.director_reference_images_cached = payload.director_reference_images_cached.map((item) => ({
       cache_secret_key: item.cache_secret_key,
-      data: `...char ref data truncated (${item.data?.length || 0} chars)...`
+      data: item.data instanceof Blob ? `(PNG, ${item.data.size} bytes)` : `...char ref data truncated (${item.data?.length || 0} chars)...`
     }));
   }
   return loggablePayload;
@@ -88673,6 +88752,15 @@ function resolvePreciseBaseCaption(ref) {
   }
   return "character";
 }
+async function hashPreciseReferenceImage(image) {
+  const bytes = await image.arrayBuffer();
+  if (globalThis.crypto?.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  const cryptoLib = await loadcrypto();
+  return cryptoLib.SHA256(cryptoLib.lib.WordArray.create(bytes)).toString();
+}
 async function applyPreciseCharacterReferenceGroup(preset_data) {
   const settings3 = extension_settings65[extensionName];
   const groups = settings3.preciseCharRefGroups || {};
@@ -88712,15 +88800,9 @@ async function applyPreciseCharacterReferenceGroup(preset_data) {
   preset_data.director_reference_secondary_strength_values = [];
   for (const ref of activeReferences) {
     try {
-      const imageDataUrl = await getConfigImage(ref.imageId);
-      if (!imageDataUrl) {
-        failureCount++;
-        console.warn("[PreciseCharRef] Reference image not found:", ref.imageId);
-        addLog(`[PreciseCharRef] \u8B66\u544A: \u672A\u627E\u5230\u7CBE\u51C6\u53C2\u8003\u56FE\u50CF: ${ref.imageId.substring(0, 12)}...`);
-        continue;
-      }
-      const processedImage = await processReferenceImage(imageDataUrl, { v5PreciseReference: true });
-      const cacheSecretKey = generateRandomUUID();
+      const { data: image } = await getConfigFile(ref.imageId, { kind: "image" });
+      const processedImage = await processReferenceImage(image, { v5PreciseReference: true });
+      const cacheSecretKey = await hashPreciseReferenceImage(processedImage);
       const baseCaption = resolvePreciseBaseCaption(ref);
       preset_data.director_reference_images_cached.push({
         cache_secret_key: cacheSecretKey,
@@ -89552,22 +89634,33 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
         re = data;
       }
     } else {
-      const Authorization = "Bearer " + access_token;
-      let data11 = { "input": prompt2, "model": actualModel, "action": "generate", "parameters": payload, "use_new_shared_trial": true };
-      console.log("data11:", data11);
+      const authorization = "Bearer " + access_token;
+      const generationRequest = { input: prompt2, model: actualModel, action: "generate", parameters: payload, use_new_shared_trial: true };
       const { candidates, rawOtherSite } = getNovelAICandidateUrls("/ai/generate-image");
+      const hasPreciseReferences = isNAI5 && payload.director_reference_images_cached?.length > 0;
+      const request = hasPreciseReferences ? buildPreciseReferenceUpload(generationRequest, authorization) : {
+        headers: getDirectHeaders3("application/json", authorization),
+        body: JSON.stringify(generationRequest)
+      };
       const response = await postNovelAIWithFallback({
+        ...request,
         candidates,
         rawOtherSite,
         endpointPath: "/ai/generate-image",
-        headers: getDirectHeaders3("application/json", Authorization),
-        body: JSON.stringify(data11),
         signal: abortController.signal,
         logPrefix: "[NovelAI]"
       });
-      const data123 = await response.arrayBuffer();
+      let resultBytes;
       try {
-        re = await unzipFile(data123);
+        resultBytes = await response.arrayBuffer();
+      } catch (error) {
+        if (request.preciseReferenceUpload && !abortController.signal.aborted) {
+          throw new Error(`V5 精准参考成图响应中断（HTTP ${response.status}，${request.preciseReferenceUpload.summary}）。${error.message}`, { cause: error });
+        }
+        throw error;
+      }
+      try {
+        re = await unzipFile(resultBytes);
       } catch (unzipErr) {
         if (rawOtherSite) {
           evictNovelAIUrlCache(rawOtherSite, "/ai/generate-image");
