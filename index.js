@@ -8958,7 +8958,12 @@ var V5_PRECISE_REFERENCE_BUCKETS = [
   ...V5_PRECISE_REFERENCE_LANDSCAPE.slice(1).reverse().map(([width, height]) => [height, width]),
   ...V5_PRECISE_REFERENCE_LANDSCAPE
 ].map(([width, height]) => ({ width, height }));
-async function processReferenceImage(input, { v5PreciseReference = false } = {}) {
+var V5_PRECISE_REFERENCE_JSON_BUCKETS = [
+  { width: 832, height: 1216 },
+  { width: 1024, height: 1024 },
+  { width: 1216, height: 832 }
+];
+async function processReferenceImage(input, { v5ReferenceTransport } = {}) {
   addLog("\u5F00\u59CB\u5904\u7406\u53C2\u8003\u56FE...");
   const img = new Image();
   const objectUrl = input instanceof Blob ? URL.createObjectURL(input) : null;
@@ -8977,17 +8982,20 @@ async function processReferenceImage(input, { v5PreciseReference = false } = {})
   const originalHeight = img.naturalHeight;
   const aspectRatio = originalWidth / originalHeight;
   addLog(`\u53C2\u8003\u56FE\u539F\u59CB\u5C3A\u5BF8: ${originalWidth}x${originalHeight}, \u5BBD\u9AD8\u6BD4: ${aspectRatio.toFixed(2)}`);
-  const targetSizes = v5PreciseReference ? V5_PRECISE_REFERENCE_BUCKETS : [
+  const useMultipart = v5ReferenceTransport === "multipart";
+  let targetSizes = [
     { width: 1024, height: 1536 },
     { width: 1472, height: 1472 },
     { width: 1536, height: 1024 }
   ];
+  if (v5ReferenceTransport) {
+    targetSizes = useMultipart ? V5_PRECISE_REFERENCE_BUCKETS : V5_PRECISE_REFERENCE_JSON_BUCKETS;
+  }
   let selectedSize = targetSizes[0];
   let minDiff = Infinity;
   for (const size of targetSizes) {
     const targetRatio = size.width / size.height;
-    // Compare proportional padding when selecting the V5 canvas.
-    const diff = v5PreciseReference ? Math.abs(Math.log(aspectRatio / targetRatio)) : Math.abs(aspectRatio - targetRatio);
+    const diff = v5ReferenceTransport ? Math.abs(Math.log(aspectRatio / targetRatio)) : Math.abs(aspectRatio - targetRatio);
     if (diff < minDiff) {
       minDiff = diff;
       selectedSize = size;
@@ -9000,7 +9008,7 @@ async function processReferenceImage(input, { v5PreciseReference = false } = {})
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
   addLog(`\u53C2\u8003\u56FE\u7F29\u653E\u81F3: ${canvas.width}x${canvas.height}`);
-  if (v5PreciseReference) {
+  if (useMultipart) {
     const scale = Math.max(canvas.width / originalWidth, canvas.height / originalHeight);
     const drawWidth = Math.round(originalWidth * scale);
     const drawHeight = Math.round(originalHeight * scale);
@@ -9017,7 +9025,16 @@ async function processReferenceImage(input, { v5PreciseReference = false } = {})
       }, "image/png");
     });
   }
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  if (v5ReferenceTransport === "json") {
+    const scale = Math.min(canvas.width / originalWidth, canvas.height / originalHeight);
+    const drawWidth = originalWidth * scale;
+    const drawHeight = originalHeight * scale;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, (canvas.width - drawWidth) / 2, (canvas.height - drawHeight) / 2, drawWidth, drawHeight);
+  } else {
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  }
   if (isMobileDevice()) {
     return canvas.toDataURL("image/jpeg", 0.3).replace(/^data:image\/jpeg;base64,/, "");
   }
@@ -88106,15 +88123,14 @@ function evictNovelAIUrlCache(rawOtherSite, endpointPath = "/ai/generate-image")
   const normalizedPath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
   workingNovelAIUrlCache.delete(`${rawOtherSite}|${normalizedPath}`);
 }
-function getNovelAICandidateUrls(endpointPath = "/ai/generate-image") {
-  const settings3 = extension_settings65[extensionName];
-  if (settings3.novelaisite === "\u5B98\u7F51") {
+function getNovelAICandidateUrls(endpointPath = "/ai/generate-image", { novelaisite, novelaiOtherSite } = extension_settings65[extensionName]) {
+  if (novelaisite === "\u5B98\u7F51") {
     return {
       candidates: [`https://image.novelai.net${endpointPath}`],
       rawOtherSite: ""
     };
   }
-  const otherSite = normalizeNovelAIOtherSiteUrl(settings3.novelaiOtherSite);
+  const otherSite = normalizeNovelAIOtherSiteUrl(novelaiOtherSite);
   if (!otherSite) {
     throw new Error("\u5DF2\u9009\u62E9\u7B2C\u4E09\u65B9\u7AD9\u70B9\uFF0C\u4F46\u672A\u586B\u5199 novelaiOtherSite \u5730\u5740");
   }
@@ -88169,7 +88185,7 @@ async function postNovelAIWithFallback({
         body,
         signal
       });
-      if (preciseReferenceUpload && response.status === 415) {
+      if (preciseReferenceUpload?.toJson && response.status === 415) {
         await response.body?.cancel().catch(() => {});
         addLog(`${logPrefix} 接口拒绝 multipart（HTTP 415），改用 JSON 发送同一组参考图。`);
         response = await fetch(currentUrl, {
@@ -88283,10 +88299,20 @@ async function postNovelAIWithFallback({
   }
   throw new Error(`${logPrefix} \u672A\u80FD\u83B7\u5F97\u6709\u6548\u54CD\u5E94`);
 }
-function buildPreciseReferenceUpload(payload, authorization) {
+function buildPreciseReferenceUpload(payload, authorization, transport) {
+  const references = payload.parameters.director_reference_images_cached;
+  if (transport === "json") {
+    const imageBytes = references.reduce((total, ref) => total + ref.data.length, 0);
+    const summary = `${references.length} 张参考图，Base64 共 ${(imageBytes / 1048576).toFixed(2)} MiB`;
+    addLog(`[NovelAI] V5 精准参考使用 JSON 兼容上传（${summary}）`);
+    return {
+      body: JSON.stringify(payload),
+      headers: getDirectHeaders3("application/json", authorization),
+      preciseReferenceUpload: { summary }
+    };
+  }
   const parameters = { ...payload.parameters };
   delete parameters.stream;
-  const references = parameters.director_reference_images_cached;
   const form = new FormData();
   const parts = references.map(({ cache_secret_key }, index) => ({ cache_secret_key, data: `director_ref_${index}` }));
   form.append("request", new Blob([JSON.stringify({
@@ -88761,7 +88787,7 @@ async function hashPreciseReferenceImage(image) {
   const cryptoLib = await loadcrypto();
   return cryptoLib.SHA256(cryptoLib.lib.WordArray.create(bytes)).toString();
 }
-async function applyPreciseCharacterReferenceGroup(preset_data) {
+async function applyPreciseCharacterReferenceGroup(preset_data, transport) {
   const settings3 = extension_settings65[extensionName];
   const groups = settings3.preciseCharRefGroups || {};
   const currentGroupId = settings3.preciseCharRefGroupId;
@@ -88798,11 +88824,15 @@ async function applyPreciseCharacterReferenceGroup(preset_data) {
   preset_data.director_reference_information_extracted = [];
   preset_data.director_reference_strength_values = [];
   preset_data.director_reference_secondary_strength_values = [];
+  const useMultipart = transport === "multipart";
   for (const ref of activeReferences) {
     try {
-      const { data: image } = await getConfigFile(ref.imageId, { kind: "image" });
-      const processedImage = await processReferenceImage(image, { v5PreciseReference: true });
-      const cacheSecretKey = await hashPreciseReferenceImage(processedImage);
+      const image = useMultipart ? (await getConfigFile(ref.imageId, { kind: "image" })).data : await getConfigImage(ref.imageId);
+      if (!image) {
+        throw new Error(`读取参考图失败（${ref.imageId}）`);
+      }
+      const processedImage = await processReferenceImage(image, { v5ReferenceTransport: transport });
+      const cacheSecretKey = useMultipart ? await hashPreciseReferenceImage(processedImage) : generateRandomUUID();
       const baseCaption = resolvePreciseBaseCaption(ref);
       preset_data.director_reference_images_cached.push({
         cache_secret_key: cacheSecretKey,
@@ -89430,10 +89460,13 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
     "nai-diffusion-4-5-full",
     "nai-diffusion-4-5-curated"
   ].includes(baseModel);
-  const isBrowserClient = extension_settings65[extensionName].client !== "jiuguan";
+  const { client, novelaisite, novelaiOtherSite } = extension_settings65[extensionName];
+  const isBrowserClient = client !== "jiuguan";
+  const isOfficialSite = novelaisite === "\u5B98\u7F51";
+  const v5ReferenceTransport = isOfficialSite ? "multipart" : "json";
   if (isSettingTrue3(extension_settings65[extensionName].nai5PreciseCharRef) && isNAI5 && !isMediumEffort && isBrowserClient) {
     try {
-      await applyPreciseCharacterReferenceGroup(preset_data);
+      await applyPreciseCharacterReferenceGroup(preset_data, v5ReferenceTransport);
     } catch (error) {
       console.error("[PreciseCharRef] Unexpected error in Precise Character Reference:", error);
       addLog(`[PreciseCharRef] \u9519\u8BEF: \u7CBE\u51C6\u89D2\u8272\u53C2\u8003\u5E94\u7528\u5931\u8D25: ${error.message}`);
@@ -89532,16 +89565,15 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
     cfgScale: payload.scale
   });
   const loggablePayload = createLoggableNovelAIPayload(payload);
-  if (extension_settings65[extensionName].client != "jiuguan") {
+  if (isBrowserClient) {
     addLog(`\u6700\u7EC8\u751F\u56FE\u53C2\u6570 (payload): ${JSON.stringify(loggablePayload, null, 2)}`);
   }
-  if (extension_settings65[extensionName].novelaisite != "\u5B98\u7F51") {
-    if (extension_settings65[extensionName].client == "jiuguan") {
+  if (!isOfficialSite) {
+    if (!isBrowserClient) {
       taskQueue.completeTask(taskId, false);
       throw new Error("\u9152\u9986\u7AEF\u4E0D\u652F\u6301\u81EA\u5B9A\u4E49\u7AD9\u70B9\uFF01");
     }
-    let otherSite = normalizeNovelAIOtherSiteUrl(extension_settings65[extensionName].novelaiOtherSite);
-    if (!otherSite) {
+    if (!normalizeNovelAIOtherSiteUrl(novelaiOtherSite)) {
       taskQueue.completeTask(taskId, false);
       throw new Error("\u5DF2\u9009\u62E9\u7B2C\u4E09\u65B9\u7AD9\u70B9\uFF0C\u4F46\u672A\u586B\u5199 novelaiOtherSite \u5730\u5740");
     }
@@ -89569,7 +89601,7 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
       }
     }
     resetGenerationTimeout(NOVELAI_TIMEOUT_SECONDS);
-    if (extension_settings65[extensionName].client == "jiuguan") {
+    if (!isBrowserClient) {
       const read = await fetch("/api/secrets/read", {
         method: "POST",
         headers: getRequestHeaders(window.token),
@@ -89636,9 +89668,9 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
     } else {
       const authorization = "Bearer " + access_token;
       const generationRequest = { input: prompt2, model: actualModel, action: "generate", parameters: payload, use_new_shared_trial: true };
-      const { candidates, rawOtherSite } = getNovelAICandidateUrls("/ai/generate-image");
+      const { candidates, rawOtherSite } = getNovelAICandidateUrls("/ai/generate-image", { novelaisite, novelaiOtherSite });
       const hasPreciseReferences = isNAI5 && payload.director_reference_images_cached?.length > 0;
-      const request = hasPreciseReferences ? buildPreciseReferenceUpload(generationRequest, authorization) : {
+      const request = hasPreciseReferences ? buildPreciseReferenceUpload(generationRequest, authorization, v5ReferenceTransport) : {
         headers: getDirectHeaders3("application/json", authorization),
         body: JSON.stringify(generationRequest)
       };
@@ -89686,8 +89718,8 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
     }
     return { image: imageUrl, change: change_ || "", genParams: _nai_gen_params };
   } catch (error) {
-    if (extension_settings65[extensionName].novelaisite !== "\u5B98\u7F51") {
-      const otherSite = normalizeNovelAIOtherSiteUrl(extension_settings65[extensionName].novelaiOtherSite);
+    if (!isOfficialSite) {
+      const otherSite = normalizeNovelAIOtherSiteUrl(novelaiOtherSite);
       evictNovelAIUrlCache(otherSite, "/ai/generate-image");
     }
     isTaskAborted = error.name === "AbortError" || error.message === "\u4EFB\u52A1\u5DF2\u53D6\u6D88" || abortController.signal.aborted || error.message?.includes("\u8D85\u65F6");
