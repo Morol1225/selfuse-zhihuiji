@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0';
+const DNA_VERSION = '3.0.1';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -79,6 +79,13 @@ let chatu8Adapters;
 /* ------------------------------ 默认设置 ------------------------------ */
 const DEFAULTS = {
     enabled: false,
+    globalOffCards: {},
+    defaultPresetLib: '',
+    defaultPresetGen: '',
+    defaultPresetRanobe: '',
+    stProxyLib: false,
+    stProxyGen: false,
+    stProxyRanobe: false,
     followMode: 'chat',        // 档案按什么分库：global=全局共用一份 / card=跟随角色卡（同卡各存档共用） / chat=跟随角色卡存档（每个存档一份）
     updateExisting: true,      // AI自动更新档案库：同名角色按当前剧情更新
     libStream: true,           // 档案库流式输出：开着能实时看到 AI 写的字；关掉就等整段回来（只影响档案库）
@@ -267,6 +274,7 @@ function loadSettings() {
     out.autoMinChars = clampInt(out.autoMinChars, 0, 100000, 0);
     /* 发送范围设置已删掉：只保留「把正文里出场角色的 DNA 发给 LLM」这一种行为 */
     delete out.sendMode;
+    if (!out.globalOffCards || typeof out.globalOffCards !== 'object' || Array.isArray(out.globalOffCards)) out.globalOffCards = {};
     if (!out.presets || typeof out.presets !== 'object' || Array.isArray(out.presets)) out.presets = {};
     if (!out.presetsGen || typeof out.presetsGen !== 'object' || Array.isArray(out.presetsGen)) out.presetsGen = {};
     if (typeof out.genPresetName !== 'string') out.genPresetName = '';
@@ -475,7 +483,10 @@ function shortChatName(id) {
 
 /* 角色卡这一层（不含存档）的键 */
 function cardBaseKey() {
-    if (followMode() === 'global') return SHARED;
+    return followMode() === 'global' ? SHARED : activeCardIdentity();
+}
+
+function activeCardIdentity() {
     const ctx = getContext();
     if (ctx.groupId) {
         const g = (ctx.groups || []).find((x) => x.id === ctx.groupId);
@@ -577,10 +588,6 @@ function globalEntries() {
     return out;
 }
 
-function isGlobalName(name) {
-    return !!(name && globalEntries()[name]);
-}
-
 /* 这个名字的档案实际躺在哪个库里：当前库优先，其次是共用库里的全局角色。
    返回的是真库对象，改它才改得动；currentEntries() 是合并出来的视图，只适合读。 */
 function libOfName(name) {
@@ -596,16 +603,21 @@ function setGlobalRecord(name, on) {
     if (!name) return false;
     const curKey = cardKey();
     const cur = bucket(curKey, true);
-    if (!cur) return false;
+    if (!cur) { toast('找不到当前档案库：先选中一张角色卡，或先建一条档案再试', 'error'); return false; }
     if (on) {
         const rec = cur.entries[name] || (S.records[SHARED] && S.records[SHARED].entries && S.records[SHARED].entries[name]);
-        if (!rec) return false;
-        if (rec._global) return false;
+        if (!rec) { toast('找不到「' + name + '」这条档案，可能刚被删掉了', 'error'); return false; }
+        if (curKey === SHARED && rec._global) { toast('「' + name + '」已经是全局角色了', 'info'); return false; }
         if (curKey === SHARED) {
             rec._global = true;
         } else {
             const g = bucket(SHARED, true);
-            if (g.entries[name] && g.entries[name] !== rec) { toast('全局库里已经有同名角色了：' + name, 'error'); return false; }
+            if (g.entries[name] && g.entries[name] !== rec) {
+                /* 同名一律不上传，避免两边打架。要传就把其中一个改名，或先取消那条的全局。 */
+                toast('全局库里已经有同名角色「' + name + '」了，不能重复设为全局', 'error');
+                log('未上传：全局库里已有同名角色「' + name + '」', 'error');
+                return false;
+            }
             rec._global = true;
             g.entries[name] = rec;
             delete cur.entries[name];
@@ -623,6 +635,7 @@ function setGlobalRecord(name, on) {
         if (curKey === SHARED) {
             delete rec._global;
         } else {
+            if (cur.entries[name]) { toast('本卡已有同名副本，先改名再移回本卡', 'error'); return false; }
             delete rec._global;
             if (g && g.entries[name]) delete g.entries[name];
             cur.entries[name] = rec;
@@ -637,13 +650,13 @@ function setGlobalRecord(name, on) {
     return true;
 }
 
-function toggleGlobalRecord(name) {
-    return setGlobalRecord(name, !isGlobalName(name));
-}
-
 function currentEntries() {
     const b = bucket(cardKey(), false);
     const local = (b && b.entries) || {};
+    if (!globalBoxOn()) {
+        if (cardKey() !== SHARED) return local;
+        return Object.fromEntries(Object.entries(local).filter(([, rec]) => !rec._global));
+    }
     const gl = globalEntries();
     if (!Object.keys(gl).length) return local;
     /* 浅合并：值还是原来那些对象引用，所以直接改 rec._locked 这类字段照样落到真身上；
@@ -839,14 +852,8 @@ function recordSame(oldRec, newRec) {
     return true;
 }
 
-function recordHistory(name) {
-    const rec = currentEntries()[name];
-    return (rec && Array.isArray(rec._hist)) ? rec._hist : [];
-}
-
 /* 回档：把这一版原样写回档案。当前这一版也会被压进历史，所以点错了还能再回回来。 */
-function restoreHistory(name, idx) {
-    const b = libOfName(name) || bucket(cardKey(), true);
+function restoreHistory(name, idx, b = libOfName(name)) {
     if (!b) return false;
     const rec = b.entries[name];
     if (!rec) return false;
@@ -856,9 +863,11 @@ function restoreHistory(name, idx) {
     const out = { '姓名': name };
     for (const k of Object.keys(snap)) {
         /* 锁 / 强制发送是「现在的状态」，不跟着旧版本一起退回去 */
-        if (k === '_hist' || k === '_locked' || k === '_forceSend') continue;
+        if (['_hist', '_locked', '_forceSend', '_global', '_fieldLocks'].includes(k)) continue;
         out[k] = snap[k];
     }
+    if (rec._global) out._global = true;
+    if (rec._fieldLocks) out._fieldLocks = rec._fieldLocks;
     if (rec._locked) out._locked = true;
     if (rec._forceSend) out._forceSend = true;
     out._updated = snap._updated || Date.now();
@@ -877,7 +886,7 @@ function saveRecord(profile, floor) {
     if (!name) return 'skipped';
     const curLib = bucket(cardKey(), true);
     /* 这条已经是全局角色：更新也要更新那一份，不然当前库会另外长出一条影子档案 */
-    const b = globalEntries()[name] ? bucket(SHARED, true) : curLib;
+    const b = !curLib.entries[name] && globalBoxOn() && globalEntries()[name] ? bucket(SHARED, true) : curLib;
     const fi = formInfo(name);
     /* 形态档案：同一角色同一形态只留一条。标记变了（[当前] ↔ [非当前]）也算同一条，
        以这次的新内容为准，旧名字那条退场，避免同一个形态在库里出现两份。
@@ -916,6 +925,7 @@ function saveRecord(profile, floor) {
     }
     const old = b.entries[name] || (sameName ? b.entries[sameName] : null);
     /* 锁定的档案：AI 一律不许改（自动记录 / 手动生成都会走到这里被挡住） */
+    if (b === S.records[SHARED] && old?._global && !globalBoxOn()) return 'skipped';
     if (old && old._locked) return 'locked';
     if (old && !S.updateExisting) return 'skipped';
     /* 保留旧模板/自定义模板留下的字段，避免换模板后下一次 AI 更新静默删数据。 */
@@ -934,10 +944,12 @@ function saveRecord(profile, floor) {
         if (old && k === ALIAS_FIELD) rec[k] = aliasMerge(old[k], rec[k]);
         /* 这个字段被锁住 → 一律照抄老值。老值是空的就保持空：
            以前要求"老值非空"才锁，结果是空字段锁了照样能被 AI 填进去 */
-        if (old && fieldLocked(name, k)) rec[k] = String(old[k] == null ? '' : old[k]);
+        if (old && fieldLocked(sameName || name, k, old)) rec[k] = String(old[k] == null ? '' : old[k]);
     }
     /* 强制发送是用户自己勾的，AI 更新档案时不能丢 */
     if (old && old._forceSend) rec._forceSend = true;
+    if (b === S.records[SHARED] && old?._global) rec._global = true;
+    if (old?._fieldLocks) rec._fieldLocks = old._fieldLocks;
     rec._updated = Date.now();
     rec._floor = floor || '';
     /* 留档：这次真有改动才把「上一版」压进历史；内容一模一样就不留（免得空写把 3 份冲掉） */
@@ -947,7 +959,7 @@ function saveRecord(profile, floor) {
     if (old && !recordSame(old, rec)) rec._hist = [snapshotRecord(old)].concat(prevHist).slice(0, HIST_MAX);
     else if (prevHist.length) rec._hist = prevHist.slice(0, HIST_MAX);
     if (sameName && b.entries[sameName]) {
-        moveFieldLocks(sameName, name);
+        if (!old._fieldLocks) moveFieldLocks(sameName, name);
         delete b.entries[sameName];
     }
     b.entries[name] = rec;
@@ -959,14 +971,14 @@ function saveRecord(profile, floor) {
 }
 
 /* 点「回档」：确认后把档案写回那一版（当前这版进历史，等于可撤销） */
-function onHistRestore(name, idx) {
-    const hist = recordHistory(name);
+function onHistRestore(name, idx, lib = libOfName(name)) {
+    const hist = lib?.entries[name]?._hist || [];
     const snap = hist[idx];
     if (!snap) { toast('这份存档已经不在了', 'error'); return false; }
-    if (isLocked(name)) { toast('「' + name + '」已锁定，先点小锁解锁再回档', 'error'); return false; }
+    if (lib.entries[name]._locked) { toast('「' + name + '」已锁定，先点小锁解锁再回档', 'error'); return false; }
     const when = fmtTime(snap._updated) || '（没有时间）';
     if (!confirm('把「' + name + '」回档到 ' + when + ' 那一版？\n\n当前这一版会留在历史里（点错了还能再回回来），历史最多存 ' + HIST_MAX + ' 份。')) return false;
-    if (!restoreHistory(name, idx)) { toast('回档失败，这份存档可能已经不在了', 'error'); return false; }
+    if (!restoreHistory(name, idx, lib)) { toast('回档失败，这份存档可能已经不在了', 'error'); return false; }
     selected = name;
     viewingHist = '';
     renderList();
@@ -983,8 +995,7 @@ function isLocked(name) {
     return !!(rec && rec._locked);
 }
 
-function setLock(name, on) {
-    const rec = currentEntries()[name];
+function setLock(name, on, rec = currentEntries()[name]) {
     if (!rec) return false;
     if (on) rec._locked = true; else delete rec._locked;
     saveSettings(true);
@@ -993,23 +1004,17 @@ function setLock(name, on) {
 
 /* 强制发送：勾上以后，每次发送数据都会把这条档案一起带上，
    不看正文里有没有提到它（原来的规则是只发「这一轮出场的角色」）。 */
-function isForceSend(name) {
-    const rec = currentEntries()[name];
-    return !!(rec && rec._forceSend);
-}
-
-function setForceSend(name, on) {
-    const rec = currentEntries()[name];
+function setForceSend(name, on, rec = currentEntries()[name]) {
     if (!rec) return false;
     if (on) rec._forceSend = true; else delete rec._forceSend;
     saveSettings(true);
     return true;
 }
 
-function toggleForceSend(name) {
-    if (!name) return false;
-    const next = !isForceSend(name);
-    if (!setForceSend(name, next)) return false;
+function toggleForceSend(name, rec = currentEntries()[name]) {
+    if (!rec) return false;
+    const next = !rec._forceSend;
+    setForceSend(name, next, rec);
     log(next ? ('已开启「' + name + '」的强制发送：以后每次发送都会带上它')
         : ('已关闭「' + name + '」的强制发送'));
     toast(next ? ('「' + name + '」以后每次发送都会带上') : ('「' + name + '」不再强制发送'));
@@ -1017,10 +1022,10 @@ function toggleForceSend(name) {
     return true;
 }
 
-function toggleLock(name) {
-    if (!name) return false;
-    const next = !isLocked(name);
-    if (!setLock(name, next)) return false;
+function toggleLock(name, rec = currentEntries()[name]) {
+    if (!rec) return false;
+    const next = !rec._locked;
+    setLock(name, next, rec);
     log(next ? ('已锁定「' + name + '」，AI 不会再改它') : ('已解锁「' + name + '」，AI 可以继续更新'));
     toast(next ? ('已锁定「' + name + '」') : ('已解锁「' + name + '」'));
     renderList();
@@ -1028,12 +1033,11 @@ function toggleLock(name) {
 }
 
 function setAllLocks(on) {
-    const entries = currentEntries();
-    const names = Object.keys(entries);
-    if (!names.length) { toast('本库还是空的'); return; }
+    const records = new Set(Object.values(currentEntries()));
+    if (globalBoxOn()) Object.values(globalEntries()).forEach(rec => records.add(rec));
+    if (!records.size) { toast('本库还是空的'); return; }
     let n = 0;
-    for (const nm of names) {
-        const rec = entries[nm];
+    for (const rec of records) {
         if (!rec) continue;
         if (on) { if (!rec._locked) { rec._locked = true; n++; } }
         else if (rec._locked) { delete rec._locked; n++; }
@@ -1064,7 +1068,8 @@ function fieldLockKey(name, k) {
     return String(name == null ? '' : name) + FIELD_LOCK_SEP + String(k == null ? '' : k);
 }
 
-function fieldLocked(name, k) {
+function fieldLocked(name, k, rec) {
+    if (rec?._fieldLocks) return !!rec._fieldLocks[k];
     const F = S.fieldLocks;
     if (!F || typeof F !== 'object') return false;
     return !!F[fieldLockKey(name, k)];
@@ -1090,7 +1095,13 @@ function removeFieldLocks(name) {
     }
 }
 
-function setFieldLock(name, k, on) {
+function setFieldLock(name, k, on, rec = currentEntries()[name]) {
+    if (rec?._fieldLocks) {
+        if (on) rec._fieldLocks[k] = true;
+        else delete rec._fieldLocks[k];
+        saveSettings(true);
+        return;
+    }
     if (!S.fieldLocks || typeof S.fieldLocks !== 'object' || Array.isArray(S.fieldLocks)) S.fieldLocks = {};
     const key = fieldLockKey(name, k);
     if (on) S.fieldLocks[key] = true; else delete S.fieldLocks[key];
@@ -1112,7 +1123,8 @@ function migrateFieldLocks() {
 }
 
 /* 某个角色身上被锁的字段（不传名字就给全部带角色前缀的键，方便排查） */
-function lockedFieldNames(name) {
+function lockedFieldNames(name, rec = currentEntries()[name]) {
+    if (rec?._fieldLocks) return Object.keys(rec._fieldLocks).filter(k => rec._fieldLocks[k]);
     const F = S.fieldLocks || {};
     const all = Object.keys(F).filter((k) => F[k]);
     if (name == null) return all;
@@ -1120,10 +1132,10 @@ function lockedFieldNames(name) {
     return all.filter((k) => k.indexOf(pre) === 0).map((k) => k.slice(pre.length));
 }
 
-function toggleFieldLock(name, k) {
+function toggleFieldLock(name, k, rec = currentEntries()[name]) {
     if (!k) return false;
-    const next = !fieldLocked(name, k);
-    setFieldLock(name, k, next);
+    const next = !fieldLocked(name, k, rec);
+    setFieldLock(name, k, next, rec);
     const who = String(name == null ? '' : name);
     log(next ? ('已锁住「' + who + '」的字段「' + k + '」：AI 不会改写它，手动也不能编辑')
         : ('已解锁「' + who + '」的字段「' + k + '」'));
@@ -1132,11 +1144,10 @@ function toggleFieldLock(name, k) {
     return true;
 }
 
-function deleteRecord(name) {
-    const b = libOfName(name);
+function deleteRecord(name, b = libOfName(name)) {
     if (!b || !b.entries[name]) return false;
+    if (!b.entries[name]._fieldLocks) removeFieldLocks(name);
     delete b.entries[name];
-    removeFieldLocks(name);
     b.updated = Date.now();
     saveSettings(true);
     return true;
@@ -1942,10 +1953,10 @@ function libPresetNameOfCard() {
     const bag = S.presets || {};
     const k = cardKey();
     const has = !!(map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, k));
-    /* 这张卡还没单独选过 → 沿用原来那份全局选择，老用户不会被重置 */
-    let name = has ? String(map[k] == null ? '' : map[k]) : String(S.presetName == null ? '' : S.presetName);
-    if (name && !bag[name]) name = '';   /* 那份预设被删了 → 回退到第一个 */
-    return name;
+    if (has && bag[map[k]]) return map[k];
+    // Preserve the inherited selection for locks saved before per-card defaults existed.
+    if (libPresetLocked()) return bag[S.presetName] ? S.presetName : Object.keys(bag)[0] || '';
+    return defaultPresetOf('lib') || (!has && bag[S.presetName] ? S.presetName : '');
 }
 
 function libPresetLocked() {
@@ -1969,7 +1980,10 @@ function setPresetNameOfScope(scope, name) {
 function setLibPresetLock(on) {
     if (!S.presetLockByCard || typeof S.presetLockByCard !== 'object' || Array.isArray(S.presetLockByCard)) S.presetLockByCard = {};
     const k = cardKey();
-    if (on) S.presetLockByCard[k] = true; else delete S.presetLockByCard[k];
+    if (on) {
+        S.presetNameByCard[k] = activePresetName('lib');
+        S.presetLockByCard[k] = true;
+    } else delete S.presetLockByCard[k];
     saveSettings(true);
     renderPresetCard('lib');
 }
@@ -1988,7 +2002,38 @@ function activePresetName(scope) {
     const cur = scope === 'gen' ? S.genPresetName
         : (scope === 'ranobe' ? S.ranobePresetName : libPresetNameOfCard());
     if (cur && presetBag(scope)[cur]) return cur;
+    /* 没选中 / 选的那份被删了 → 落到用户指定的默认预设，最后才是列表里第一个 */
+    const def = defaultPresetOf(scope);
+    if (def) return def;
     return names[0] || '';
+}
+
+/* 用户指定的「默认预设」（三个 scope 各一份）。预设被删了就当没设。 */
+function defaultPresetKey(scope) {
+    if (scope === 'gen') return 'defaultPresetGen';
+    if (scope === 'ranobe') return 'defaultPresetRanobe';
+    return 'defaultPresetLib';
+}
+
+function defaultPresetOf(scope) {
+    const v = S[defaultPresetKey(scope)];
+    const bag = presetBag(scope);
+    return (v && bag[v]) ? String(v) : '';
+}
+
+function setDefaultPreset(scope, name) {
+    const bag = presetBag(scope);
+    const target = String(name || activePresetName(scope) || '');
+    if (!target || !bag[target]) {
+        toast('先在「当前预设」里选一份（或先导入预设），再设为默认', 'error');
+        return false;
+    }
+    S[defaultPresetKey(scope)] = target;
+    saveSettings(true);
+    toast('已把「' + target + '」设为默认预设');
+    log('默认预设已改为「' + target + '」');
+    renderPresetCard(scope);
+    return true;
 }
 
 function presetEntries(name, scope) {
@@ -2212,20 +2257,21 @@ function importPreset(ev, scope) {
             const found = pickPresetsFromFile(data);
             const names = Object.keys(found);
             if (!names.length) throw new Error('文件里没找到 entries 条目（不是上下文预设格式？）');
+            const previousName = activePresetName(scope);
             const now = Date.now();
             for (const n of names) {
                 bag[n] = { entries: found[n], importedAt: now, source: file.name };
             }
-            const switched = setPresetNameOfScope(scope, names[0]);
+            if (!previousName || previousName !== activePresetName(scope)) setPresetNameOfScope(scope, previousName || names[0]);
             S[presetKey(scope, 'Enabled')] = true;
             saveSettings(true);
             const mirrored = mirrorToChatu8(names, scope);
             renderPresetCard(scope);
             log('已导入上下文预设：' + names.join('、') + '（' + found[names[0]].length + ' 条，已启用）');
             if (mirrored) log('已同步登记到智绘姬「LLM」页签的上下文预设列表');
-            toast(switched
-                ? ('已导入上下文预设：' + names[0] + '（' + found[names[0]].length + ' 条）')
-                : ('已导入上下文预设：' + names[0] + '（这张卡已锁定，预设没切过去）'));
+            toast(previousName
+                ? ('已导入上下文预设：' + names[0] + '（' + found[names[0]].length + ' 条，当前预设没变）')
+                : ('已导入上下文预设：' + names[0] + '（' + found[names[0]].length + ' 条，已设为当前预设）'));
         } catch (e) {
             log('导入上下文预设失败：' + (e && e.message ? e.message : e), 'error');
             toast('导入失败：' + (e && e.message ? e.message : e), 'error');
@@ -2269,7 +2315,17 @@ function exportPreset(scope) {
     toast('已导出「' + n + '」');
 }
 
-/* 改预设名字：DNA 这边改名，智绘姬那份副本也跟着改 */
+function updatePresetReferences(scope, oldName, newName) {
+    for (const key of [defaultPresetKey(scope), presetKey(scope, 'Name')]) {
+        if (S[key] === oldName) S[key] = newName;
+    }
+    if (scope === 'lib') {
+        for (const [card, name] of Object.entries(S.presetNameByCard)) {
+            if (name === oldName) S.presetNameByCard[card] = newName;
+        }
+    }
+}
+
 function renamePreset(scope) {
     const bag = presetBag(scope);
     const old = activePresetName(scope);
@@ -2283,22 +2339,14 @@ function renamePreset(scope) {
 
     bag[next] = bag[old];
     delete bag[old];
-    const switchedByRename = setPresetNameOfScope(scope, next);
-    saveSettings(true);
-    if (scope === 'gen' || scope === 'ranobe') {
-        renderPresetCard(scope);
-        log(presetScopeLabel(scope) + '预设改名：' + old + ' → ' + next);
-        toast('已改名为「' + next + '」');
-        return;
+    updatePresetReferences(scope, old, next);
+    if (activePresetName(scope) !== next) {
+        if (scope === 'lib' && libPresetLocked()) S.presetNameByCard[cardKey()] = next;
+        else setPresetNameOfScope(scope, next);
     }
-
-    /* 独立版只读：不再同步改智绘姬 test_context_profiles 里的那份副本。 */
-
+    saveSettings(true);
     renderPresetCard(scope);
-    log('预设改名：' + old + ' → ' + next);
-    toast(switchedByRename
-        ? ('已改名为「' + next + '」')
-        : ('已改名为「' + next + '」（这张卡已锁定，没自动切过去）'));
+    toast('已改名为「' + next + '」');
 }
 
 /* 「保存」：把当前这份预设立刻落盘。档案库那份还会同步给智绘姬 LLM 页签里的副本，
@@ -2325,8 +2373,7 @@ function removePreset(scope) {
     if (!n) { toast('还没有导入预设'); return; }
     if (!confirm('删除预设「' + n + '」？' + ((scope === 'gen' || scope === 'ranobe') ? '' : '\n（智绘姬「LLM」页签里那份不会被删）'))) return;
     delete presetBag(scope)[n];
-    const rest = presetNames(scope)[0] || '';
-    setPresetNameOfScope(scope, rest);
+    updatePresetReferences(scope, n, '');
     if (!presetNames(scope).length) S[presetKey(scope, 'Enabled')] = false;
     saveSettings(true);
     renderPresetCard(scope);
@@ -3200,6 +3247,10 @@ function renderPresetCard(scope) {
     const name = activePresetName(scope);
     const list = presetEntries(name, scope);
     const on = presetEnabledOf(scope) && names.length > 0;
+
+    const defaultName = defaultPresetOf(scope);
+    q('presetDefaultLabel').textContent = defaultName ? '默认：' + defaultName : '尚未设置默认预设';
+    q('presetSetDefault').disabled = !name || name === defaultName;
 
     const sel = q('presetSelect');
     if (sel) {
@@ -4109,6 +4160,11 @@ function renderChannelBox(scope) {
         + '</div></div>';
 
     if (!isVertex) {
+        const on = S[proxySettingKey(scope)] === true;
+        html += '<button type="button" class="st-chatu8-btn dna-proxy-btn' + (on ? ' is-on' : '') +
+            '" aria-pressed="' + on + '" data-dna-proxy="' + sc +
+            '" title="由酒馆后端转发此页签的 OpenAI 兼容请求"><i class="fa-solid fa-server"></i> 酒馆后端代理' +
+            (on ? '（已启用）' : '') + '</button>';
         box.innerHTML = html;
         return;
     }
@@ -4212,6 +4268,15 @@ function bindLlmChannelControls(tab) {
     tab.addEventListener('click', (e) => {
         const t = e.target;
         if (!t || !t.closest) return;
+        const proxy = t.closest('[data-dna-proxy]');
+        if (proxy) {
+            const scope = proxy.dataset.dnaProxy;
+            const key = proxySettingKey(scope);
+            S[key] = !S[key];
+            saveSettings(true);
+            renderChannelBox(scope);
+            return;
+        }
         const b = t.closest('[data-dna-channel]');
         if (b) {
             e.preventDefault();
@@ -4412,8 +4477,16 @@ async function readOpenAIStream(res, onDelta, signal) {
     return acc;
 }
 
+function proxySettingKey(scope) {
+    if (scope === 'gen') return 'stProxyGen';
+    if (scope === 'ranobe') return 'stProxyRanobe';
+    return 'stProxyLib';
+}
+
 async function callOpenAI(prompt, api, signal, replyMax, onDelta, scope) {
-    const url = openAiEndpoint(api.url, '/chat/completions');
+    const endpoint = openAiEndpoint(api.url, '/chat/completions');
+    const useProxy = S[proxySettingKey(scope)] === true;
+    const url = useProxy ? '/api/backends/chat-completions/generate' : endpoint;
     const plan = applyBreakthrough({}, normalizeMessages(prompt));
     /* 真要挂 tools 时正文在 tool_calls 里、而且不能流式，整段生成完才有内容；
        这段时间回复框空着像卡死，先写一条「正在处理」提示（不挂 tools 就完全不显示）。 */
@@ -4430,9 +4503,23 @@ async function callOpenAI(prompt, api, signal, replyMax, onDelta, scope) {
        那种模式下正文在 tool_calls 里，流式分片拼起来很容易缺内容。 */
     const wantStream = !!onDelta && !plan.tools;
     if (wantStream) body.stream = true;
+    let headers = apiHeaders(api);
+    if (useProxy) {
+        if (!endpoint.toLowerCase().endsWith('/chat/completions')) throw new Error('酒馆后端代理需要 OpenAI 兼容的 chat/completions 地址');
+        body.chat_completion_source = 'custom';
+        body.custom_url = endpoint.slice(0, -'/chat/completions'.length);
+        // SillyTavern reads YAML here. JSON preserves quoting and is valid YAML.
+        // Set Authorization explicitly even for a keyless profile to override the server's custom key.
+        const upstreamHeaders = { Authorization: '' };
+        for (const [name, value] of Object.entries(headers)) {
+            upstreamHeaders[name.toLowerCase() === 'authorization' ? 'Authorization' : name] = value;
+        }
+        body.custom_include_headers = JSON.stringify(upstreamHeaders);
+        headers = getRequestHeaders();
+    }
     const res = await fetch(url, {
         method: 'POST',
-        headers: apiHeaders(api),
+        headers,
         body: JSON.stringify(body),
         signal
     });
@@ -4451,7 +4538,7 @@ async function callOpenAI(prompt, api, signal, replyMax, onDelta, scope) {
             delete body.stream;
             const res2 = await fetch(url, {
                 method: 'POST',
-                headers: apiHeaders(api),
+                headers,
                 body: JSON.stringify(body),
                 signal
             });
@@ -5271,8 +5358,7 @@ function formInfo(name) {
 }
 
 /* 把档案名按本名分组：爱丽丝 → 它的全部形态（当前形态排最前） */
-function formGroups() {
-    const entries = currentEntries();
+function formGroups(entries = currentEntries()) {
     const map = new Map();
     for (const name of Object.keys(entries)) {
         const info = formInfo(name);
@@ -5297,29 +5383,31 @@ function retagName(name, tag) {
 
 /* 把某个形态设为 [当前]：目标打 [当前] 并填本名，同组其它改 [非当前] 并清空本名。
    锁定的档案一律不动（锁就是「AI 别碰这条」）。返回改动列表。 */
-function setCurrentForm(base, targetName) {
-    const entries = currentEntries();
-    const list = formGroups().get(base) || [];
+function setCurrentForm(base, targetName, libraryEntries) {
+    const entries = libraryEntries || currentEntries();
+    const list = formGroups(entries).get(base) || [];
     if (!list.some((x) => x.name === targetName)) return [];
     /* 目标这条锁着 → 整个切换都不做。只改别人的话，会变成「一个 [当前] 都没有」。 */
     if (!entries[targetName] || entries[targetName]._locked) return [];
+    const globalTarget = !!entries[targetName]._global;
     const changed = [];
     for (const x of list) {
         const rec = entries[x.name];
-        if (!rec) continue;
-        if (rec._locked) continue;
+        if (!rec || rec._locked) continue;
+        if (libraryEntries && libraryEntries === S.records[SHARED]?.entries && !!rec._global !== globalTarget) continue;
         const isTarget = (x.name === targetName);
         if (!isTarget && x.info.isSealed) continue;   /* 永久封印保持原样 */
         const tag = isTarget ? '当前' : '非当前';
         const nn = retagName(x.name, tag);
+        const target = libraryEntries || libOfName(x.name).entries;
         if (nn !== x.name) {
-            delete entries[x.name];
-            moveFieldLocks(x.name, nn);
-            if (entries[nn]) {
+            delete target[x.name];
+            if (!rec._fieldLocks) moveFieldLocks(x.name, nn);
+            if (target[nn]) {
                 /* 目标名上已经有一条（AI 刚写的新版）→ 旧这条退场，别覆盖新版 */
-                entries[nn]['本名'] = isTarget ? base : '';
+                target[nn]['本名'] = isTarget ? base : '';
             } else {
-                entries[nn] = rec;
+                target[nn] = rec;
                 rec['本名'] = isTarget ? base : '';
             }
         } else {
@@ -5362,11 +5450,13 @@ function enforceOneCurrent(base, keepName) {
         const rec = entries[x.name];
         if (!rec || rec._locked) continue;
         const nn = retagName(x.name, '非当前');
-        delete entries[x.name];
-        if (entries[nn]) {
-            entries[nn]['本名'] = '';
+        const target = libOfName(x.name).entries;
+        delete target[x.name];
+        if (!rec._fieldLocks) moveFieldLocks(x.name, nn);
+        if (target[nn]) {
+            target[nn]['本名'] = '';
         } else {
-            entries[nn] = rec;
+            target[nn] = rec;
             rec['本名'] = '';
         }
     }
@@ -5537,7 +5627,7 @@ function sanitizeAliases() {
         const rec = entries[n];
         if (!rec) continue;
         /* 别称这个字段被单独锁住：等于用户明说"这个别动"，清理也跳过 */
-        if (fieldLocked(n, ALIAS_FIELD)) continue;
+        if (fieldLocked(n, ALIAS_FIELD, rec)) continue;
         const before = String(rec[ALIAS_FIELD] || '');
         if (!before.trim()) continue;
         const after = aliasClean(before);
@@ -7714,6 +7804,12 @@ function profileCardHtml(scope) {
     ].join('\n');
 }
 
+function presetDefaultHtml(scope) {
+    return '<div class="dna-actions"><button type="button" class="st-chatu8-btn dna-btn-sm" data-dna="' + dkey(scope, 'presetSetDefault') +
+        '"><i class="fa-solid fa-star"></i> 把当前预设设为默认</button><span class="dna-badge" data-dna="' +
+        dkey(scope, 'presetDefaultLabel') + '"></span></div>';
+}
+
 function presetCardHtml(scope, cfg) {
     const C = cfg || {};
     const k = (b) => 'data-dna="' + dkey(scope, b) + '"';
@@ -7774,6 +7870,7 @@ function presetCardHtml(scope, cfg) {
         '          </div>',
         '        </div>',
         '      </div>',
+        presetDefaultHtml(scope),
         '      <input type="file" accept=".json,application/json" ' + k('presetFile') + ' style="display:none">',
         '      <div class="dna-kv" ' + k('presetInfo') + '></div>',
         '      <div class="dna-entry-head">',
@@ -8381,6 +8478,7 @@ const PANEL_HTML = `
           </div>
         </div>
       </div>
+      ${presetDefaultHtml('lib')}
       <input type="file" accept=".json,application/json" data-dna="presetFile" style="display:none">
       <div class="dna-kv" data-dna="presetInfo"></div>
 
@@ -9877,6 +9975,7 @@ function bindPresetSection(tab, scope) {
         renderPresetCard(scope);
     });
     const imp = q('presetImport');
+    q('presetSetDefault').addEventListener('click', () => setDefaultPreset(scope, activePresetName(scope)));
     const file = q('presetFile');
     if (imp && file) {
         imp.addEventListener('click', () => file.click());
@@ -11023,12 +11122,23 @@ function bindPanel() {
     }
 
     tab.querySelector('[data-dna="list"]').addEventListener('click', (e) => {
+        if (e.target.closest('[data-act="globalToggle"]')) {
+            setGlobalBox(!globalBoxOn());
+            return;
+        }
         const row = e.target.closest('.dna-item');
         if (!row) return;
         const name = row.dataset.name;
+        const lib = row.dataset.library === 'global' ? S.records[SHARED] : bucket(cardKey(), false);
+        const record = lib?.entries[name];
+        if (!record) return;
+        if (e.target.closest('[data-act="copyLocal"]')) {
+            copyGlobalToLocal(name);
+            return;
+        }
         if (e.target.closest('[data-act="lock"]')) {
             e.stopPropagation();
-            toggleLock(name);
+            toggleLock(name, record);
             return;
         }
         /* 手动选择当前形态：把 [当前] 挪到这条上，同组其它形态转 [非当前]。
@@ -11036,8 +11146,8 @@ function bindPanel() {
         if (e.target.closest('[data-act="formcur"]')) {
             e.stopPropagation();
             const fi = formInfo(name);
-            if (isLocked(name)) { toast('「' + name + '」已锁定，先解锁再切换形态', 'error'); return; }
-            const changed = setCurrentForm(fi.base, name);
+            if (record._locked) { toast('「' + name + '」已锁定，先解锁再切换形态', 'error'); return; }
+            const changed = setCurrentForm(fi.base, name, lib.entries);
             if (!changed.length) { toast('没有可切换的形态'); return; }
             saveSettings(true);
             const nowCur = changed.filter((c) => c.to.indexOf('[当前]') >= 0)[0];
@@ -11050,17 +11160,17 @@ function bindPanel() {
         }
         if (e.target.closest('[data-act="force"]')) {
             e.stopPropagation();
-            toggleForceSend(name);
+            toggleForceSend(name, record);
             return;
         }
         if (e.target.closest('[data-act="edit"]')) {
             e.stopPropagation();
-            openRecordEditor(name);
+            openRecordEditor(name, lib);
             return;
         }
         if (e.target.closest('[data-act="del"]')) {
             if (!confirm('删除「' + name + '」的档案？')) return;
-            deleteRecord(name);
+            deleteRecord(name, lib);
             if (selected === name) selected = null;
             renderList();
             log('已删除「' + name + '」');
@@ -11068,13 +11178,12 @@ function bindPanel() {
         }
         if (e.target.closest('[data-act="global"]')) {
             e.stopPropagation();
-            toggleGlobalRecord(name);
+            setGlobalRecord(name, row.dataset.library !== 'global');
             return;
         }
         if (e.target.closest('[data-act="export"]')) {
             e.stopPropagation();
-            const rec = currentEntries()[name];
-            if (rec) exportOneRecord(name, rec);
+            exportOneRecord(name, record);
             return;
         }
         /* 底部详情编辑页已删除：点角色块不再展开第二套编辑界面，改档案走条目上的小铅笔 */
@@ -11268,6 +11377,135 @@ function hitSearch(x, q, entries) {
     return bag.some((v) => String(v == null ? '' : v).toLowerCase().indexOf(q) >= 0);
 }
 
+/* 单条档案的列表行 HTML（从 renderList 里抽出来，全局角色栏位和普通列表共用同一套渲染）。 */
+function dnaItemHtml(x, entries, gMap, selected, globalRow) {
+    const n = x.name;
+    const rec = entries[n] || {};
+    const active = (selected === n) ? ' dna-item-active' : '';
+    const lk = !!rec._locked;
+    const forced = !!rec._forceSend;
+    const fi = x.info;
+    const aliases = aliasSplit(rec[ALIAS_FIELD]);
+    const aliasHtml = aliases.length
+        ? '<span class="dna-item-alias" title="别称：' + esc(aliases.join(ALIAS_SEP)) + '">' + esc(aliases.join(ALIAS_SEP)) + '</span>'
+        : '';
+    /* 形态档案：显示「本名 · 形态名」+ 状态徽标，一眼看出是同一个人的不同形态 */
+    const nameHtml = fi.isForm
+        ? ('<span class="dna-form-base">' + esc(fi.base) + '</span>' +
+            (fi.form ? '<span class="dna-form-sep">·</span><span class="dna-form-name">' + esc(fi.form) + '</span>' : '') +
+            (fi.tag ? '<span class="dna-form-tag' +
+                (fi.isCurrent ? ' is-cur' : (fi.isSealed ? ' is-seal' : '')) + '">' + esc(fi.tag) + '</span>' : ''))
+        : esc(n);
+    /* 第二行小字：更新时间 + 这条现在的状态（强制发送 / 已锁定） */
+    const subBits = [esc(fmtTime(rec._updated))];
+    if (forced) subBits.push('强制发送');
+    if (globalRow) subBits.push('全局');
+    if (lk) subBits.push('已锁定');
+    return '<div class="dna-item' + active + (lk ? ' dna-item-locked' : '') + (fi.isForm ? ' dna-item-form' : '') + '" data-library="' + (globalRow ? 'global' : 'local') + '" data-name="' + esc(n) + '">' +
+        '<span class="dna-item-main">' +
+        '<span class="dna-item-name-row">' +
+        '<span class="dna-item-name">' + (lk ? '<i class="fa-solid fa-lock dna-lock-ico"></i>' : '') + nameHtml + aliasHtml + '</span>' +
+        (fi.isForm && !fi.isCurrent && !fi.isSealed
+            ? '<button class="dna-mini dna-mini-formcur" data-act="formcur" title="手动设为当前形态：切换后发送数据优先带这个形态，同组其它形态自动标成 [非当前]"><i class="fa-solid fa-thumbtack"></i></button>'
+            : '') +
+        (globalRow && cardKey() !== SHARED ? '<button class="dna-mini dna-copy-to-local" data-act="copyLocal" title="把这条全局角色复制一份到当前角色卡的档案库（全局那份原样不动）"><i class="fa-solid fa-clone"></i><span>复制到本卡</span></button>' : '') +
+        '</span>' +
+        '<span class="dna-item-sub">' + subBits.join(' · ') + '</span>' +
+        '</span>' +
+        '<span class="dna-item-acts">' +
+        '<button class="dna-mini dna-mini-lock' + (lk ? ' is-locked' : '') + '" data-act="lock" title="' +
+        (lk ? '已锁定：AI 不会改这条（点一下解锁）' : '未锁定：点一下锁住，AI 就不会再改这条') + '">' +
+        '<i class="fa-solid ' + (lk ? 'fa-lock' : 'fa-lock-open') + '"></i></button>' +
+        /* 点亮与否只看「这条记录自己有没有 _global 标记」，不看"名字在不在全局库里"：
+           从全局复制过来的副本是同名但不同身份，它本身就是本卡档案，应该显示成「未全局」。
+           全局区里传进来的就是全局那份，_global 为真，自然是亮的。 */
+        '<button class="dna-mini dna-mini-global' + (globalRow ? ' is-on' : '') + '" data-act="global" title="' +
+        (globalRow ? '已是全局角色：任何角色卡与存档都能看到这条（点一下取消）' : (gMap[n] ? '本卡档案：全局库里已经有同名角色，不能再设为全局' : '设为全局角色：以后任何角色卡、任何存档都能看到这条档案')) + '">' +
+        '<i class="fa-solid fa-globe"></i></button>' +
+        '<button class="dna-mini dna-mini-force' + (forced ? ' is-on' : '') + '" data-act="force" title="' +
+        (forced ? '强制发送已开：以后每次发送都会带上这条（不管正文提没提到）' : '强制发送：打开后每次发送都会带上这条档案，不管正文提没提到') + '">' +
+        '<i class="fa-solid fa-paper-plane"></i></button>' +
+        '<button class="dna-mini" data-act="edit" title="编辑这条档案：名字 + 所有字段内容"><i class="fa-solid fa-pen"></i></button>' +
+        '<button class="dna-mini dna-mini-export" data-act="export" title="导出这一条档案（.json 文件）"><i class="fa-solid fa-file-export"></i></button>' +
+        '<button class="dna-mini dna-mini-del" data-act="del" title="删除">×</button>' +
+        '</span>' +
+        '</div>';
+}
+
+/* ---------- 全局角色栏位（每张角色卡可以单独关掉） ---------- */
+function globalBoxOn() {
+    const off = S.globalOffCards;
+    if (!off || typeof off !== 'object') return true;
+    return !off[activeCardIdentity()];
+}
+
+function setGlobalBox(on) {
+    if (!S.globalOffCards || typeof S.globalOffCards !== 'object') S.globalOffCards = {};
+    const k = activeCardIdentity();
+    if (on) delete S.globalOffCards[k];
+    else S.globalOffCards[k] = true;
+    saveSettings(true);
+    log(on ? '本角色卡已启用「全局角色」栏位' : '本角色卡已关闭「全局角色」栏位（这些档案不显示、也不参与发送）');
+    renderList();
+}
+
+/* 把一条全局角色复制一份到当前角色卡的档案库；全局那份原样不动 */
+function copyGlobalToLocal(name) {
+    /* 「全局共用一份」模式下当前库就是共用库本身，复制等于往同一个库里写同名条目，
+       看着就像什么都没发生，所以先说清楚。 */
+    if (cardKey() === SHARED) {
+        toast('当前是「全局共用一份」模式：所有档案本来就在同一个库里，不需要复制', 'info');
+        return false;
+    }
+    const g = S.records[SHARED];
+    const rec = g && g.entries && g.entries[name];
+    if (!rec) { toast('全局库里找不到「' + name + '」', 'error'); return false; }
+    const cur = bucket(cardKey(), true);
+    if (!cur) { toast('找不到当前档案库：先选中一张角色卡再试', 'error'); return false; }
+    /* 名字必须保持原样：DNA 档案是靠名字匹配角色 / 形态的，加「（副本）」会被当成另一个角色。
+       本卡已经有同名档案时问一句要不要覆盖，既不偷偷覆盖，也不改名。 */
+    if (cur.entries[name]) {
+        if (!confirm('本卡已经有「' + name + '」这条档案了。\n用全局那份覆盖它吗？（本卡原来的内容会被替换）')) {
+            toast('已取消，没有复制');
+            return false;
+        }
+    }
+    let copy;
+    try { copy = JSON.parse(JSON.stringify(rec)); } catch (e) { toast('复制失败：档案内容不是标准 JSON', 'error'); return false; }
+    delete copy._global;
+    copy._fieldLocks = Object.fromEntries(lockedFieldNames(name, rec).map((field) => [field, true]));
+    copy._updated = Date.now();
+    cur.entries[name] = copy;
+    cur.updated = Date.now();
+    saveSettings(true);
+    log('已把全局角色「' + name + '」复制到当前档案库（同名，已覆盖或新建）');
+    toast('已复制到本卡档案库：' + name);
+    renderList();
+    return true;
+}
+
+/* 全局角色栏位：开关 + 列表。关掉时仍然显示这块（不然就再也开不回来了）。 */
+function dnaGlobalBoxHtml(on, glOrdered, gMap, selected) {
+    const head = '<div class="dna-global-head">' +
+        '<span class="dna-global-title"><i class="fa-solid fa-globe"></i> 全局角色 <span class="dna-count">' + glOrdered.length + '</span></span>' +
+        '<button type="button" aria-pressed="' + on + '" class="st-chatu8-btn dna-btn-sm dna-global-toggle' + (on ? ' is-on' : '') + '" data-act="globalToggle" title="' +
+        (on ? '本角色卡已启用：点一下关闭（关闭后这些档案在本卡不显示、也不参与发送）' : '本角色卡已关闭：点一下重新启用') + '">' +
+        (on ? '本卡已启用' : '本卡已关闭') + '</button>' +
+        '</div>';
+    let body;
+    if (!on) {
+        body = '<div class="dna-global-empty">本角色卡已关闭「全局角色」栏位：这些档案不显示、也不会参与发送。点右上角按钮可以重新启用。</div>';
+    } else if (!glOrdered.length) {
+        const hasAny = Object.keys(gMap || {}).length > 0;
+        body = '<div class="dna-global-empty">' + (hasAny
+            ? '没有匹配当前搜索的全局角色。'
+            : '这里还没有全局角色。在下面任意一条档案上点小地球图标，它就会挪到这里来，之后所有角色卡都能看到。') + '</div>';
+    } else {
+        body = '<div class="dna-global-list">' + glOrdered.map((y) => dnaItemHtml(y, gMap, gMap, selected, true)).join('') + '</div>';
+    }
+    return '<div class="dna-global-box' + (on ? '' : ' is-off') + '">' + head + body + '</div>';
+}
+
 function renderList() {
     /* 详情区的历史存档区靠注入的兜底样式，dna.css 被缓存时也不至于挤歪 */
     try { ensurePresetEntryStyle(); } catch (e) { /* 忽略 */ }
@@ -11284,96 +11522,47 @@ function renderList() {
     updateDerivedUI();
     try { migrateFieldLocks(); } catch (e) { /* 迁移失败不影响查看 */ }
     try { sanitizeAliases(); } catch (e) { /* 清别称失败就下次再说 */ }
-    const entries = currentEntries();
-    const gMap = globalEntries();
-    /* 列表顺序按「本名」分组：同一角色的各个形态排在一起，[当前] 形态排最前 */
-    const groups = formGroups();
-    const allOrdered = [];
-    /* 设有全局角色的组自动置顶，其余照旧按本名排 */
-    const groupHasGlobal = (base) => (groups.get(base) || []).some((x) => gMap[x.name]);
-    for (const base of [...groups.keys()].sort((a, b) => {
-        const ga = groupHasGlobal(a) ? 0 : 1;
-        const gb = groupHasGlobal(b) ? 0 : 1;
-        if (ga !== gb) return ga - gb;
-        return String(a).localeCompare(String(b), 'zh');
-    })) {
-        for (const x of groups.get(base)) allOrdered.push(x);
+    const globalRecords = globalEntries();
+    const library = bucket(cardKey(), false);
+    const localEntries = library?.entries || {};
+    const localRecords = library === S.records[SHARED]
+        ? Object.fromEntries(Object.entries(localEntries).filter(([, rec]) => !rec?._global))
+        : localEntries;
+    const query = String(searchTerm || '').trim().toLowerCase();
+    const visibleRows = (records) => {
+        const groups = formGroups(records);
+        return [...groups.keys()].sort((a, b) => a.localeCompare(b, 'zh'))
+            .flatMap(base => groups.get(base))
+            .filter(row => !query || hitSearch(row, query, records));
+    };
+    const showGlobals = globalBoxOn();
+    const globalRows = showGlobals ? visibleRows(globalRecords) : [];
+    const localRows = visibleRows(localRecords);
+    if (selected && !localRows.some(row => row.name === selected) && !globalRows.some(row => row.name === selected)) {
+        selected = null;
+        viewingHist = '';
     }
-    const q = String(searchTerm || '').trim().toLowerCase();
-    const ordered = q ? allOrdered.filter((x) => hitSearch(x, q, entries)) : allOrdered;
-    const names = ordered.map((x) => x.name);
-    if (selected && !names.includes(selected)) { selected = null; viewingHist = ''; }
-    if (cnt) cnt.textContent = q ? (names.length + ' / ' + allOrdered.length) : String(allOrdered.length);
+    const count = localRows.length + globalRows.length;
+    const total = Object.keys(localRecords).length + (showGlobals ? Object.keys(globalRecords).length : 0);
+    if (cnt) cnt.textContent = query ? count + ' / ' + total : String(count);
     const lkCnt = tab.querySelector('[data-dna="lockCount"]');
     if (lkCnt) {
-        /* 一条都没锁的时候不显示这个标签——默认状态就是全解锁，界面上不占地方 */
-        const nLk = names.filter((n) => entries[n] && entries[n]._locked).length;
-        lkCnt.textContent = nLk ? ('已锁 ' + nLk + ' / ' + names.length) : '';
-        lkCnt.style.display = nLk ? '' : 'none';
-        lkCnt.classList.toggle('dna-badge-warn', nLk > 0);
+        const locked = localRows.filter(row => localRecords[row.name]._locked).length +
+            globalRows.filter(row => globalRecords[row.name]._locked).length;
+        lkCnt.textContent = locked ? '已锁 ' + locked + ' / ' + count : '';
+        lkCnt.style.display = locked ? '' : 'none';
+        lkCnt.classList.toggle('dna-badge-warn', locked > 0);
     }
-
-    if (!names.length) {
-        listBox.innerHTML = '<div class="dna-empty">'
-            + (q ? ('没有匹配「' + esc(String(searchTerm || '').trim()) + '」的档案。')
-                 : '这个档案库还是空的。点「立即记录」或等自动记录攒几条。')
+    let listHtml = dnaGlobalBoxHtml(showGlobals, globalRows, globalRecords, selected);
+    if (localRows.length) {
+        listHtml += localRows.map((y) => dnaItemHtml(y, localRecords, globalRecords, selected, false)).join('');
+    } else {
+        listHtml += '<div class="dna-empty">'
+            + (query ? ('本卡没有匹配「' + esc(String(searchTerm || '').trim()) + '」的档案。')
+                 : '本库还没有本地档案。点「立即记录」可以建档。')
             + '</div>';
-        if (detail) { detail.style.display = 'none'; detail.innerHTML = ''; }
-        const sp0 = tab.querySelector('.dna-split');
-        if (sp0) sp0.classList.add('dna-split-solo');
-        return;
     }
-
-    listBox.innerHTML = ordered.map((x) => {
-        const n = x.name;
-        const rec = entries[n] || {};
-        const active = (selected === n) ? ' dna-item-active' : '';
-        const lk = !!rec._locked;
-        const forced = !!rec._forceSend;
-        const fi = x.info;
-        const aliases = aliasSplit(rec[ALIAS_FIELD]);
-        const aliasHtml = aliases.length
-            ? '<span class="dna-item-alias" title="别称：' + esc(aliases.join(ALIAS_SEP)) + '">' + esc(aliases.join(ALIAS_SEP)) + '</span>'
-            : '';
-        /* 形态档案：显示「本名 · 形态名」+ 状态徽标，一眼看出是同一个人的不同形态 */
-        const nameHtml = fi.isForm
-            ? ('<span class="dna-form-base">' + esc(fi.base) + '</span>' +
-                (fi.form ? '<span class="dna-form-sep">·</span><span class="dna-form-name">' + esc(fi.form) + '</span>' : '') +
-                (fi.tag ? '<span class="dna-form-tag' +
-                    (fi.isCurrent ? ' is-cur' : (fi.isSealed ? ' is-seal' : '')) + '">' + esc(fi.tag) + '</span>' : ''))
-            : esc(n);
-        /* 第二行小字：更新时间 + 这条现在的状态（强制发送 / 已锁定） */
-        const subBits = [esc(fmtTime(rec._updated))];
-        if (forced) subBits.push('强制发送');
-        if (gMap[n]) subBits.push('全局');
-        if (lk) subBits.push('已锁定');
-        return '<div class="dna-item' + active + (lk ? ' dna-item-locked' : '') + (fi.isForm ? ' dna-item-form' : '') + '" data-name="' + esc(n) + '">' +
-            '<span class="dna-item-main">' +
-            '<span class="dna-item-name-row">' +
-            '<span class="dna-item-name">' + (lk ? '<i class="fa-solid fa-lock dna-lock-ico"></i>' : '') + nameHtml + aliasHtml + '</span>' +
-            (fi.isForm && !fi.isCurrent && !fi.isSealed
-                ? '<button class="dna-mini dna-mini-formcur" data-act="formcur" title="手动设为当前形态：切换后发送数据优先带这个形态，同组其它形态自动标成 [非当前]"><i class="fa-solid fa-thumbtack"></i></button>'
-                : '') +
-            '</span>' +
-            '<span class="dna-item-sub">' + subBits.join(' · ') + '</span>' +
-            '</span>' +
-            '<span class="dna-item-acts">' +
-            '<button class="dna-mini dna-mini-lock' + (lk ? ' is-locked' : '') + '" data-act="lock" title="' +
-            (lk ? '已锁定：AI 不会改这条（点一下解锁）' : '未锁定：点一下锁住，AI 就不会再改这条') + '">' +
-            '<i class="fa-solid ' + (lk ? 'fa-lock' : 'fa-lock-open') + '"></i></button>' +
-            '<button class="dna-mini dna-mini-global' + (gMap[n] ? ' is-on' : '') + '" data-act="global" title="' +
-            (gMap[n] ? '已是全局角色：任何角色卡与存档都能看到这条（点一下取消）' : '设为全局角色：以后任何角色卡、任何存档都能看到这条档案') + '">' +
-            '<i class="fa-solid fa-globe"></i></button>' +
-            '<button class="dna-mini dna-mini-force' + (forced ? ' is-on' : '') + '" data-act="force" title="' +
-            (forced ? '强制发送已开：以后每次发送都会带上这条（不管正文提没提到）' : '强制发送：打开后每次发送都会带上这条档案，不管正文提没提到') + '">' +
-            '<i class="fa-solid fa-paper-plane"></i></button>' +
-            '<button class="dna-mini" data-act="edit" title="编辑这条档案：名字 + 所有字段内容"><i class="fa-solid fa-pen"></i></button>' +
-            '<button class="dna-mini dna-mini-export" data-act="export" title="导出这一条档案（.json 文件）"><i class="fa-solid fa-file-export"></i></button>' +
-            '<button class="dna-mini dna-mini-del" data-act="del" title="删除">×</button>' +
-            '</span>' +
-            '</div>';
-    }).join('');
-
+    listBox.innerHTML = listHtml;
     if (!detail) return;
     /* 底部详情页整个删掉：改档案只走列表条目上的小铅笔弹窗（名字 / 字段 / 字段锁 / 历史存档都在那） */
     detail.style.display = 'none';
@@ -11465,8 +11654,8 @@ function captureRecordDraft(name) {
     return d;
 }
 
-function openRecordHistoryView(name, idx) {
-    const rec = currentEntries()[name];
+function openRecordHistoryView(name, idx, lib = libOfName(name)) {
+    const rec = lib?.entries[name];
     const hist = rec && Array.isArray(rec._hist) ? rec._hist : [];
     const h = hist[idx];
     if (!h) return;
@@ -11479,27 +11668,27 @@ function openRecordHistoryView(name, idx) {
     const mask = dnaModalOpen('查看历史存档', body);
     if (!mask) return;
     /* 这一层只是「看一眼」：× / 点空白 / 返回编辑 全都是回到编辑弹窗，没保存的改动也带回去 */
-    dnaModalBack = () => openRecordEditor(name);
+    dnaModalBack = () => openRecordEditor(name, lib);
     /* 「返回编辑」按钮：这个弹窗没走 dnaModalWire，要自己接线，否则点了没反应 */
     const hCancel = mask.querySelector('[data-modal-cancel]');
     if (hCancel) hCancel.addEventListener('click', () => dnaModalClose());
     const restore = mask.querySelector('[data-recedit-histrestore]');
     if (restore) restore.addEventListener('click', () => {
-        if (onHistRestore(name, idx)) {
+        if (onHistRestore(name, idx, lib)) {
             dnaModalBack = null;
             REC_EDIT_DRAFT = null;
-            openRecordEditor(name);   /* 回到编辑页，显示刚回档的那一版 */
+            openRecordEditor(name, lib);   /* 回到编辑页，显示刚回档的那一版 */
         }
     });
 }
 
-function openRecordEditor(name) {
-    const rec0 = currentEntries()[name];
+function openRecordEditor(name, lib = libOfName(name)) {
+    const rec0 = lib?.entries[name];
     if (!rec0) { toast('这条档案已经不存在了', 'error'); return; }
     if (rec0._locked) { toast('「' + name + '」已锁定，先点小锁解锁再改', 'error'); return; }
     const fields = tplDetailFields(rec0);
     const rowsHtml = fields.map((k) => {
-        const flock = fieldLocked(name, k);
+        const flock = fieldLocked(name, k, rec0);
         return '<div class="dna-modal-field dna-rec-field' + (flock ? ' is-locked' : '') + '">' +
             '<label>' + esc(k) + recLockBtnHtml(k, flock) +
                 '<span class="dna-rec-locktag"' + (flock ? '' : ' style="display:none"') + '>' +
@@ -11534,21 +11723,20 @@ function openRecordEditor(name) {
     const modalHistView = dnaModalMask && dnaModalMask.querySelectorAll('[data-recedit-histview]');
     if (modalHistView) modalHistView.forEach((btn) => btn.addEventListener('click', () => {
         REC_EDIT_DRAFT = captureRecordDraft(name);
-        openRecordHistoryView(name, parseInt(btn.getAttribute('data-recedit-histview'), 10) || 0);
+        openRecordHistoryView(name, parseInt(btn.getAttribute('data-recedit-histview'), 10) || 0, lib);
     }));
     const modalHistRestore = dnaModalMask && dnaModalMask.querySelectorAll('[data-recedit-histrestore]');
     if (modalHistRestore) modalHistRestore.forEach((btn) => btn.addEventListener('click', () => {
         const hi = parseInt(btn.getAttribute('data-recedit-histrestore'), 10) || 0;
-        if (onHistRestore(name, hi)) {
+        if (onHistRestore(name, hi, lib)) {
             dnaModalBack = null;
             REC_EDIT_DRAFT = null;
-            openRecordEditor(name);   /* 回档后留在编辑页，看到的就是回档后的内容 */
+            openRecordEditor(name, lib);   /* 回档后留在编辑页，看到的就是回档后的内容 */
         }
     }));
     dnaModalWire((mask) => {
         /* 改名要落在真库上：全局角色的档案存在共用库里 */
-        const lib = libOfName(name);
-        const list = (lib && lib.entries) || currentEntries();
+        const list = lib.entries;
         const rec = list[name];
         if (!rec) { toast('这条档案已经不存在了', 'error'); dnaModalClose(); return; }
         const nameEl = mask.querySelector('[data-rec-name]');
@@ -11560,7 +11748,7 @@ function openRecordEditor(name) {
             delete list[name];
             list[nm] = rec;
             rec['姓名'] = nm;
-            try { moveFieldLocks(name, nm); } catch (e) { /* 锁搬不动不影响内容保存 */ }
+            try { if (!rec._fieldLocks) moveFieldLocks(name, nm); } catch (e) { /* 锁搬不动不影响内容保存 */ }
             if (selected === name) selected = nm;
         }
         const dropped = [];
@@ -11583,8 +11771,7 @@ function openRecordEditor(name) {
         });
         if (changed || nm !== name) rec._hist = [before].concat(Array.isArray(rec._hist) ? rec._hist : []).slice(0, HIST_MAX);
         rec._updated = Date.now();
-        const b = bucket(cardKey(), false);
-        if (b) b.updated = Date.now();
+        lib.updated = Date.now();
         saveSettings(true);
         ALIAS_SHARED = null;
         dnaModalClose();
@@ -11606,8 +11793,8 @@ function openRecordEditor(name) {
         e.preventDefault();
         e.stopPropagation();
         const k = b.getAttribute('data-reclock');
-        const now = !fieldLocked(name, k);
-        toggleFieldLock(name, k);        /* 存盘 + 提示 + 重画列表 */
+        const now = !fieldLocked(name, k, rec0);
+        toggleFieldLock(name, k, rec0);        /* 存盘 + 提示 + 重画列表 */
         b.classList.toggle('is-locked', now);
         b.innerHTML = '<i class="fa-solid ' + (now ? 'fa-lock' : 'fa-lock-open') + '"></i>';
         b.title = now
@@ -11908,6 +12095,9 @@ function mergeEntries(b, src) {
         /* 锁是本地状态：导入覆盖时别把它冲掉（导入文件自己带 _locked 的话以文件为准） */
         if (prev && prev._locked) merged._locked = true;
         if (prev && prev._forceSend) merged._forceSend = true;
+        if (b !== S.records[SHARED]) delete merged._global;
+        else if (prev?._global) merged._global = true;
+        if (prev?._fieldLocks) merged._fieldLocks = prev._fieldLocks;
         if (prev && !recordSame(prev, merged)) merged._hist = [snapshotRecord(prev)].concat(Array.isArray(prev._hist) ? prev._hist : []).slice(0, HIST_MAX);
         b.entries[nm] = merged;
     }
@@ -12210,10 +12400,16 @@ function cdTick() {
 function cdStart(reason) {
     cdReset(reason);
     if (CD.timer) return;
-    CD.timer = setInterval(cdTick, 2000);
+    CD.timer = setInterval(() => {
+        // Some SillyTavern versions only emit CHAT_CHANGED when the chat ID changes.
+        if (lastArchiveCard !== activeCardIdentity()) onChatChanged();
+        cdTick();
+    }, 2000);
 }
 
+let lastArchiveCard;
 function onChatChanged() {
+    lastArchiveCard = activeCardIdentity();
     cdStart('chat');
     selected = null;
     renderList();
@@ -12276,6 +12472,7 @@ function boot() {
 
     /* 楼层倒计时：消息落地后补一次（让这一层尽快算进去），另有 2 秒轮询兜底 */
     eventSource.on(event_types.MESSAGE_RECEIVED, () => { setTimeout(cdTick, 400); });
+    lastArchiveCard = activeCardIdentity();
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     cdStart();
     /* 启动时先按当前角色卡对一次世界书 */

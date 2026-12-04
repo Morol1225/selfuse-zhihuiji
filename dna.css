@@ -3224,3 +3224,21 @@ dialog.dna-modal-mask::backdrop {
 /* ===== 署名「漠漠君」：独占一行，落在操作按钮上方 ===== */
 #st-chatu8-settings #dna-tab .dna-status-section .dna-sec-actions{flex-flow:row wrap;justify-content:flex-end}
 #st-chatu8-settings #dna-tab .dna-status-section .dna-sec-actions .dna-author-mark{flex:0 0 100%;order:-1;text-align:right;font-size:.7rem;line-height:1.25;letter-spacing:.12em;opacity:.5;margin:0 0 3px}
+
+/* ===== 酒馆后端代理按钮 ===== */
+#st-chatu8-settings #dna-tab .dna-proxy-btn.is-on{background:var(--st-chatu8-success-color,#46c07a);border-color:var(--st-chatu8-success-color,#46c07a);color:#fff}
+#st-chatu8-settings #dna-tab .dna-proxy-btn.is-on:hover{filter:brightness(1.06)}
+
+/* ===== 全局角色栏位 ===== */
+#st-chatu8-settings #dna-tab .dna-global-box{margin-bottom:10px;border:1px solid var(--st-chatu8-border-color,rgba(128,128,128,.3));border-radius:8px;overflow:hidden;background:rgba(128,128,128,.05)}
+#st-chatu8-settings #dna-tab .dna-global-box.is-off{opacity:.85}
+#st-chatu8-settings #dna-tab .dna-global-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:rgba(128,128,128,.1);border-bottom:1px solid var(--st-chatu8-border-color,rgba(128,128,128,.22))}
+#st-chatu8-settings #dna-tab .dna-global-title{display:inline-flex;align-items:center;gap:6px;font-weight:700;font-size:.88rem}
+#st-chatu8-settings #dna-tab .dna-global-toggle.is-on{background:var(--st-chatu8-accent-primary,#4a90e2);border-color:var(--st-chatu8-accent-primary,#4a90e2);color:#fff}
+#st-chatu8-settings #dna-tab .dna-global-list{padding:6px}
+#st-chatu8-settings #dna-tab .dna-global-empty{padding:10px;font-size:.82rem;line-height:1.6;opacity:.7}
+
+/* ===== 全局角色条目上的「复制到本卡」：单独一个带文字的按钮，不跟小图标挤在一排 ===== */
+#st-chatu8-settings #dna-tab .dna-item-name-row .dna-copy-to-local{flex:0 0 auto;margin-left:auto;display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;font-size:.74rem;line-height:1;cursor:pointer;border-radius:6px;border:1px solid var(--st-chatu8-accent-primary,#4a90e2);color:var(--st-chatu8-accent-primary,#4a90e2);background:transparent}
+#st-chatu8-settings #dna-tab .dna-item-name-row .dna-copy-to-local:hover{background:var(--st-chatu8-accent-primary,#4a90e2);border-color:var(--st-chatu8-accent-primary,#4a90e2);color:var(--st-chatu8-text-highlight,#fff)}
+#st-chatu8-settings #dna-tab .dna-item-name-row .dna-copy-to-local i{font-size:.72rem}
