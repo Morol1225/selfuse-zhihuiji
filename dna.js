@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0.2';
+const DNA_VERSION = '3.0.3';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -112,6 +112,8 @@ const DEFAULTS = {
     /* 「发送数据」页签：挑世界书条目，勾上的条目正文会作为【世界书数据】拼进
        自动生成（档案库记录）的提示词，位置在【剧情正文】后面。 */
     sendSource: 'st',          // st = 酒馆世界书（书 + 条目）；chatu8 = 智绘姬世界书
+    /* 条目禁用表：条目名称里带这些词的，即使勾选也不会发送（记忆插件批量建的条目用） */
+    sendEntryBan: '',
     /* 勾选按「档案库分库键」分别存：{ [cardKey]: { book: 世界书名, entries: ['书::uid', ...] } }。
        所以 A 角色卡（或 A 存档）勾的条目不会跑到 B 那边去，各存各的。
        book 为空 = 没手动选过，优先跟随角色卡的主世界书。 */
@@ -331,6 +333,7 @@ function loadSettings() {
     }
     /* 「发送数据」页签的选择（数据源 / 世界书 / 勾选的条目） */
     if (out.sendSource !== 'chatu8') out.sendSource = 'st';
+    out.sendEntryBan = (typeof out.sendEntryBan === 'string') ? out.sendEntryBan : '';
     if (typeof out.sendBook !== 'string') out.sendBook = '';
     /* 按分库键存的勾选：{ [cardKey]: { book, entries } }，脏数据一律丢掉重来 */
     if (!out.sendSel || typeof out.sendSel !== 'object' || Array.isArray(out.sendSel)) out.sendSel = {};
@@ -9624,6 +9627,16 @@ const PANEL_HTML = `
       <div class="dna-actions">
         <button class="st-chatu8-btn" data-dna="sendClear"><i class="fa-solid fa-eraser"></i>清空勾选</button>
       </div>
+
+      <div class="st-chatu8-field-col">
+        <label>条目禁用表 <span class="dna-count" data-dna="sendEntryBanCount"></span></label>
+        <div class="dna-hint">条目<b>名称</b>里带这些词的，即使勾选了也不会发送。记忆插件批量建的条目用得上（比如填 <code>tavernDB</code> 就能挡掉 tavernDB-ACU-001 这类）；不区分大小写，少于 2 个字的词会被忽略。</div>
+        <textarea class="st-chatu8-textarea dna-mono" data-dna="sendEntryBan" rows="3" placeholder="比如：tavernDB-ACU、记忆库"></textarea>
+        <div class="dna-actions">
+          <button class="st-chatu8-btn dna-btn-sm" data-dna="sendEntryBanSave"><i class="fa-solid fa-floppy-disk"></i>保存禁用词</button>
+          <button class="st-chatu8-btn dna-btn-sm" data-dna="sendEntryBanReset"><i class="fa-solid fa-eraser"></i>清空</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -10777,7 +10790,7 @@ async function readSendEntries(books, requireAll = false) {
 async function currentSendWb() {
     const selected = sendSelOf();
     if (!selected.entries.length) return '';
-    const stamp = () => JSON.stringify([cardKey(), S.sendSource, cardWorldBook(), sendSelOf().books, sendEntriesNow()]);
+    const stamp = () => JSON.stringify([cardKey(), S.sendSource, cardWorldBook(), sendSelOf().books, sendEntriesNow(), S.sendEntryBan]);
     const start = stamp();
     const entries = S.sendSource === 'chatu8' ? chatu8WorldEntries()
         : await readSendEntries(sendBooksTarget(await stWorldNames()).books, true);
@@ -10785,9 +10798,31 @@ async function currentSendWb() {
     return sendWorldDataText(entries, selected.entries);
 }
 
+/* 条目禁用表：名称里带这些词的条目不发送。
+   有些记忆插件会在世界书里批量建条目（tavernDB-ACU-001 这种），按名称子串匹配（不区分大小写），
+   在 sendWorldDataText 里统一挡掉。 */
+let sendEntryBanCache = { raw: null, words: [] };
+function sendEntryBanWords() {
+    const raw = String(S.sendEntryBan || '');
+    if (sendEntryBanCache.raw === raw) return sendEntryBanCache.words;
+    const words = raw.split(/[\s,，、;；\n\r\/|]+/).map((x) => x.trim().toLowerCase()).filter((x) => x.length >= 2);
+    sendEntryBanCache = { raw, words };
+    return words;
+}
+
+function sendEntryBanned(e) {
+    if (!e) return false;
+    const words = sendEntryBanWords();
+    if (!words.length) return false;
+    const name = String(e.title || '').toLowerCase();
+    if (!name) return false;
+    for (const w of words) if (name.indexOf(w) >= 0) return true;
+    return false;
+}
+
 function sendWorldDataText(entries = sendEntriesCache, keys = sendEntriesNow()) {
     const picked = new Set(keys);
-    const list = entries.filter(e => picked.has(e.key));
+    const list = entries.filter(e => picked.has(e.key) && !sendEntryBanned(e));
     if (!list.length) return '';
     return list.map((e) => '—— ' + e.title + ' ——\n' + String(e.content || '').trim()).join('\n\n');
 }
@@ -10818,6 +10853,20 @@ function sendEntryPool() {
     return sendEntriesCache.filter((e) => String(e.key || '').indexOf(pre) === 0);
 }
 
+/* 条目禁用表：回填 + 报一下当前挡掉了多少条 */
+function renderSendEntryBan() {
+    const ta = document.querySelector('#dna-tab [data-dna="sendEntryBan"]');
+    if (ta && document.activeElement !== ta && ta.value !== String(S.sendEntryBan || '')) {
+        ta.value = String(S.sendEntryBan || '');
+    }
+    const cnt = document.querySelector('#dna-tab [data-dna="sendEntryBanCount"]');
+    if (!cnt) return;
+    const words = sendEntryBanWords();
+    if (!words.length) { cnt.textContent = ''; return; }
+    const blocked = sendEntriesCache.filter((e) => sendEntryBanned(e)).length;
+    cnt.textContent = words.length + ' 个禁用词' + (blocked ? (' · 已挡掉 ' + blocked + ' 条') : '');
+}
+
 /* 计数 / 预览框：勾了什么、一共多少字，直接显示出来，
    免得勾了一堆发现太长把上下文撑爆。 */
 function renderSendInfo() {
@@ -10832,10 +10881,15 @@ function renderSendInfo() {
         scopeEl.textContent = focus ? ('只看：' + focus) : '';
         scopeEl.title = focus ? '点上面的书名可以取消筛选，看所有选中书的条目' : '';
     }
+    renderSendEntryBan();
     const pv = document.querySelector('#dna-tab [data-dna="sendDataPreview"]');
     if (pv) {
         const txt = sendWorldDataText();
-        pv.value = txt || '（还没勾选条目。勾上的条目正文会作为【世界书数据】接在自动生成的【剧情正文】后面发出去。）';
+        const bannedPicked = sendEntriesCache.filter((e) => picked.has(e.key) && sendEntryBanned(e)).length;
+        const hint = bannedPicked
+            ? '\n\n（已勾选的条目中有 ' + bannedPicked + ' 条命中「条目禁用表」，不会发出去，上面也看不到它们。）'
+            : '';
+        pv.value = (txt || '（还没勾选条目。勾上的条目正文会作为【世界书数据】接在自动生成的【剧情正文】后面发出去。）') + hint;
         const pvCnt = document.querySelector('#dna-tab [data-dna="sendDataCount"]');
         if (pvCnt) pvCnt.textContent = txt ? (txt.length + ' 字') : '0 字';
     }
@@ -12236,6 +12290,23 @@ function bindPanel() {
         saveSendSel({ entries: [] });
         renderSendEntries();
         toast('已清空当前库的世界书勾选');
+    });
+    tab.querySelector('[data-dna="sendEntryBanSave"]').addEventListener('click', () => {
+        const ta = tab.querySelector('[data-dna="sendEntryBan"]');
+        S.sendEntryBan = String((ta && ta.value) || '');
+        sendEntryBanCache = { raw: null, words: [] };
+        saveSettings(true);
+        renderSendInfo();
+        dnaBanner('条目禁用表已保存', 'ok', 2000);
+        log('「发送数据」条目禁用表已更新：' + sendEntryBanWords().length + ' 个词'
+            + '（当前挡掉 ' + sendEntriesCache.filter((e) => sendEntryBanned(e)).length + ' 条）');
+    });
+    tab.querySelector('[data-dna="sendEntryBanReset"]').addEventListener('click', () => {
+        S.sendEntryBan = '';
+        sendEntryBanCache = { raw: null, words: [] };
+        saveSettings(true);
+        renderSendInfo();
+        dnaBanner('条目禁用表已清空', 'ok', 2000);
     });
     tab.querySelector('[data-dna="sendEntryList"]').addEventListener('change', (e) => {
         const cb = e.target;
