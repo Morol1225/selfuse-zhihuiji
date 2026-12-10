@@ -1,3 +1,4 @@
+import { bindSceneImages, chooseScenes, markedSceneBody, readSceneTotal, sceneInsertPosition, sceneInstructions } from "./scene-selection.js";
 /**
  * ====================================================
  * st-chatu8 (智绘姬) - SillyTavern 文生图扩展
@@ -18822,7 +18823,7 @@ async function insertImagesIntoElement(rootElement, images) {
     if (mesText) {
       const mesBlock = mesText.closest(".mes");
       const mesId = parseInt(mesBlock?.getAttribute("mesid"), 10);
-      if (!isNaN(mesId) && chat[mesId] && chat[mesId].mes && chat[mesId].mes.length >= 100) {
+      if (!isNaN(mesId) && chat[mesId] && chat[mesId].mes && (chat[mesId].mes.length >= 100 || images.some(img => img.sceneAnchor))) {
         console.log("[insertImagesIntoElement] insertOriginalText \u5FEB\u901F\u8DEF\u5F84 - \u76F4\u63A5\u7528\u539F\u6587\u5339\u914D");
         debugLog("imageInserter.insertImagesIntoElement", "insertOriginalText \u5FEB\u901F\u8DEF\u5F84", {
           mesId,
@@ -18927,6 +18928,11 @@ async function insertImagesIntoElement(rootElement, images) {
       debugBranch("insertImagesIntoElement", `\u8DF3\u8FC7\u65E0\u6548 image (\u7F3A\u5C11regex\u6216tag)`, true);
       continue;
     }
+    if (image.sceneAnchor) {
+      matches.push({ ...image, matchText: image.regex, aiRegex: image.regex,
+        endIndex: sceneInsertPosition(logicalText, image) });
+      continue;
+    }
     const matchResult = fuzzyMatchLine(logicalTextForMatch, image.regex, 0.5);
     if (matchResult) {
       let correctEndIndex = matchResult.endIndex;
@@ -18954,7 +18960,8 @@ async function insertImagesIntoElement(rootElement, images) {
         matchText: matchResult.matchedLine,
         // 使用实际匹配到的行（正确的文本）
         similarity: matchResult.similarity,
-        aiRegex: image.regex
+        aiRegex: image.regex,
+        sceneFree: image.sceneFree
         // 保留 AI 原始的 regex 用于调试
       });
       debugLog("imageInserter.insertImagesIntoElement", "\u6A21\u7CCA\u5339\u914D\u6210\u529F", {
@@ -18970,6 +18977,10 @@ async function insertImagesIntoElement(rootElement, images) {
       debugBranch("insertImagesIntoElement", `\u6A21\u7CCA\u5339\u914D\u5931\u8D25`, true, {
         AI_regex: image.regex
       });
+      if (image.sceneFree) {
+        matches.push({ ...image, aiRegex: image.regex, matchText: image.regex, endIndex: logicalText.length });
+        continue;
+      }
       console.warn("[insertImagesIntoElement] No fuzzy match found for:", image.regex);
       console.group("[insertImagesIntoElement] \u6A21\u7CCA\u5339\u914D\u8C03\u8BD5\u4FE1\u606F");
       console.log("\u76EE\u6807 regex:", image.regex);
@@ -18998,7 +19009,7 @@ async function insertImagesIntoElement(rootElement, images) {
   for (const match of matches) {
     const regexKey = match.aiRegex?.trim().toLowerCase();
     const tagKey = match.tag?.trim().toLowerCase();
-    if (regexKey && seenRegex.has(regexKey) || tagKey && seenTags.has(tagKey)) {
+    if (!match.sceneAnchor && !match.sceneFree && (regexKey && seenRegex.has(regexKey) || tagKey && seenTags.has(tagKey))) {
       console.log(`[insertImagesIntoElement] Skipping duplicate - regex: "${match.aiRegex}", tag: "${match.tag}"`);
       continue;
     }
@@ -19018,7 +19029,9 @@ async function insertImagesIntoElement(rootElement, images) {
     const regexToSave = m.matchText.length > maxRegexLen ? m.matchText.slice(-maxRegexLen) : m.matchText;
     return {
       endIndex: m.endIndex,
-      regex: regexToSave,
+      regex: m.sceneAnchor ? m.matchText : regexToSave,
+      ...(m.sceneAnchor ? { sceneAnchor: m.sceneAnchor } : {}),
+      ...(m.sceneFree ? { sceneFree: true } : {}),
       // 使用截取后的字符串作为 regex
       tag: m.tag
     };
@@ -19260,7 +19273,7 @@ async function saveImageGroup(images, logicalText, el) {
       });
       if (!isNaN(mesId) && chat[mesId]) {
         let mes = chat[mesId].mes;
-        if (mes && mes.length >= 100) {
+        if (mes && (mes.length >= 100 || images.some(img => img.sceneAnchor))) {
           debugBranch("saveImageGroup", "insertOriginalText \u6A21\u5F0F\u6267\u884C", true, {
             mesId,
             mes\u957F\u5EA6: mes.length,
@@ -19369,6 +19382,12 @@ async function saveImageGroup(images, logicalText, el) {
           }
           const matchResults = [];
           for (const img of allImages) {
+            if (img.sceneAnchor) {
+              const end = sceneInsertPosition(mes, img, searchStartOffset);
+              const nextLine = mes.indexOf("\n", end);
+              matchResults.push({ endIndex: nextLine < 0 ? mes.length : nextLine, tag: img.tag, regex: img.regex });
+              continue;
+            }
             const matchResult = fuzzyMatchLine(mesForMatch, img.regex, 0.5);
             if (matchResult) {
               let correctEndIndex = matchResult.endIndex;
@@ -19392,6 +19411,7 @@ async function saveImageGroup(images, logicalText, el) {
                 regex: img.regex
               });
             } else {
+              if (img.sceneFree) matchResults.push({ endIndex: mes.length, tag: img.tag, regex: img.regex });
               console.warn("[imageInserter] No match found for regex:", img.regex.substring(0, 50));
             }
           }
@@ -19484,7 +19504,7 @@ async function saveImageGroup(images, logicalText, el) {
     const oldImages = context.chat[id].extra.images[key] || [];
     const lockedImages = oldImages.filter((img) => img.locked === true);
     const lockedTags = new Set(lockedImages.map((img) => img.tag));
-    const newImagesFiltered = images.filter((img) => !lockedTags.has(img.tag));
+    const newImagesFiltered = images.filter((img) => img.sceneAnchor || img.sceneFree || !lockedTags.has(img.tag));
     const mergedImages = [...lockedImages, ...newImagesFiltered];
     const isOverride = !!context.chat[id].extra.images[key];
     context.chat[id].extra.images[key] = mergedImages;
@@ -19526,7 +19546,7 @@ async function saveToMetadata(images, logicalText) {
   const oldImages = imageGroups[elKey] || [];
   const lockedImages = oldImages.filter((img) => img.locked === true);
   const lockedTags = new Set(lockedImages.map((img) => img.tag));
-  const newImagesFiltered = images.filter((img) => !lockedTags.has(img.tag));
+  const newImagesFiltered = images.filter((img) => img.sceneAnchor || img.sceneFree || !lockedTags.has(img.tag));
   const mergedImages = [...lockedImages, ...newImagesFiltered];
   const isOverride = !!imageGroups[elKey];
   imageGroups[elKey] = mergedImages;
@@ -20602,11 +20622,12 @@ async function getElContext(el, maxCount = 3, options = {}) {
       const promises = texts.map((text, index) => {
         const isLast = index === texts.length - 1;
         const keepImageTag = keepImageTagInHistory && !isLast;
-        return new Promise((resolve) => {
-          const requestId = `chatDataUtils-${Date.now()}-${index}`;
+        return new Promise((resolve, reject) => {
+          const requestId = generateRequestId7();
           const timeoutId = setTimeout(() => {
             eventSource5.removeListener(eventNames.REGEX_RESULT_MESSAGE, listener);
             console.warn("[chatDataUtils] Regex processing timed out, using original text");
+            if (options.requireRegex) { reject(new Error("智绘姬正则处理超时，请重新打开选区窗口")); return; }
             resolve(text);
           }, 5e3);
           const listener = (data) => {
@@ -20677,11 +20698,12 @@ async function getElContext(el, maxCount = 3, options = {}) {
             const promises = texts.map((txt, index) => {
               const isLast = index === texts.length - 1;
               const keepImageTag = keepImageTagInHistory && !isLast;
-              return new Promise((resolve) => {
-                const reqId = `chatDataUtils-${Date.now()}-${index}`;
+              return new Promise((resolve, reject) => {
+                const reqId = generateRequestId7();
                 const timeoutId = setTimeout(() => {
                   eventSource5.removeListener(eventNames.REGEX_RESULT_MESSAGE, listener);
                   console.warn("[chatDataUtils] Regex processing timed out, using original text");
+                  if (options.requireRegex) { reject(new Error("智绘姬正则处理超时，请重新打开选区窗口")); return; }
                   resolve(txt);
                 }, 5e3);
                 const listener = (data) => {
@@ -20710,11 +20732,12 @@ async function getElContext(el, maxCount = 3, options = {}) {
         console.log("[chatDataUtils] \u672A\u627E\u5230\u5916\u90E8 mes_text\uFF0C\u4ECE DOM \u5143\u7D20\u83B7\u53D6\u6587\u672C");
         text = getCleanLogicalText(el);
       }
-      const requestId = `chatDataUtils-${Date.now()}`;
-      const processedText = await new Promise((resolve) => {
+      const requestId = generateRequestId7();
+      const processedText = await new Promise((resolve, reject) => {
         const timeoutId = setTimeout(() => {
           eventSource5.removeListener(eventNames.REGEX_RESULT_MESSAGE, listener);
           console.warn("[chatDataUtils] Regex processing timed out, using original text");
+          if (options.requireRegex) { reject(new Error("智绘姬正则处理超时，请重新打开选区窗口")); return; }
           resolve(text);
         }, 5e3);
         const listener = (data) => {
@@ -40254,7 +40277,7 @@ function LLM_EXECUTE(prompt2, { timeoutMs = 6e5 } = {}) {
     }, timeoutMs);
   });
 }
-function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5 } = {}) {
+function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText } = {}) {
   return new Promise((resolve, reject) => {
     const executeRequestId = generateRequestId7();
     const timer = debugTimer("llmRequest.LLM_IMAGE_GEN", "\u6B63\u6587\u56FE\u7247\u751F\u6210 LLM \u8BF7\u6C42");
@@ -40308,7 +40331,7 @@ function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5 } = {}) {
       }
     };
     eventSource18.on(eventNames.LLM_IMAGE_GEN_RESPONSE, executeResponseHandler);
-    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, { prompt: prompt2, id: executeRequestId });
+    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, { prompt: prompt2, id: executeRequestId, sceneDnaText });
     debugLog("llmRequest.LLM_IMAGE_GEN", "\u5DF2\u53D1\u9001\u8BF7\u6C42\u4E8B\u4EF6\uFF0C\u7B49\u5F85\u54CD\u5E94", {
       \u4E8B\u4EF6\u540D: eventNames.LLM_IMAGE_GEN_REQUEST
     });
@@ -41234,6 +41257,40 @@ function showUserDemandPopup2(options = {}) {
     setTimeout(() => textarea.focus(), 100);
   });
 }
+async function handleSceneRequest(target) {
+  try {
+    const el = findMesTextFromElement(target);
+    const floorElement = el?.closest(".mes[mesid]");
+    const floor = Number(floorElement?.getAttribute("mesid"));
+    const context = getContext12();
+    const message = context.chat[floor];
+    if (!floorElement || !message) throw new Error("找不到选区对应的聊天楼层");
+    const { mes, swipe_id } = message;
+    const chatId = context.chatId;
+    const currentFloor = () => {
+      const current = getContext12();
+      if (current.chatId !== chatId || current.chat[floor] !== message || message.swipe_id !== swipe_id) return null;
+      return document.querySelector(`.mes[mesid="${floor}"] .mes_text`);
+    };
+    const assertCurrent = () => {
+      if (currentFloor() !== el || message.mes !== mes) throw new Error("楼层已切换或正文已改动，请重新选择");
+    };
+    const settings = extension_settings41[extensionName] || {};
+    const texts = await getElContext(el, Number(settings.llm_history_depth ?? 2) + 1, {
+      keepImageTagInHistory: settings.historyKeepImageTag === true, requireRegex: true
+    });
+    assertCurrent();
+    const body = texts?.at(-1);
+    if (typeof body !== "string" || !body.trim()) throw new Error("正则处理后的正文为空");
+    const ranges = await chooseScenes(body);
+    if (!ranges) return;
+    assertCurrent();
+    await handlePromptRequest(el, "gesture1", { scene: { texts, ranges, assertCurrent, currentFloor } });
+  } catch (error) {
+    toastr.error("选区生图：" + (error.message || error));
+  }
+}
+
 async function handlePromptRequest(el, gestureId, options = {}) {
   return processImageLikeRequest(el, gestureId, "image_gen", "\u6B63\u6587\u56FE\u7247\u751F\u6210", LLM_IMAGE_GEN, options);
 }
@@ -41647,7 +41704,9 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     \u5386\u53F2\u4FDD\u7559image\u6807\u7B7E: keepImageTagInHistory
   });
   const contextTimer = debugTimer("getElContext", "\u83B7\u53D6\u5143\u7D20\u4E0A\u4E0B\u6587\u6D88\u606F");
-  const contextElements = await getElContext(el, historyDepth, { keepImageTagInHistory });
+  const scene = options.scene;
+  scene?.assertCurrent();
+  const contextElements = scene?.texts ?? await getElContext(el, historyDepth, { keepImageTagInHistory });
   contextTimer.end(`\u83B7\u53D6\u5230 ${contextElements?.length || 0} \u6761\u4E0A\u4E0B\u6587`);
   const nowtxt = contextElements[contextElements.length - 1];
   let triggeredContent = "";
@@ -41723,7 +41782,7 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
   const duration = videoChannel === "runninghub" ? extension_settings41[extensionName]?.runninghub_val_duration ?? "4" : extension_settings41[extensionName]?.comfyui_val_duration ?? "4";
   const contextData = {
     context: contextWithoutBody.join("\n"),
-    body: nowtxt,
+    body: scene ? markedSceneBody(nowtxt, scene.ranges) : nowtxt,
     worldBookContent: triggeredContent,
     variables,
     userDemand,
@@ -41844,6 +41903,12 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
 
 `;
   }
+  if (scene) {
+    let instruction = sceneInstructions(scene.ranges.length);
+    if (!replacedVariables.has("{{正文}}")) instruction += "\n本层正文：\n" + contextData.body;
+    if (!replacedVariables.has("{{上下文}}") && contextData.context) instruction += "\n前文：\n" + contextData.context;
+    promt.push({ role: "user", content: instruction });
+  }
   updateCombinedPrompt(promt, diagnosticText);
   const isRegexTestMode = extension_settings41[extensionName]?.regexTestMode ?? false;
   if (isRegexTestMode) {
@@ -41860,7 +41925,9 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     \u6D88\u606F\u6570\u91CF: promt?.length || 0,
     \u8D85\u65F6\u8BBE\u7F6E: "300000ms"
   });
-  const maxRetries = extension_settings41[extensionName]?.llm_retry_count ?? 0;
+  const maxRetries = Math.max(scene ? 1 : 0, extension_settings41[extensionName]?.llm_retry_count ?? 0);
+  let correction = null;
+  let plannedTotal = 0;
   let attempt = 0;
   let images = [];
   let next_promt = "";
@@ -41876,7 +41943,8 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     const llmTimer = debugTimer(`LLM_${requestType.toUpperCase()}`, `LLM ${title}\u8BF7\u6C42${attempt > 0 ? ` (\u7B2C${attempt}\u6B21\u91CD\u8BD5)` : ""}`);
     let llmResponse;
     try {
-      llmResponse = await llmFunction(promt, { timeoutMs: 6e5 });
+      scene?.assertCurrent();
+      llmResponse = await llmFunction(promt, { timeoutMs: 6e5, sceneDnaText: scene?.texts.join("\n") });
     } catch (llmErr) {
       llmTimer.end("LLM \u8BF7\u6C42\u5F02\u5E38\u5931\u8D25");
       if (llmErr?.name === "AbortError" || llmErr?.message?.includes("aborted") || llmErr?.message?.includes("Request aborted")) {
@@ -41907,6 +41975,21 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
       debugLog(requestType, "\u89E3\u6790\u56FE\u7247\u6807\u7B7E");
       const parseTimer = debugTimer("parseImagesFromPrompt", "\u89E3\u6790\u56FE\u7247\u6807\u7B7E");
       images = parseImagesFromPrompt(cleanedPrompt);
+      if (scene) {
+        scene.assertCurrent();
+        try {
+          const reported = readSceneTotal(cleanedPrompt);
+          if (!plannedTotal && reported >= scene.ranges.length) plannedTotal = reported;
+          if (plannedTotal && reported !== plannedTotal) throw new Error("本轮需要 " + plannedTotal + " 张图");
+          images = bindSceneImages(images, nowtxt, scene.ranges, plannedTotal, getImageTags());
+        } catch (error) {
+          if (attempt >= maxRetries) throw new Error(error.message + "；未提交本轮图片，请重试");
+          images = [];
+          if (!correction) { correction = { role: "user", content: "" }; promt.push(correction); }
+          correction.content = (plannedTotal ? "本轮共需 " + plannedTotal + " 张。" : "") + error.message + "。请重新输出完整的本轮图片清单，保留预设张数，为每个选区输出独立且有效的图片标签。";
+          addLog("选区生图：" + error.message + "，重新请求完整清单");
+        }
+      }
       parseTimer.end(`\u89E3\u6790\u5230 ${images.length} \u4E2A\u56FE\u7247\u6807\u7B7E`);
     }
     debugLog(requestType, "\u89E3\u6790\u5B8C\u6210", {
@@ -41964,7 +42047,8 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
       eventSource49.on("st_chatu8_auto_click_complete", completeHandler);
       setTimeout(() => {
         Promise.resolve().then(() => (init_iframe(), iframe_exports)).then(({ processImagePlaceholdersForElement: processImagePlaceholdersForElement2 }) => {
-          let targetEl = el;
+          let targetEl = scene ? scene.currentFloor() : el;
+          if (scene && !targetEl) throw new Error("选区所在楼层已切换，已停止自动生图");
           if (!targetEl?.isConnected) {
             const mesBlock = el?.closest?.(".mes") || el?.parentElement?.closest?.(".mes");
             const mesId = mesBlock?.getAttribute("mesid");
@@ -55809,6 +55893,10 @@ async function getSavedImageMatches(logicalText, rootElement, logicalTextForMatc
                 `button.image-tag-button[data-link="${CSS.escape(linkForQuery)}"], button.image-tag-button[data-image-tag="${CSS.escape(linkForQuery)}"]`
               );
               if (!existingButton && !textHasTag) {
+                if (img.sceneAnchor) {
+                  result.push({ content: img.tag, insertPosition: sceneInsertPosition(logicalText, img) });
+                  continue;
+                }
                 const matchResult = fuzzyMatchLine(logicalTextForMatch, img.regex, 0.5);
                 if (matchResult) {
                   let correctEndIndex = matchResult.endIndex;
@@ -55868,6 +55956,10 @@ async function getSavedImageMatches(logicalText, rootElement, logicalTextForMatc
                 `button.image-tag-button[data-link="${CSS.escape(linkForQuery)}"], button.image-tag-button[data-image-tag="${CSS.escape(linkForQuery)}"]`
               );
               if (!existingButton && !textHasTag) {
+                if (img.sceneAnchor) {
+                  result.push({ content: img.tag, insertPosition: sceneInsertPosition(logicalText, img) });
+                  continue;
+                }
                 const matchResult = fuzzyMatchLine(logicalTextForMatch, img.regex, 0.5);
                 if (matchResult) {
                   let correctEndIndex = matchResult.endIndex;
@@ -111008,6 +111100,12 @@ function showClickActionBubble(point, targetElement) {
         handlePromptRequest(targetElement, "gesture1");
       }
     },
+    sceneGen: {
+      text: "选区生图",
+      icon: "fa-solid fa-highlighter",
+      description: "在正则处理后的正文中指定要画的段落",
+      action: () => handleSceneRequest(targetElement)
+    },
     visualPrep: {
       text: "\u89C6\u6750\u51C6\u5907",
       icon: "fa-solid fa-photo-film",
@@ -111135,6 +111233,7 @@ function showClickActionBubble(point, targetElement) {
     if (pageNumber === 1) {
       buttonsToRender = [
         allActions.imageGen,
+        allActions.sceneGen,
         allActions.visualPrep,
         allActions.charDesign,
         allActions.dnaRecord,
@@ -111169,6 +111268,7 @@ function showClickActionBubble(point, targetElement) {
       if (btnInfo.isCancel) {
         button.classList.add("cancel");
       }
+      button.setAttribute("aria-label", btnInfo.text);
       button.innerHTML = `<i class="${btnInfo.icon}"></i><span>${btnInfo.text}</span>`;
       button.onclick = () => {
         if (btnInfo.text !== "\u4E0B\u4E00\u9875" && btnInfo.text !== "\u4E0A\u4E00\u9875") {

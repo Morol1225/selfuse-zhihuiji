@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0.4';
+const DNA_VERSION = '3.0.5';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -6701,8 +6701,8 @@ function onSendData(kind, data) {
         const baseTokens = estimateTokens(baseText);
         /* 拆解要在追加 DNA 之前做，否则 DNA 会被算进「本层输入」里 */
         const parts = breakdownPrompt(data.prompt);
-        /* 只按「最新正文」里出现的档案名挑（正文先过智绘姬正则）；拿不到正文才退回整条 prompt */
-        const bodyText = sendBodyText();
+        /* 选区请求按目标楼层与前文匹配，常规请求沿用最新正文。 */
+        const bodyText = data.sceneDnaText || sendBodyText();
         const recs = pickSendRecords(bodyText || baseText);
         if (!recs.length) return;
         const block = buildSendBlock(recs);
@@ -6714,7 +6714,7 @@ function onSendData(kind, data) {
         sendStamp.add(data.prompt);
         const tokens = estimateTokens(block);
         log('发送数据 · ' + (SEND_LABELS[kind] || kind) + '：按' +
-            (bodyText ? '最新正文（' + bodyText.length + ' 字，已过智绘姬正则）' : '整条请求') +
+            (bodyText ? (data.sceneDnaText ? '选区所在楼层与前文（' : '最新正文（') + bodyText.length + ' 字，已过智绘姬正则）' : '整条请求') +
             '匹配到 ' + recs.length + ' 份 DNA（' + recs.map((r) => r.name).join('、') + '），'
             + tokens + ' token；请求合计 ' + (baseTokens + tokens) + ' token');
         REQ_BREAK = {
