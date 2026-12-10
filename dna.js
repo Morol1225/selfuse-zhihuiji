@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0.3';
+const DNA_VERSION = '3.0.4';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -984,6 +984,14 @@ function saveRecord(profile, floor) {
         rec[k] = profile[k] || '';
         /* 别称只增不减：老档案里记下的小名，AI 这轮没提到也不能丢 */
         if (old && k === ALIAS_FIELD) rec[k] = aliasMerge(old[k], rec[k]);
+        /* 同人标签同理，属于外部数据：AI 这轮没给（空值或「无」这类占位写法）
+           就保留老值，绝不清空；想清空请手动编辑。 */
+        if (old && k === RANOBE_TAG_FIELD) {
+            const tagNow = String(rec[k] || '').trim();
+            if (!tagNow || RANOBE_TAG_PLACEHOLDER.test(tagNow)) {
+                rec[k] = String(old[k] == null ? '' : old[k]);
+            }
+        }
         /* 这个字段被锁住 → 一律照抄老值。老值是空的就保持空：
            以前要求"老值非空"才锁，结果是空字段锁了照样能被 AI 填进去 */
         if (old && fieldLocked(sameName || name, k, old)) rec[k] = String(old[k] == null ? '' : old[k]);
@@ -4286,6 +4294,50 @@ const SEND_CROW_CSS = String.raw`
     opacity:.5;
     font-variant-numeric:tabular-nums
 }
+/* 条目区按世界书分组：组头是一整条可点区域，展开才渲染里面的条目 */
+#st-chatu8-settings #dna-tab .dna-send-group{
+    margin:0 0 6px;
+    border:1px solid var(--st-chatu8-border-color, rgba(128,128,128,.28));
+    border-radius:8px;
+    overflow:hidden
+}
+#st-chatu8-settings #dna-tab .dna-send-group:last-child{margin-bottom:0}
+#st-chatu8-settings #dna-tab .dna-send-group-hd{
+    display:flex;
+    align-items:center;
+    gap:7px;
+    padding:7px 10px;
+    cursor:pointer;
+    user-select:none;
+    font-size:.78rem;
+    line-height:1.3
+}
+#st-chatu8-settings #dna-tab .dna-send-group-hd:hover{background:rgba(128,128,128,.12)}
+#st-chatu8-settings #dna-tab .dna-send-group-arrow{
+    font-size:.62rem;
+    opacity:.55;
+    transition:transform .15s ease;
+    flex:0 0 auto
+}
+#st-chatu8-settings #dna-tab .dna-send-group.is-open .dna-send-group-arrow{transform:rotate(90deg)}
+#st-chatu8-settings #dna-tab .dna-send-group-name{
+    flex:1 1 auto;
+    min-width:0;
+    overflow:hidden;
+    text-overflow:ellipsis;
+    white-space:nowrap;
+    font-weight:600
+}
+#st-chatu8-settings #dna-tab .dna-send-group-cnt{
+    flex:0 0 auto;
+    font-size:.68rem;
+    opacity:.62;
+    font-variant-numeric:tabular-nums
+}
+#st-chatu8-settings #dna-tab .dna-send-group-bd{
+    padding:5px 7px 7px;
+    border-top:1px solid var(--st-chatu8-border-color, rgba(128,128,128,.2))
+}
 `;
 const RANOBE_VIEW_CSS = String.raw`
 /* 同人库三个栏位：分类（角色）/ 作品 / 服装 */
@@ -6013,6 +6065,10 @@ function enforceOneCurrent(base, keepName) {
    ② 正文里提到别称也算这个角色出场（发送数据、形态切换都用它判定）；
    ③ 发送 DNA 时别称跟着档案一起发出去，让模型知道「明明」就是「王明」。 */
 const ALIAS_FIELD = '别称';
+/* 同人标签（danbooru 之类的外部标签）属于"外部数据"：AI 这轮没输出或写了「无」这类占位写法，
+   不代表这条档案该丢掉标签。保存时一律保留旧值，避免自动更新把标签清空。 */
+const RANOBE_TAG_FIELD = '同人标签';
+const RANOBE_TAG_PLACEHOLDER = /^(无|没有|暂无|未知|不确定|不详|待定|未知标签|无标签|n\/?a|none|null|nil|-+|—+|\?+)$/i;
 const ALIAS_SEP = '、';
 
 /* 关系 / 职业这类"谁都能是"的称呼，不能当别称用。
@@ -10969,6 +11025,28 @@ function renderSendBookList(names, target) {
     })).join('');
 }
 
+/* 条目区按世界书分组折叠：一次选好几本书时条目动辄几千条，全铺开又卡又难找。
+   默认只画每本书的组头，点开哪本才渲染哪本的条目（搜索或只有一本书时自动展开）。 */
+let sendOpenBooks = new Set();
+
+function sendBookOfKey(key) {
+    if (S.sendSource === 'chatu8') return '智绘姬世界书';
+    const k = String(key || '');
+    const i = k.lastIndexOf('::');
+    return i > 0 ? k.slice(0, i) : k;
+}
+
+function sendEntryRowHtml(e, picked, ord) {
+    return sendCrowHtml({
+        on: picked.has(e.key),
+        cbAttr: '',
+        attr: 'data-sendentry="' + esc(e.key) + '" data-ord="' + ord + '"',
+        title: (e.title || '') + (e.keywords ? (' · ' + e.keywords) : ''),
+        nameHtml: esc(e.title) + (e.keywords ? ' <span class="dna-crow-tag">' + esc(e.keywords.split('、').slice(0, 2).join('、')) + '</span>' : ''),
+        meta: e.content.length + ' 字'
+    });
+}
+
 function renderSendEntries() {
     const box = document.querySelector('#dna-tab [data-dna="sendEntryList"]');
     if (!box) return;
@@ -10976,23 +11054,45 @@ function renderSendEntries() {
     const sEl = document.querySelector('#dna-tab [data-dna="sendEntrySearch"]');
     const q = String((sEl && sEl.value) || '').trim().toLowerCase();
     const pool = sendEntryPool();
-    const list = onFirst(pool.filter((e) => !q || (e.title + ' ' + e.keywords).toLowerCase().indexOf(q) >= 0),
-        (e) => picked.has(e.key));
-    if (!list.length) {
+    const matched = pool.filter((e) => !q || (e.title + ' ' + e.keywords).toLowerCase().indexOf(q) >= 0);
+    if (!matched.length) {
         box.innerHTML = '<div class="dna-entries-empty">' +
             (pool.length ? '没有匹配的条目'
                 : (sendEntriesCache.length ? '这本书里没有条目，或者条目的正文是空的' : '这里没有可选的条目')) + '</div>';
         renderSendInfo();
         return;
     }
-    box.innerHTML = list.map((e, ord) => sendCrowHtml({
-        on: picked.has(e.key),
-        cbAttr: '',
-        attr: 'data-sendentry="' + esc(e.key) + '" data-ord="' + ord + '"',
-        title: (e.title || '') + (e.keywords ? (' · ' + e.keywords) : ''),
-        nameHtml: esc(e.title) + (e.keywords ? ' <span class="dna-crow-tag">' + esc(e.keywords.split('、').slice(0, 2).join('、')) + '</span>' : ''),
-        meta: e.content.length + ' 字'
-    })).join('');
+    /* 按世界书分组，顺序照条目池里首次出现的顺序（也就是选书时的顺序） */
+    const groups = new Map();
+    for (const e of matched) {
+        const b = sendBookOfKey(e.key);
+        if (!groups.has(b)) groups.set(b, []);
+        groups.get(b).push(e);
+    }
+    const single = groups.size === 1;
+    const forceOpen = !!q || single;   /* 搜索时或只有一本书时自动展开 */
+    const parts = [];
+    for (const [book, arr] of groups) {
+        const open = forceOpen || sendOpenBooks.has(book);
+        const onCnt = arr.filter((e) => picked.has(e.key)).length;
+        const bk = esc(book);
+        parts.push('<div class="dna-send-group' + (open ? ' is-open' : '') + '">');
+        parts.push('<div class="dna-send-group-hd" data-sendgrouptoggle="' + bk + '"'
+            + ' title="' + (open ? '收起' : '展开') + '这本世界书的 ' + arr.length + ' 条条目">'
+            + '<i class="fa-solid fa-chevron-right dna-send-group-arrow"></i>'
+            + '<span class="dna-send-group-name">' + bk + '</span>'
+            + '<span class="dna-send-group-cnt" data-sendgroupcnt="' + arr.length + '">' + arr.length + ' 条'
+            + (onCnt ? (' · 已勾 ' + onCnt) : '') + '</span>'
+            + '</div>');
+        if (open) {
+            const list = onFirst(arr, (e) => picked.has(e.key));
+            parts.push('<div class="dna-send-group-bd">'
+                + list.map((e, ord) => sendEntryRowHtml(e, picked, ord)).join('')
+                + '</div>');
+        }
+        parts.push('</div>');
+    }
+    box.innerHTML = parts.join('');
     renderSendInfo();
 }
 
@@ -12316,6 +12416,23 @@ function bindPanel() {
         row.classList.toggle('is-on', !!cb.checked);
         toggleSendEntry(row.dataset.sendentry, !!cb.checked);
         onTopRows(row.parentNode);
+        const grp = row.closest('.dna-send-group');
+        const cntEl = grp && grp.querySelector('[data-sendgroupcnt]');
+        if (cntEl) {
+            const total = parseInt(cntEl.getAttribute('data-sendgroupcnt') || '0', 10) || 0;
+            const onCnt = grp.querySelectorAll('.dna-send-group-bd .dna-crow.is-on').length;
+            cntEl.textContent = total + ' 条' + (onCnt ? (' · 已勾 ' + onCnt) : '');
+        }
+    });
+    /* 组头：点一下展开/收起这本世界书的条目 */
+    tab.querySelector('[data-dna="sendEntryList"]').addEventListener('click', (e) => {
+        const hd = e.target && e.target.closest ? e.target.closest('[data-sendgrouptoggle]') : null;
+        if (!hd) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const book = hd.getAttribute('data-sendgrouptoggle') || '';
+        if (sendOpenBooks.has(book)) sendOpenBooks.delete(book); else sendOpenBooks.add(book);
+        renderSendEntries();
     });
     tab.querySelector('[data-dna="genCharSearch"]').addEventListener('input', () => renderGenChars());
     tab.querySelector('[data-dna="genCharAll"]').addEventListener('click', () => setAllGenChars(true));
@@ -13813,6 +13930,7 @@ function onChatChanged() {
     WB_LIB_BOOK = '';
     /* 发送数据：勾选按角色卡 / 存档分开存，换库后缓存和列表都得跟着换 */
     sendEntriesCache = [];
+    sendOpenBooks = new Set();   /* 分组折叠状态也跟着换一本干净的书单 */
     try { renderSendInfo(); renderSendBookHint(); } catch (e) { /* 页签还没挂上就算了 */ }
     (async () => {
         try {
