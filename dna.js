@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0.5';
+const DNA_VERSION = '3.0.6';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -4942,6 +4942,7 @@ function resolveApi(scope) {
     const extras = apiExtras(scope);
     const common = {
         source: '智绘姬 LLM',
+        reasoningEffort: String(p.reasoning_effort || '').trim(),
         temperature: p.enable_temperature === false ? 1 : numOr(p.temperature, 0.8),
         maxTokens: p.enable_max_tokens === false ? 0 : numOr(p.max_tokens, 4000),
         customHeaders: extras.headersObj,
@@ -5096,6 +5097,7 @@ async function callOpenAI(prompt, api, signal, replyMax, onDelta, scope) {
     if (plan.tools) { body.tools = plan.tools; body.tool_choice = plan.toolChoice; }
     const mtOut = replyPower(replyMax, api.maxTokens);
     if (mtOut > 0) body.max_tokens = mtOut;
+    if (api.reasoningEffort) body.reasoning_effort = api.reasoningEffort;
     /* 要实时显示时才开流式。开了自定义 Tool 的不用流式：
        那种模式下正文在 tool_calls 里，流式分片拼起来很容易缺内容。 */
     const wantStream = !!onDelta && !plan.tools;
@@ -5104,6 +5106,7 @@ async function callOpenAI(prompt, api, signal, replyMax, onDelta, scope) {
     if (useProxy) {
         if (!endpoint.toLowerCase().endsWith('/chat/completions')) throw new Error('酒馆后端代理需要 OpenAI 兼容的 chat/completions 地址');
         body.chat_completion_source = 'custom';
+        if (api.reasoningEffort) body.custom_include_body = JSON.stringify({ reasoning_effort: api.reasoningEffort });
         body.custom_url = endpoint.slice(0, -'/chat/completions'.length);
         // SillyTavern reads YAML here. JSON preserves quoting and is valid YAML.
         // Set Authorization explicitly even for a keyless profile to override the server's custom key.
@@ -5179,6 +5182,7 @@ async function callVertex(prompt, api, signal, replyMax, onDelta, scope) {
     if (plan.tools) { body.tools = plan.tools; body.tool_choice = plan.toolChoice; }
     const mtOut = replyPower(replyMax, api.maxTokens);
     if (mtOut > 0) body.max_tokens = mtOut;
+    if (api.reasoningEffort) body.reasoning_effort = api.reasoningEffort;
     const wantStream = !!onDelta && !plan.tools;
     if (wantStream) body.stream = true;
     const token = await V.getToken(cred, !!api.bypassProxy);

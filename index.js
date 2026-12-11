@@ -2858,6 +2858,7 @@ var init_config = __esm({
           api_url: "",
           api_key: "",
           model: "",
+          reasoning_effort: "",
           temperature: 1,
           enable_temperature: true,
           top_p: 1,
@@ -20532,6 +20533,51 @@ function prepareWorldEntries(entries) {
   };
   return Array.isArray(entries) ? entries.map(prepare) : Object.fromEntries(Object.entries(entries).map(([uid, entry]) => [uid, prepare(entry)]));
 }
+function isEntryEnabled(state3) {
+  return state3 === true || state3 === "always" || state3 === "bypass" || state3 === "always_bypass";
+}
+function isEntryAlways(state3) {
+  return state3 === "always" || state3 === "always_bypass";
+}
+function isEntryBypass(state3) {
+  return state3 === "bypass" || state3 === "always_bypass";
+}
+function toggleEntryEnabled(state3) {
+  return isEntryEnabled(state3) ? false : true;
+}
+function toggleEntryBypass(state3) {
+  if (state3 === "bypass") return true;
+  if (state3 === "always_bypass") return "always";
+  if (state3 === "always") return "always_bypass";
+  return "bypass";
+}
+function toggleEntryAlways(state3) {
+  if (state3 === "always") return true;
+  if (state3 === "always_bypass") return "bypass";
+  if (state3 === "bypass") return "always_bypass";
+  return "always";
+}
+function migrateWorldEntryStateValues(config) {
+  if (!config || typeof config !== "object") return false;
+  const fromVersion = Number(config.worldEntryStateVersion) || 1;
+  if (fromVersion >= WORLD_ENTRY_STATE_VERSION) return false;
+  let changed = false;
+  for (const mapKey of ["worldEntrySelections", "savedEntrySelections"]) {
+    const maps = config[mapKey];
+    if (!maps || typeof maps !== "object") continue;
+    for (const dict of Object.values(maps)) {
+      if (!dict || typeof dict !== "object") continue;
+      for (const [key, value] of Object.entries(dict)) {
+        if (value === "force") {
+          dict[key] = fromVersion >= 2 ? "always_bypass" : "always";
+          changed = true;
+        }
+      }
+    }
+  }
+  config.worldEntryStateVersion = WORLD_ENTRY_STATE_VERSION;
+  return changed;
+}
 function migrateWorldEntryConfig(config, worldName, keys, extraMaps = []) {
   if (!config || ![...keys].some(([uid, key]) => uid !== key)) return false;
   const firstMigration = config.worldEntryKeyVersion?.[worldName] !== 1;
@@ -20558,12 +20604,13 @@ function migrateWorldEntryConfig(config, worldName, keys, extraMaps = []) {
   }
   return changed;
 }
-var acuComment, owns, worldEntrySelectionKeys;
+var acuComment, owns, worldEntrySelectionKeys, WORLD_ENTRY_STATE_VERSION;
 var init_worldEntrySelection = __esm({
   "utils/worldEntrySelection.js"() {
     acuComment = /^(?:ACU-\[[^\]]+\]-|TavernDB-ACU-).+/;
     owns = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
     worldEntrySelectionKeys = /* @__PURE__ */ new Map();
+    WORLD_ENTRY_STATE_VERSION = 3;
   }
 });
 
@@ -20905,6 +20952,7 @@ async function processWorldBooksWithTriggerStructured(contextElements) {
     const triggerText = contextElements.join("\n");
     const settings3 = extension_settings14[extensionName];
     const worldBookConfig = settings3?.worldBookConfig || {};
+    migrateWorldEntryStateValues(worldBookConfig);
     const savedWorldBookSelections = worldBookConfig.worldBookSelections || {};
     const worldEntrySettings = worldBookConfig.worldEntrySelections || {};
     const currentCharWorldName2 = await getcharWorld();
@@ -20990,23 +21038,20 @@ function processVariablePlaceholders(content) {
 async function processSingleWorldBookStructured(entries, entrySettings, triggerText) {
   entries = prepareWorldEntries(entries);
   const enabledEntries = entries.filter((entry) => {
-    if (entry.disable) return false;
     const entryKey = getWorldEntrySelectionKey(entry);
     const setting = entrySettings[entryKey];
-    if (setting === "force") {
-      return true;
-    }
-    return setting === true;
+    if (entry.disable && !isEntryBypass(setting)) return false;
+    return isEntryEnabled(setting);
   });
-  const forceEnabledUids = /* @__PURE__ */ new Set();
+  const alwaysEnabledKeys = /* @__PURE__ */ new Set();
   for (const entry of enabledEntries) {
     const setting = entrySettings[getWorldEntrySelectionKey(entry)];
-    if (setting === "force") {
-      forceEnabledUids.add(entry.uid);
+    if (isEntryAlways(setting)) {
+      alwaysEnabledKeys.add(getWorldEntrySelectionKey(entry));
     }
   }
-  const constantEntries = enabledEntries.filter((e) => e.constant === true || forceEnabledUids.has(e.uid));
-  const nonConstantEntries = enabledEntries.filter((e) => e.constant !== true && !forceEnabledUids.has(e.uid));
+  const constantEntries = enabledEntries.filter((e) => e.constant === true || alwaysEnabledKeys.has(getWorldEntrySelectionKey(e)));
+  const nonConstantEntries = enabledEntries.filter((e) => e.constant !== true && !alwaysEnabledKeys.has(getWorldEntrySelectionKey(e)));
   const excludeRecursionEntries = nonConstantEntries.filter((e) => e.excludeRecursion === true);
   const normalEntries = nonConstantEntries.filter((e) => e.excludeRecursion !== true);
   const constantNoRecursion = constantEntries.filter((e) => e.preventRecursion === true);
@@ -22906,6 +22951,79 @@ function buildVertexEndpoint(location2, projectId, model, isStream = false) {
   const action = isStream ? "streamGenerateContent?alt=sse" : "generateContent";
   return `${baseURL}/v1/projects/${projectId}/locations/${loc}/publishers/google/models/${cleanModel}:${action}`;
 }
+function buildVertexThinkingConfig(model, reasoningEffort, maxOutputTokens) {
+  const effort = typeof reasoningEffort === "string" ? reasoningEffort.trim().toLowerCase() : "";
+  if (!effort) return null;
+  const cleanModel = typeof model === "string" ? model.trim().toLowerCase() : "";
+  if (!cleanModel || /-image(-preview)?$/i.test(cleanModel)) {
+    return null;
+  }
+  if (/^gemini-2\.5-(flash|pro)/i.test(cleanModel)) {
+    const isPro = /pro/i.test(cleanModel);
+    const isFlashLite = /flash-lite/i.test(cleanModel);
+    const maxLimit = isPro ? 32768 : 24576;
+    const minNonZero = isPro ? 128 : isFlashLite ? 512 : 1;
+    if (effort === "auto") {
+      return { thinkingBudget: -1, includeThoughts: true };
+    }
+    if (effort === "none") {
+      return isPro ? { thinkingBudget: 128, includeThoughts: false } : { thinkingBudget: 0, includeThoughts: false };
+    }
+    const budgetMap = {
+      minimal: 512,
+      min: 512,
+      low: 2048,
+      medium: 8192,
+      high: 16384,
+      xhigh: maxLimit,
+      max: maxLimit
+    };
+    let budget = budgetMap[effort];
+    if (budget === void 0) {
+      return null;
+    }
+    budget = Math.min(budget, maxLimit);
+    if (typeof maxOutputTokens === "number" && maxOutputTokens > 0) {
+      budget = Math.min(budget, maxOutputTokens);
+    }
+    budget = Math.max(budget, minNonZero);
+    return {
+      thinkingBudget: budget,
+      includeThoughts: true
+    };
+  }
+  if (/^gemini-([3-9]|[1-9]\d)/i.test(cleanModel)) {
+    const noMinimalThinking = /gemini-3\.[78]-flash|gemini-3[.\d]*-pro/i.test(cleanModel);
+    const isGemini3LegacyPro = /^gemini-3(\.0)?-pro\b/i.test(cleanModel);
+    if (effort === "auto") {
+      return { includeThoughts: true };
+    }
+    if (effort === "none") {
+      return {
+        thinkingLevel: noMinimalThinking ? "low" : "minimal",
+        includeThoughts: false
+      };
+    }
+    const levelMap = {
+      minimal: noMinimalThinking ? "low" : "minimal",
+      min: noMinimalThinking ? "low" : "minimal",
+      low: "low",
+      medium: isGemini3LegacyPro ? "low" : "medium",
+      high: "high",
+      xhigh: "high",
+      max: "high"
+    };
+    const level = levelMap[effort];
+    if (!level) {
+      return null;
+    }
+    return {
+      thinkingLevel: level,
+      includeThoughts: true
+    };
+  }
+  return null;
+}
 function convertOpenAIToVertexGemini(openAiBody) {
   const geminiPayload = {
     contents: []
@@ -22919,6 +23037,19 @@ function convertOpenAIToVertexGemini(openAiBody) {
   }
   if (openAiBody.max_tokens !== void 0 && openAiBody.max_tokens !== null) {
     genConfig.maxOutputTokens = openAiBody.max_tokens;
+  }
+  const manualThinkingConfig = openAiBody.generationConfig?.thinkingConfig || openAiBody.thinkingConfig;
+  if (manualThinkingConfig && typeof manualThinkingConfig === "object") {
+    genConfig.thinkingConfig = manualThinkingConfig;
+  } else if (openAiBody.reasoning_effort) {
+    const thinkingConfig = buildVertexThinkingConfig(
+      openAiBody.model,
+      openAiBody.reasoning_effort,
+      genConfig.maxOutputTokens
+    );
+    if (thinkingConfig) {
+      genConfig.thinkingConfig = thinkingConfig;
+    }
   }
   if (Object.keys(genConfig).length > 0) {
     geminiPayload.generationConfig = genConfig;
@@ -23537,6 +23668,16 @@ function parseCustomBody(text) {
     return {};
   }
 }
+function normalizeReasoningEffort(value) {
+  if (typeof value !== "string") return "";
+  return value.trim();
+}
+function includeProxyReasoningEffort(payload) {
+  const effort = normalizeReasoningEffort(payload.reasoning_effort);
+  if (effort && payload.custom_include_body === undefined) {
+    payload.custom_include_body = JSON.stringify({ reasoning_effort: effort });
+  }
+}
 function getEffectiveConfigForRequestType(requestType) {
   const configs = extension_settings18[extensionName].llm_request_type_configs || {};
   const typeConfig = configs[requestType] || { api_profile: "\u9ED8\u8BA4", context_profile: "\u9ED8\u8BA4" };
@@ -23552,6 +23693,7 @@ function getEffectiveConfigForRequestType(requestType) {
     api_url: (apiProfile.api_url || "").trim(),
     api_key: (apiProfile.api_key || "").trim(),
     model: (apiProfile.model || "").trim(),
+    reasoning_effort: normalizeReasoningEffort(apiProfile.reasoning_effort),
     temperature: apiProfile.temperature ?? 0.7,
     enable_temperature: apiProfile.enable_temperature ?? true,
     top_p: apiProfile.top_p ?? 1,
@@ -23752,6 +23894,8 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
     if (config.enable_max_tokens !== false) {
       baseRequestBody.max_tokens = max_tokens;
     }
+    const effort = normalizeReasoningEffort(config.reasoning_effort);
+    if (effort) baseRequestBody.reasoning_effort = effort;
     if (config.enable_custom_body_params && config.custom_body_params) {
       const extraBody = parseCustomBody(config.custom_body_params);
       Object.assign(baseRequestBody, extraBody);
@@ -23791,6 +23935,7 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
         custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
         ...transformedBody
       };
+      includeProxyReasoningEffort(requestBody);
     }
     if (updateResultUI && attempt === 0) {
       updateResultUI(`\u6B63\u5728\u5904\u7406 ${typeName} \u8BF7\u6C42${isToolCallEnabled ? " [Tool Call \u6A21\u5F0F]" : ""}\uFF0C\u8BF7\u7A0D\u5019...`);
@@ -24157,6 +24302,8 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
     if (profileData.enable_max_tokens !== false) {
       baseRequestBody.max_tokens = max_tokens;
     }
+    const effort = normalizeReasoningEffort(profileData.reasoning_effort);
+    if (effort) baseRequestBody.reasoning_effort = effort;
     if (profileData.enable_custom_body_params && profileData.custom_body_params) {
       const extraBody = parseCustomBody(profileData.custom_body_params);
       Object.assign(baseRequestBody, extraBody);
@@ -24195,6 +24342,7 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
         custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
         ...transformedBody
       };
+      includeProxyReasoningEffort(requestBody);
     }
     if (updateResultUI && attempt === 0) {
       console.log('[DEBUG-SVC] \u2709 \u8C03\u7528 updateResultUI("\u6B63\u5728\u5904\u7406\u5916\u90E8\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...")');
@@ -25227,6 +25375,17 @@ function onProfileSelectChange() {
     updateModelParamControlsState();
     const stream = profile.stream ?? false;
     streamToggle.prop("checked", stream);
+    if (reasoningEffortSelect && reasoningEffortSelect.length > 0) {
+      const savedEffort = normalizeReasoningEffort(profile.reasoning_effort);
+      if (savedEffort) {
+        const selectEl = reasoningEffortSelect[0];
+        const hasOption = selectEl && Array.from(selectEl.options).some((opt) => opt.value === savedEffort);
+        if (!hasOption) {
+          reasoningEffortSelect.append(new Option(savedEffort, savedEffort));
+        }
+      }
+      reasoningEffortSelect.val(savedEffort);
+    }
     const bypassProxy = profile.bypass_proxy ?? false;
     bypassProxyToggle.prop("checked", bypassProxy);
     const mergeSystemUser = profile.merge_system_user ?? false;
@@ -25495,6 +25654,7 @@ function collectProfileDataFromUI() {
     api_url: typeof rawApiUrl === "string" ? rawApiUrl.trim() : rawApiUrl || "",
     api_key: typeof rawApiKey === "string" ? rawApiKey.trim() : rawApiKey || "",
     model: typeof rawModel === "string" ? rawModel.trim() : rawModel || "",
+    reasoning_effort: reasoningEffortSelect && reasoningEffortSelect.length > 0 ? normalizeReasoningEffort(reasoningEffortSelect.val()) : "",
     temperature: parseFloat(temperatureSlider.val()),
     enable_temperature: enableTemperatureCheckbox && enableTemperatureCheckbox.length > 0 ? !!enableTemperatureCheckbox.prop("checked") : true,
     top_p: parseFloat(topPSlider.val()),
@@ -25612,6 +25772,7 @@ function onNewProfileClick() {
     api_url: "",
     api_key: "",
     model: "",
+    reasoning_effort: "",
     temperature: 1,
     enable_temperature: true,
     top_p: 1,
@@ -26085,6 +26246,14 @@ async function onTestLLMClick() {
       if (currentData.enable_temperature !== false) openAiBody.temperature = temperature;
       if (currentData.enable_top_p !== false) openAiBody.top_p = top_p;
       if (currentData.enable_max_tokens !== false) openAiBody.max_tokens = max_tokens;
+      const vertexReasoningEffort = normalizeReasoningEffort(currentData.reasoning_effort);
+      if (vertexReasoningEffort) {
+        openAiBody.reasoning_effort = vertexReasoningEffort;
+      }
+      if (currentData.enable_custom_body_params && currentData.custom_body_params) {
+        const extraBody = parseCustomBody(currentData.custom_body_params);
+        Object.assign(openAiBody, extraBody);
+      }
       const geminiPayload = convertOpenAIToVertexGemini(openAiBody);
       const response = await fetch(endpoint, {
         method: "POST",
@@ -26141,6 +26310,10 @@ ${err.message}`);
     if (currentData.enable_max_tokens !== false) {
       body.max_tokens = max_tokens;
     }
+    const testReasoningEffort = normalizeReasoningEffort(currentData.reasoning_effort);
+    if (testReasoningEffort) {
+      body.reasoning_effort = testReasoningEffort;
+    }
     if (currentData.enable_custom_body_params && currentData.custom_body_params) {
       const extraBody = parseCustomBody(currentData.custom_body_params);
       Object.assign(body, extraBody);
@@ -26162,15 +26335,17 @@ ${err.message}`);
     } else {
       const proxyUrl = "/api/backends/chat-completions/generate";
       let proxyBaseUrl = api_url.replace(/\/$/, "");
+      const proxyPayload = {
+        chat_completion_source: "custom",
+        custom_url: proxyBaseUrl,
+        custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
+        ...body
+      };
+      includeProxyReasoningEffort(proxyPayload);
       response = await fetch(proxyUrl, {
         method: "POST",
         headers: getRequestHeaders(window.token),
-        body: JSON.stringify({
-          chat_completion_source: "custom",
-          custom_url: proxyBaseUrl,
-          custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
-          ...body
-        }),
+        body: JSON.stringify(proxyPayload),
         signal
       });
     }
@@ -26986,6 +27161,7 @@ function cacheDOMElements() {
   testButton = $("#ch-llm_test_button");
   resultTextarea = $("#ch-llm_test_result");
   combinedPromptTextarea = $("#ch-llm_combined_prompt");
+  reasoningEffortSelect = $("#ch-llm_reasoning_effort");
   streamToggle = $("#ch-llm_stream");
   bypassProxyToggle = $("#ch-llm_bypass_proxy");
   mergeSystemUserToggle = $("#ch-llm_merge_system_user");
@@ -27205,6 +27381,9 @@ function bindUIEvents() {
   apiUrlInput.on("input", () => triggerProfileAutoSave(false));
   apiKeyInput.on("input", () => triggerProfileAutoSave(false));
   modelInput.on("input", () => triggerProfileAutoSave(false));
+  if (reasoningEffortSelect) {
+    reasoningEffortSelect.on("change", () => triggerProfileAutoSave(true));
+  }
   streamToggle.on("change", () => triggerProfileAutoSave(true));
   bypassProxyToggle.on("change", () => triggerProfileAutoSave(true));
   mergeSystemUserToggle.on("change", () => triggerProfileAutoSave(true));
@@ -27519,7 +27698,7 @@ function loadInitialData() {
   retryCountSlider.val(retryCount);
   retryCountValue.val(retryCount);
 }
-var profileSelect, apiUrlInput, apiKeyInput, modelSelect, modelInput, fetchModelsButton, channelOpenAiBtn, channelVertexBtn, openaiConfigContainer, vertexConfigContainer, vertexFileInput, vertexImportBtn, vertexClearBtn, vertexStatusText, vertexCredInfo, vertexProjectIdText, vertexClientEmailText, vertexLocationSelect, vertexLocationInput, vertexModelSelect, vertexModelInput, currentChannelType, currentVertexCredentials, temperatureSlider, temperatureValue, topPSlider, topPValue, maxTokensSlider, maxTokensValue, enableTemperatureCheckbox, temperatureContainer, enableTopPCheckbox, topPContainer, enableMaxTokensCheckbox, maxTokensContainer, enableCustomHeadersToggle, customHeadersContainer, customHeadersTextarea, enableCustomBodyParamsToggle, customBodyParamsContainer, customBodyParamsTextarea, streamToggle, bypassProxyToggle, mergeSystemUserToggle, sendImagesToggle, customToolEnabledCheckbox, customToolDetailsArea, toolNameModeSelect, toolFixedNameRow, toolFixedNameInput, toolDescTextarea, addToolFieldBtn, toolFieldsContainer, exportToolConfigBtn, importToolConfigBtn, toolConfigFileInput, customTailEnabledCheckbox, customTailDetailsArea, addTailMsgBtn, tailMessagesContainer, exportTailConfigBtn, importTailConfigBtn, tailConfigFileInput, historyDepthSlider, historyDepthValue, retryCountSlider, retryCountValue, testContextSelect, testButton, resultTextarea, combinedPromptTextarea, imageGenApiSelect, imageGenContextSelect, charDesignApiSelect, charDesignContextSelect, charDisplayApiSelect, charDisplayContextSelect, charModifyApiSelect, charModifyContextSelect, translationApiSelect, translationContextSelect, tagModifyApiSelect, tagModifyContextSelect, aiAssistantApiSelect, aiAssistantContextSelect, requestTypeProfileSelect, loadRequestTypeProfileBtn, newRequestTypeProfileBtn, saveRequestTypeProfileBtn, renameRequestTypeProfileBtn, deleteRequestTypeProfileBtn, exportRequestTypeProfileBtn, exportAllRequestTypeProfilesBtn, importRequestTypeProfileBtn, personaGenApiSelect, personaGenContextSelect, userPersonaGenApiSelect, userPersonaGenContextSelect, summaryApiSelect, summaryContextSelect, visualMatPrepApiSelect, visualMatPrepContextSelect, videoGenApiSelect, videoGenContextSelect, videoAssetGenApiSelect, videoAssetGenContextSelect, presetEntriesContainer, entryIdCounter, currentEditingEntry, virtualEntriesData, virtualScrollEnabled, VIRTUAL_ITEM_HEIGHT, VIRTUAL_BUFFER, lastRenderedRange, virtualScrollContainer, virtualScrollSpacer, draggedEntry, dragScrollInterval, SCROLL_THRESHOLD, SCROLL_SPEED, activeMoveSourceEntry;
+var reasoningEffortSelect, profileSelect, apiUrlInput, apiKeyInput, modelSelect, modelInput, fetchModelsButton, channelOpenAiBtn, channelVertexBtn, openaiConfigContainer, vertexConfigContainer, vertexFileInput, vertexImportBtn, vertexClearBtn, vertexStatusText, vertexCredInfo, vertexProjectIdText, vertexClientEmailText, vertexLocationSelect, vertexLocationInput, vertexModelSelect, vertexModelInput, currentChannelType, currentVertexCredentials, temperatureSlider, temperatureValue, topPSlider, topPValue, maxTokensSlider, maxTokensValue, enableTemperatureCheckbox, temperatureContainer, enableTopPCheckbox, topPContainer, enableMaxTokensCheckbox, maxTokensContainer, enableCustomHeadersToggle, customHeadersContainer, customHeadersTextarea, enableCustomBodyParamsToggle, customBodyParamsContainer, customBodyParamsTextarea, streamToggle, bypassProxyToggle, mergeSystemUserToggle, sendImagesToggle, customToolEnabledCheckbox, customToolDetailsArea, toolNameModeSelect, toolFixedNameRow, toolFixedNameInput, toolDescTextarea, addToolFieldBtn, toolFieldsContainer, exportToolConfigBtn, importToolConfigBtn, toolConfigFileInput, customTailEnabledCheckbox, customTailDetailsArea, addTailMsgBtn, tailMessagesContainer, exportTailConfigBtn, importTailConfigBtn, tailConfigFileInput, historyDepthSlider, historyDepthValue, retryCountSlider, retryCountValue, testContextSelect, testButton, resultTextarea, combinedPromptTextarea, imageGenApiSelect, imageGenContextSelect, charDesignApiSelect, charDesignContextSelect, charDisplayApiSelect, charDisplayContextSelect, charModifyApiSelect, charModifyContextSelect, translationApiSelect, translationContextSelect, tagModifyApiSelect, tagModifyContextSelect, aiAssistantApiSelect, aiAssistantContextSelect, requestTypeProfileSelect, loadRequestTypeProfileBtn, newRequestTypeProfileBtn, saveRequestTypeProfileBtn, renameRequestTypeProfileBtn, deleteRequestTypeProfileBtn, exportRequestTypeProfileBtn, exportAllRequestTypeProfilesBtn, importRequestTypeProfileBtn, personaGenApiSelect, personaGenContextSelect, userPersonaGenApiSelect, userPersonaGenContextSelect, summaryApiSelect, summaryContextSelect, visualMatPrepApiSelect, visualMatPrepContextSelect, videoGenApiSelect, videoGenContextSelect, videoAssetGenApiSelect, videoAssetGenContextSelect, presetEntriesContainer, entryIdCounter, currentEditingEntry, virtualEntriesData, virtualScrollEnabled, VIRTUAL_ITEM_HEIGHT, VIRTUAL_BUFFER, lastRenderedRange, virtualScrollContainer, virtualScrollSpacer, draggedEntry, dragScrollInterval, SCROLL_THRESHOLD, SCROLL_SPEED, activeMoveSourceEntry;
 var init_llmUi = __esm({
   "utils/settings/llmUi.js"() {
     init_config();
@@ -59710,6 +59889,7 @@ function getWorldBookConfig() {
     if (!settings3.worldBookConfig.savedSelections) settings3.worldBookConfig.savedSelections = { ...settings3.worldBookConfig.worldBookSelections || {} };
     if (!settings3.worldBookConfig.savedEntrySelections) settings3.worldBookConfig.savedEntrySelections = JSON.parse(JSON.stringify(settings3.worldBookConfig.worldEntrySelections || {}));
   }
+  if (migrateWorldEntryStateValues(settings3.worldBookConfig)) saveSettingsDebounced60();
   return settings3.worldBookConfig;
 }
 function recalculateEffectiveWorldBooks() {
@@ -59770,7 +59950,7 @@ function toggleWorldEntryState(worldName, entryUid, newState = null) {
   if (newState !== null) {
     worldEntrySelections[worldName][entryUid] = newState;
   } else {
-    if (currentState === true || currentState === "force" || currentState === void 0) {
+    if (isEntryEnabled(currentState)) {
       worldEntrySelections[worldName][entryUid] = false;
     } else {
       worldEntrySelections[worldName][entryUid] = true;
@@ -59880,7 +60060,7 @@ function initSendData(settingsModal) {
     const filteredWorlds = worldList.filter((worldName) => worldName.toLowerCase().includes(searchTerm));
     const charWorld = filteredWorlds.find((w) => w === currentCharWorldName);
     const availableBound = filteredWorlds.filter((w) => worldBookBindings[w] && worldBookBindings[w] === currentCharWorldName);
-    const others = filteredWorlds.filter((w) => w !== currentCharWorldName && worldBookBindings[w] !== currentCharWorldName);
+    const others = filteredWorlds.filter((w) => w !== currentCharWorldName && (!worldBookBindings[w] || worldBookBindings[w] !== currentCharWorldName));
     const renderItem = (worldName, type) => {
       const worldItem = $("<div></div>").addClass("st-chatu8-list-item").data("worldName", worldName).css({
         display: "flex",
@@ -59998,7 +60178,7 @@ function initSendData(settingsModal) {
           textSpan.append(newBadge);
         }
         if (isConstant) {
-          const constantBadge = $("<span></span>").addClass("st-chatu8-constant-badge").text("\u5E38\u5F00").css({
+          const constantBadge = $("<span></span>").addClass("st-chatu8-constant-badge").text("\u5E38\u5F00").attr("title", "\u8BE5\u6761\u76EE\u5728\u4E16\u754C\u4E66\u4E2D\u7684\u5C5E\u6027\u4E3A\u5E38\u9A7B\uFF08\u4E0D\u4F9D\u8D56\u5173\u952E\u8BCD\uFF09").css({
             marginLeft: "6px",
             padding: "2px 6px",
             background: "rgba(255, 193, 7, 0.2)",
@@ -60009,6 +60189,21 @@ function initSendData(settingsModal) {
             fontWeight: "normal"
           });
           textSpan.append(constantBadge);
+        }
+        if (entry.disable === true) {
+          const tavernDisabledBadge = $("<span></span>").addClass("st-chatu8-tavern-disabled-badge").text("\u9152\u9986\u7981\u7528").attr("title", "\u8BE5\u6761\u76EE\u5728\u9152\u9986\u4E16\u754C\u4E66\u4E2D\u5DF2\u88AB\u7981\u7528\uFF1A\u52FE\u4E0A\u300C\u89E3\u7981\u300D\u6846\u624D\u4F1A\u53D1\u9001").css({
+            marginLeft: "6px",
+            padding: "2px 6px",
+            background: "rgba(244, 67, 54, 0.15)",
+            border: "1px solid rgba(244, 67, 54, 0.35)",
+            borderRadius: "3px",
+            color: "#ef5350",
+            fontSize: "9px",
+            fontWeight: "normal",
+            display: "inline-block",
+            verticalAlign: "middle"
+          });
+          textSpan.append(tavernDisabledBadge);
         }
         const keys = Array.isArray(entry.key) ? entry.key : entry.key ? [entry.key] : [];
         if (keys.length > 0) {
@@ -60080,13 +60275,22 @@ function initSendData(settingsModal) {
           });
           actionWrapper.append(bindIcon);
         }
-        const checkboxSpan = $("<span></span>").addClass("st-chatu8-entry-checkbox");
-        entryItem.append(checkboxSpan).append(textSpan).append(actionWrapper);
+        const enableCheckbox = $("<span></span>").addClass("st-chatu8-entry-checkbox st-chatu8-check-enable").attr("data-role", "enable").attr("title", "\u52FE\u9009\uFF1A\u542F\u7528\u8BE5\u6761\u76EE\uFF08\u547D\u4E2D\u63D0\u793A\u8BCD\u65F6\u53D1\u9001\uFF09\n\u5355\u51FB = \u52FE\u9009 / \u53D6\u6D88\u52FE\u9009\n\u957F\u6309\u6216\u53F3\u952E = \u5207\u6362\u300C\u5E38\u5F00\u300D\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\uFF09");
+        const bypassCheckbox = $("<span></span>").addClass("st-chatu8-entry-checkbox st-chatu8-check-bypass").attr("data-role", "bypass").attr("title", "\u89E3\u7981\uFF1A\u7ED5\u8FC7\u9152\u9986\u4E16\u754C\u4E66\u91CC\u8BE5\u6761\u76EE\u7684\u7981\u7528\u5F00\u5173\uFF0C\u88AB\u300C\u9152\u9986\u7981\u7528\u300D\u7684\u6761\u76EE\u4E5F\u80FD\u53D1\u9001\uFF08\u4ECD\u7136\u6309\u63D0\u793A\u8BCD\u89E6\u53D1\uFF09");
+        entryItem.append(enableCheckbox).append(bypassCheckbox).append(textSpan).append(actionWrapper);
         const entryState = currentWorldSelections[entryKey];
-        if (entryState === "force") {
-          entryItem.addClass("selected force-enabled");
-        } else if (entryState === true) {
+        if (isEntryEnabled(entryState)) {
           entryItem.addClass("selected");
+          enableCheckbox.addClass("checked");
+        }
+        if (isEntryAlways(entryState)) {
+          entryItem.addClass("always-enabled");
+        }
+        if (isEntryBypass(entryState)) {
+          entryItem.addClass("bypass-enabled");
+          bypassCheckbox.addClass("checked");
+        } else if (entry.disable === true) {
+          bypassCheckbox.addClass("needed");
         }
         fragment.appendChild(entryItem[0]);
       });
@@ -60131,7 +60335,7 @@ function initSendData(settingsModal) {
     isLongPress2 = false;
     longPressTimer2 = setTimeout(() => {
       isLongPress2 = true;
-      handleForceToggle(target);
+      handleEntryAlwaysToggle(target);
     }, LONG_PRESS_DURATION);
   }
   function handleEntryMouseUp(event) {
@@ -60145,12 +60349,14 @@ function initSendData(settingsModal) {
     if (!target.length || !activeWorld) return;
     if ($(event.target).closest(".st-chatu8-entry-view-icon").length) return;
     if ($(event.target).closest(".st-chatu8-bind-btn").length) return;
-    if (!$(event.target).closest(".st-chatu8-entry-checkbox").length) return;
+    const checkbox = $(event.target).closest(".st-chatu8-entry-checkbox");
+    if (!checkbox.length) return;
+    const role = checkbox.attr("data-role") || "enable";
     const entryKey = target.data("entryKey");
     if (entryKey === void 0 || entryKey === null) return;
     if (event.type === "contextmenu") {
       event.preventDefault();
-      handleForceToggle(target);
+      handleEntryAlwaysToggle(target);
       return;
     }
     if (isLongPress2) {
@@ -60161,33 +60367,155 @@ function initSendData(settingsModal) {
       worldEntrySelections[activeWorld] = {};
     }
     const currentState = worldEntrySelections[activeWorld][entryKey];
-    if (currentState === true || currentState === "force" || currentState === void 0) {
-      worldEntrySelections[activeWorld][entryKey] = false;
-    } else {
-      worldEntrySelections[activeWorld][entryKey] = true;
-    }
+    worldEntrySelections[activeWorld][entryKey] = role === "bypass" ? toggleEntryBypass(currentState) : toggleEntryEnabled(currentState);
     saveWorldBookConfig();
     renderEntryList();
     renderWorldList();
   }
-  function handleForceToggle(target) {
+  function handleEntryAlwaysToggle(target) {
     const entryKey = target.data("entryKey");
     if (entryKey === void 0 || entryKey === null) return;
     if (!worldEntrySelections[activeWorld]) {
       worldEntrySelections[activeWorld] = {};
     }
     const currentState = worldEntrySelections[activeWorld][entryKey];
-    if (currentState === "force") {
-      worldEntrySelections[activeWorld][entryKey] = true;
-      toastr.info("\u5DF2\u53D6\u6D88\u5F3A\u5236\u542F\u7528");
+    const nextState = toggleEntryAlways(currentState);
+    worldEntrySelections[activeWorld][entryKey] = nextState;
+    if (isEntryAlways(nextState)) {
+      toastr.success("\u5DF2\u8BBE\u4E3A\u300C\u5E38\u5F00\u300D\uFF1A\u65E0\u89C6\u63D0\u793A\u8BCD" + (isEntryBypass(nextState) ? "\uFF08\u89E3\u7981\u4FDD\u6301\u5F00\u542F\uFF09" : ""));
+    } else if (isEntryBypass(nextState)) {
+      toastr.info("\u5DF2\u53D6\u6D88\u300C\u5E38\u5F00\u300D\uFF0C\u300C\u89E3\u7981\u300D\u4FDD\u6301\u5F00\u542F");
     } else {
-      worldEntrySelections[activeWorld][entryKey] = "force";
-      toastr.success("\u5DF2\u8BBE\u4E3A\u5F3A\u5236\u542F\u7528");
+      toastr.info("\u5DF2\u53D6\u6D88\u300C\u5E38\u5F00\u300D\uFF1A\u56DE\u5230\u300C\u52FE\u9009\u300D");
     }
     saveWorldBookConfig();
     renderEntryList();
     renderWorldList();
   }
+  async function getFilteredEntries() {
+    const world = activeWorld;
+    const cardWorld = currentCharWorldName;
+    const searchTerm = (entrySearchInput.val() || "").toLowerCase();
+    const entries = await getWorldEntries(world);
+    if (activeWorld !== world || currentCharWorldName !== cardWorld) return null;
+    if (!entries) return [];
+    const entriesArray = Array.isArray(entries) ? entries : Object.values(entries);
+    return entriesArray.filter((entry) => {
+      const key = entry.key || entry.uid || "";
+      const comment = entry.comment || "";
+      return String(key).toLowerCase().includes(searchTerm) || String(comment).toLowerCase().includes(searchTerm);
+    });
+  }
+  async function applyBulkEntryState(targetState, actionLabel, onlyFrom = null, transform = null) {
+    if (!activeWorld) {
+      toastr.info("\u8BF7\u5148\u9009\u62E9\u4E00\u4E2A\u4E16\u754C\u4E66");
+      return;
+    }
+    const list = await getFilteredEntries();
+    if (!list) return;
+    if (list.length === 0) {
+      toastr.info("\u6CA1\u6709\u5339\u914D\u7684\u6761\u76EE");
+      return;
+    }
+    if (!worldEntrySelections[activeWorld]) worldEntrySelections[activeWorld] = {};
+    let count = 0;
+    for (const entry of list) {
+      const entryKey = getWorldEntrySelectionKey(entry);
+      if (entryKey === void 0 || entryKey === null) continue;
+      const currentState = worldEntrySelections[activeWorld][entryKey];
+      if (onlyFrom !== null) {
+        const allowedFrom = Array.isArray(onlyFrom) ? onlyFrom : [onlyFrom];
+        if (!allowedFrom.includes(currentState)) continue;
+      }
+      const nextState = transform ? transform(currentState) : targetState;
+      if (nextState === void 0 || nextState === currentState) continue;
+      worldEntrySelections[activeWorld][entryKey] = nextState;
+      count++;
+    }
+    saveWorldBookConfig();
+    renderEntryList();
+    renderWorldList();
+    if (count > 0) {
+      toastr.success(`\u5DF2${actionLabel} ${count} \u4E2A\u6761\u76EE\uFF08\u4EC5\u7B5B\u9009\u7ED3\u679C\uFF09`);
+    } else {
+      toastr.info("\u7B5B\u9009\u7ED3\u679C\u91CC\u6CA1\u6709\u53EF\u53D8\u66F4\u7684\u6761\u76EE");
+    }
+  }
+  async function applyBulkBinding(bind) {
+    if (!activeWorld) {
+      toastr.info("\u8BF7\u5148\u9009\u62E9\u4E00\u4E2A\u4E16\u754C\u4E66");
+      return;
+    }
+    if (!currentCharWorldName) {
+      toastr.info("\u5F53\u524D\u89D2\u8272\u6CA1\u6709\u7ED1\u5B9A\u4E16\u754C\u4E66\uFF0C\u65E0\u6CD5\u7ED1\u5B9A\u6761\u76EE");
+      return;
+    }
+    if (activeWorld === currentCharWorldName) {
+      toastr.info("\u8FD9\u4E2A\u4E16\u754C\u4E66\u5C31\u662F\u5F53\u524D\u89D2\u8272\u7684\u4E16\u754C\u4E66\uFF0C\u65E0\u9700\u7ED1\u5B9A");
+      return;
+    }
+    const list = await getFilteredEntries();
+    if (!list) return;
+    if (list.length === 0) {
+      toastr.info("\u6CA1\u6709\u5339\u914D\u7684\u6761\u76EE");
+      return;
+    }
+    if (!worldEntryBindings[activeWorld]) worldEntryBindings[activeWorld] = {};
+    let count = 0;
+    for (const entry of list) {
+      const entryKey = getWorldEntrySelectionKey(entry);
+      if (entryKey === void 0 || entryKey === null) continue;
+      if (bind) {
+        if (worldEntryBindings[activeWorld][entryKey] !== currentCharWorldName) {
+          worldEntryBindings[activeWorld][entryKey] = currentCharWorldName;
+          count++;
+        }
+      } else if (worldEntryBindings[activeWorld][entryKey]) {
+        delete worldEntryBindings[activeWorld][entryKey];
+        count++;
+      }
+    }
+    saveWorldBookConfig();
+    renderEntryList();
+    renderWorldList();
+    if (count > 0) {
+      toastr.success(`\u5DF2${bind ? "\u7ED1\u5B9A" : "\u89E3\u9664\u7ED1\u5B9A"} ${count} \u4E2A\u6761\u76EE\uFF08\u4EC5\u7B5B\u9009\u7ED3\u679C\uFF09`);
+    } else {
+      toastr.info(bind ? "\u7B5B\u9009\u7ED3\u679C\u91CC\u7684\u6761\u76EE\u90FD\u5DF2\u7ED1\u5B9A" : "\u7B5B\u9009\u7ED3\u679C\u91CC\u7684\u6761\u76EE\u90FD\u6CA1\u6709\u7ED1\u5B9A");
+    }
+  }
+  async function applyBulkWorldState(state3) {
+    const searchTerm = (worldSearchInput.val() || "").toLowerCase();
+    const names = (worldList || []).filter((name) => String(name).toLowerCase().includes(searchTerm));
+    if (names.length === 0) {
+      toastr.info("\u6CA1\u6709\u5339\u914D\u7684\u4E16\u754C\u4E66");
+      return;
+    }
+    let count = 0;
+    for (const name of names) {
+      if (name === currentCharWorldName) continue;
+      if (Boolean(worldBookSelections[name]) !== state3) {
+        worldBookSelections[name] = state3;
+        count++;
+      }
+    }
+    saveWorldBookConfig();
+    renderWorldList();
+    renderEntryList();
+    if (count > 0) {
+      toastr.success(`\u5DF2${state3 ? "\u542F\u7528" : "\u505C\u7528"} ${count} \u4E2A\u4E16\u754C\u4E66\uFF08\u4EC5\u7B5B\u9009\u7ED3\u679C\uFF09`);
+    } else {
+      toastr.info("\u7B5B\u9009\u7ED3\u679C\u91CC\u7684\u4E16\u754C\u4E66\u6CA1\u6709\u53EF\u53D8\u66F4\u7684\u9879");
+    }
+  }
+  const handleWorldAllOn = () => applyBulkWorldState(true);
+  const handleWorldAllOff = () => applyBulkWorldState(false);
+  const handleAlwaysAll = () => applyBulkEntryState(null, "\u8BBE\u4E3A\u5E38\u5F00", null, (cur) => isEntryBypass(cur) ? "always_bypass" : "always");
+  const handleAlwaysNone = () => applyBulkEntryState(false, "\u53D6\u6D88\u5E38\u5F00\uFF08\u6539\u4E3A\u672A\u52FE\u9009\uFF09", ["always", "always_bypass"]);
+  const handleForceAll = () => applyBulkEntryState(null, "\u8BBE\u4E3A\u89E3\u7981", null, (cur) => isEntryAlways(cur) ? "always_bypass" : "bypass");
+  const handleForceNone = () => applyBulkEntryState(null, "\u53D6\u6D88\u89E3\u7981\uFF08\u6761\u76EE\u4FDD\u6301\u542F\u7528\uFF09", ["bypass", "always_bypass"], (cur) => isEntryAlways(cur) ? "always" : true);
+  const handleBindAll = () => applyBulkBinding(true);
+  const handleUnbindAll = () => applyBulkBinding(false);
   async function handleSelectAll() {
     if (!activeWorld) return;
     const entries = await getWorldEntries(activeWorld);
@@ -60381,6 +60709,14 @@ function initSendData(settingsModal) {
   }
   settingsModal.find("#ch-send-data-select-all").off("click").on("click", handleSelectAll);
   settingsModal.find("#ch-send-data-deselect-all").off("click").on("click", handleDeselectAll);
+  settingsModal.find("#ch-send-data-always-all").off("click").on("click", handleAlwaysAll);
+  settingsModal.find("#ch-send-data-always-none").off("click").on("click", handleAlwaysNone);
+  settingsModal.find("#ch-send-data-force-all").off("click").on("click", handleForceAll);
+  settingsModal.find("#ch-send-data-force-none").off("click").on("click", handleForceNone);
+  settingsModal.find("#ch-send-data-bind-all").off("click").on("click", handleBindAll);
+  settingsModal.find("#ch-send-data-unbind-all").off("click").on("click", handleUnbindAll);
+  settingsModal.find("#ch-send-data-world-all").off("click").on("click", handleWorldAllOn);
+  settingsModal.find("#ch-send-data-world-none").off("click").on("click", handleWorldAllOff);
   settingsModal.find("#ch-send-data-enable-new-entries").off("click").on("click", handleEnableNewEntries);
   settingsModal.find("#ch-send-data-disable-new-entries").off("click").on("click", handleDisableNewEntries);
   settingsModal.find("#ch-send-data-refresh-worlds").off("click").on("click", handleRefreshWorlds);
@@ -62487,6 +62823,7 @@ function getKnowledgeBaseConfig() {
       worldEntrySelections: {}
     };
   }
+  if (migrateWorldEntryStateValues(settings3.knowledgeBaseConfig)) saveSettingsDebounced62();
   return settings3.knowledgeBaseConfig;
 }
 async function refreshAllKnowledgeBaseCaches() {
@@ -62529,7 +62866,7 @@ async function buildKnowledgeBasePromptContent(lastUserText = "") {
     if (skipConstant) {
       processEntries = entries.map((e) => {
         const setting = entrySettings[getWorldEntrySelectionKey(e)];
-        if (e.constant === true && setting !== "force") {
+        if (e.constant === true && !isEntryAlways(setting)) {
           return { ...e, constant: false };
         }
         return e;
@@ -62566,7 +62903,8 @@ async function listOnDemandKnowledgeBases() {
     }
     const enabledEntries = entries.filter((e) => {
       const state3 = entrySettings[getWorldEntrySelectionKey(e)];
-      return state3 === true || state3 === "force";
+      if (e.disable && !isEntryBypass(state3)) return false;
+      return isEntryEnabled(state3);
     });
     let section = `\u{1F4DA} ${worldName}\uFF08${enabledEntries.length} \u4E2A\u5DF2\u542F\u7528\u6761\u76EE\uFF09`;
     if (enabledEntries.length > 0) {
@@ -62598,7 +62936,8 @@ async function readKnowledgeBase(worldName) {
   }
   const enabledEntries = entries.filter((e) => {
     const state3 = entrySettings[getWorldEntrySelectionKey(e)];
-    return state3 === true || state3 === "force";
+    if (e.disable && !isEntryBypass(state3)) return false;
+    return isEntryEnabled(state3);
   });
   if (enabledEntries.length === 0) return `\u4E16\u754C\u4E66\u300C${worldName}\u300D\u4E2D\u6CA1\u6709\u5DF2\u542F\u7528\u7684\u6761\u76EE\u3002`;
   let content = `## ${worldName}
@@ -62652,7 +62991,8 @@ async function searchKnowledge(keyword) {
     }
     const enabledEntries = entries.filter((e) => {
       const state3 = entrySettings[getWorldEntrySelectionKey(e)];
-      return state3 === true || state3 === "force";
+      if (e.disable && !isEntryBypass(state3)) return false;
+      return isEntryEnabled(state3);
     });
     const matched = enabledEntries.filter((e) => {
       const label = (e.comment || "").toLowerCase();
@@ -62708,7 +63048,7 @@ async function testKnowledgeBaseTrigger(triggerText = "") {
     if (skipConstant) {
       processEntries = entries.map((e) => {
         const setting = entrySettings[getWorldEntrySelectionKey(e)];
-        if (e.constant === true && setting !== "force") {
+        if (e.constant === true && !isEntryAlways(setting)) {
           return { ...e, constant: false };
         }
         return e;
@@ -72274,14 +72614,20 @@ var init_sendDataSettingsModule = __esm({
 \u7981\u7528\u7279\u5B9A\u6761\u76EE\uFF1A
 <SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": false}</SystemQuery>
 
-\u5F3A\u5236\u542F\u7528\u7279\u5B9A\u6761\u76EE\uFF1A
-<SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "force"}</SystemQuery>
+\u8BBE\u4E3A\u5E38\u5F00\u6761\u76EE\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\uFF0C\u4ECD\u9075\u5B88\u9152\u9986\u6761\u76EE\u7981\u7528\uFF09\uFF1A
+<SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "always"}</SystemQuery>
+
+\u89E3\u7981\u7279\u5B9A\u6761\u76EE\uFF08\u7ED5\u8FC7\u9152\u9986\u6761\u76EE\u7684\u7981\u7528\u5F00\u5173\uFF0C\u4ECD\u6309\u63D0\u793A\u8BCD\u89E6\u53D1\uFF09\uFF1A
+<SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "bypass"}</SystemQuery>
+
+\u5E38\u5F00 + \u89E3\u7981\uFF08\u4E24\u4E2A\u6846\u90FD\u52FE\uFF09\uFF1A
+<SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "always_bypass"}</SystemQuery>
 
 \u25A0 \u91CD\u8981\u8BF4\u660E
 
 \u26A0\uFE0F \u6CE8\u610F\u4E8B\u9879\uFF1A
 1. \u4E16\u754C\u4E66\u540D\u79F0\u548C\u6761\u76EEUID\u5FC5\u987B\u7CBE\u786E\u5339\u914D\uFF0C\u5EFA\u8BAE\u5148\u4F7F\u7528\u67E5\u8BE2\u547D\u4EE4\u83B7\u53D6\u51C6\u786E\u7684\u540D\u79F0
-2. \u6761\u76EE\u72B6\u6001\u6709\u4E09\u79CD\uFF1Atrue\uFF08\u542F\u7528\uFF09\u3001false\uFF08\u7981\u7528\uFF09\u3001"force"\uFF08\u5F3A\u5236\u542F\u7528\uFF09
+2. \u6761\u76EE\u72B6\u6001\u53D6\u503C\uFF1Atrue\uFF08\u52FE\u9009\uFF1A\u542F\u7528\uFF0C\u6309\u63D0\u793A\u8BCD\u89E6\u53D1\uFF09\u3001false\uFF08\u672A\u542F\u7528\uFF09\u3001"always"\uFF08\u5E38\u5F00\uFF1A\u65E0\u89C6\u63D0\u793A\u8BCD\uFF0C\u4ECD\u9075\u5B88\u9152\u9986\u6761\u76EE\u7981\u7528\uFF09\u3001"bypass"\uFF08\u89E3\u7981\uFF1A\u7ED5\u8FC7\u9152\u9986\u6761\u76EE\u7684\u7981\u7528\u5F00\u5173\uFF0C\u4ECD\u6309\u63D0\u793A\u8BCD\u89E6\u53D1\uFF09\u3001"always_bypass"\uFF08\u5E38\u5F00 + \u89E3\u7981\uFF09
 3. \u5F53\u524D\u89D2\u8272\u7684\u4E16\u754C\u4E66\u4F1A\u81EA\u52A8\u5F00\u542F\uFF0C\u4F46\u6761\u76EE\u72B6\u6001\u9700\u8981\u5355\u72EC\u914D\u7F6E
 4. \u4FEE\u6539\u914D\u7F6E\u540E\u4F1A\u81EA\u52A8\u4FDD\u5B58\u5230\u63D2\u4EF6\u8BBE\u7F6E\u4E2D
 `.trim(),
@@ -72318,25 +72664,30 @@ worldBookConfig.worldEntrySelections\uFF08\u6761\u76EE\u5F00\u542F\u4FE1\u606F\u
 - \u7ED3\u6784\uFF1A{ \u4E16\u754C\u4E66\u540D\u79F0: { \u6761\u76EEUID: \u72B6\u6001\u503C } }
 - \u4FDD\u5B58\u6240\u6709\u4E16\u754C\u4E66\u7684\u6761\u76EE\u542F\u7528\u72B6\u6001
 - \u72B6\u6001\u503C\u7C7B\u578B\uFF1A
-  * true\uFF1A\u666E\u901A\u542F\u7528\uFF0C\u6761\u76EE\u4F1A\u6839\u636E\u89E6\u53D1\u6761\u4EF6\u53D1\u9001
-  * false\uFF1A\u7981\u7528\uFF0C\u6761\u76EE\u4E0D\u4F1A\u53D1\u9001
-  * "force"\uFF1A\u5F3A\u5236\u542F\u7528\uFF0C\u6761\u76EE\u59CB\u7EC8\u53D1\u9001\uFF08\u65E0\u89C6\u89E6\u53D1\u6761\u4EF6\uFF09
-  * undefined\uFF1A\u65B0\u6761\u76EE\uFF0C\u9ED8\u8BA4\u4E3A\u7981\u7528\u72B6\u6001
+  * true\uFF1A\u52FE\u9009\uFF0C\u6B63\u5E38\u542F\u7528\uFF0C\u6761\u76EE\u6309\u63D0\u793A\u8BCD/\u5173\u952E\u8BCD\u89E6\u53D1
+  * false\uFF1A\u672A\u542F\u7528\uFF0C\u6761\u76EE\u4E0D\u4F1A\u53D1\u9001
+  * "always"\uFF1A\u5E38\u5F00\uFF0C\u6761\u76EE\u59CB\u7EC8\u53D1\u9001\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\uFF09\uFF0C\u4F46\u9152\u9986\u91CC\u88AB\u7981\u7528\u7684\u6761\u76EE\u4ECD\u4E0D\u4F1A\u53D1\u9001
+  * "bypass"\uFF1A\u89E3\u7981\uFF0C\u7ED5\u8FC7\u9152\u9986\u6761\u76EE\u7684\u7981\u7528\u5F00\u5173\uFF08\u4ECD\u6309\u63D0\u793A\u8BCD\u89E6\u53D1\uFF09
+  * "always_bypass"\uFF1A\u5E38\u5F00 + \u89E3\u7981\uFF08\u4E24\u4E2A\u6846\u90FD\u52FE\uFF09
+  * undefined\uFF1A\u65B0\u6761\u76EE\uFF0C\u9ED8\u8BA4\u4E3A\u672A\u542F\u7528\u72B6\u6001
 
 \u6761\u76EE\u5217\u8868\u529F\u80FD\uFF1A
 - \u663E\u793A\u9009\u4E2D\u4E16\u754C\u4E66\u7684\u6240\u6709\u6761\u76EE
 - \u6761\u76EE\u663E\u793A\u540D\u79F0\u4F18\u5148\u4F7F\u7528 comment \u5B57\u6BB5\uFF0C\u5426\u5219\u663E\u793A"\u6761\u76EE UID"
 - \u6761\u76EE\u72B6\u6001\u6807\u8BC6\uFF1A
-  * \u7EFF\u8272\u52FE\u9009\u6846\uFF1A\u666E\u901A\u542F\u7528
-  * \u6A59\u8272\u661F\u53F7\uFF1A\u5F3A\u5236\u542F\u7528
-  * \u7A7A\u767D\u6846\uFF1A\u7981\u7528
+  * \u6BCF\u4E2A\u6761\u76EE\u884C\u6709\u4E24\u4E2A\u52FE\u9009\u6846\uFF1A\u2460\u300C\u52FE\u9009\u300D\uFF08\u7EFF\u8272 \u2713\uFF09\u542F\u7528\u6761\u76EE\uFF0C\u2461\u300C\u89E3\u7981\u300D\uFF08\u7D2B\u8272 \u2713\uFF09\u7ED5\u8FC7\u9152\u9986\u7684\u6761\u76EE\u7981\u7528\u5F00\u5173
+  * \u52FE\u9009\u6846\u2460\u663E\u793A\u84DD\u8272\u83F1\u5F62 \u25C6 \u8868\u793A\u300C\u5E38\u5F00\u300D\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\uFF09
+  * \u6846\u2461\u7EA2\u8272\u865A\u7EBF\u6846\uFF1A\u8BE5\u6761\u76EE\u5728\u9152\u9986\u91CC\u88AB\u7981\u7528\uFF0C\u9700\u8981\u89E3\u7981\u624D\u4F1A\u53D1\u9001
+  * \u7A7A\u767D\u6846\uFF1A\u672A\u542F\u7528
+  * \u7EA2\u8272"\u9152\u9986\u7981\u7528"\u5FBD\u7AE0\uFF1A\u8BE5\u6761\u76EE\u5728\u9152\u9986\u4E16\u754C\u4E66\u4E2D\u5DF2\u88AB\u7981\u7528
   * \u9EC4\u8272"\u65B0"\u5FBD\u7AE0\uFF1A\u65B0\u6761\u76EE\uFF08\u672A\u914D\u7F6E\u8FC7\u7684\u6761\u76EE\uFF09
 - \u773C\u775B\u56FE\u6807\uFF1A\u70B9\u51FB\u67E5\u770B\u6761\u76EE\u7684\u5B8C\u6574\u5185\u5BB9
 - \u641C\u7D22\u529F\u80FD\uFF1A\u652F\u6301\u6309\u6761\u76EE key \u6216 comment \u641C\u7D22\u8FC7\u6EE4
 
 \u6761\u76EE\u4EA4\u4E92\u65B9\u5F0F\uFF1A
-- \u77ED\u6309/\u5355\u51FB\uFF1A\u5728\u542F\u7528\u548C\u7981\u7528\u4E4B\u95F4\u5207\u6362
-- \u957F\u6309\uFF08500ms\uFF09\u6216\u53F3\u952E\uFF1A\u5207\u6362\u5F3A\u5236\u542F\u7528\u72B6\u6001
+- \u5355\u51FB\u52FE\u9009\u6846\u2460\uFF1A\u5728"\u52FE\u9009"\uFF08\u542F\u7528\uFF09\u548C"\u672A\u542F\u7528"\u4E4B\u95F4\u5207\u6362
+- \u5355\u51FB\u52FE\u9009\u6846\u2461\uFF1A\u5F00\u542F/\u5173\u95ED"\u89E3\u7981"\uFF08\u7ED5\u8FC7\u9152\u9986\u6761\u76EE\u7981\u7528\u5F00\u5173\uFF0C\u53EF\u4E0E"\u5E38\u5F00"\u72EC\u7ACB\u53E0\u52A0\uFF09
+- \u957F\u6309\uFF08500ms\uFF09\u6216\u53F3\u952E\u52FE\u9009\u6846\uFF1A\u5207\u6362"\u5E38\u5F00"\u72B6\u6001\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\uFF0C\u4FDD\u7559"\u89E3\u7981"\u72B6\u6001\uFF09
 - \u70B9\u51FB\u773C\u775B\u56FE\u6807\uFF1A\u67E5\u770B\u6761\u76EE\u5185\u5BB9\uFF08\u5F39\u7A97\u663E\u793A\uFF09
 
 \u6279\u91CF\u64CD\u4F5C\u529F\u80FD\uFF1A
@@ -72412,14 +72763,21 @@ worldBookConfig.worldEntrySelections\uFF08\u6761\u76EE\u5F00\u542F\u4FE1\u606F\u
    <SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": true}</SystemQuery>
 3. \u7981\u7528\u7279\u5B9A\u6761\u76EE\uFF1A
    <SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": false}</SystemQuery>
-4. \u5F3A\u5236\u542F\u7528\u6761\u76EE\uFF08\u59CB\u7EC8\u53D1\u9001\uFF09\uFF1A
-   <SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "force"}</SystemQuery>
+4. \u8BBE\u4E3A\u5E38\u5F00\u6761\u76EE\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\uFF0C\u4ECD\u9075\u5B88\u9152\u9986\u6761\u76EE\u7981\u7528\uFF09\uFF1A
+   <SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "always"}</SystemQuery>
+5. \u89E3\u7981\u6761\u76EE\uFF08\u7ED5\u8FC7\u9152\u9986\u6761\u76EE\u7684\u7981\u7528\u5F00\u5173\uFF0C\u4ECD\u6309\u63D0\u793A\u8BCD\u89E6\u53D1\uFF09\uFF1A
+   <SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "bypass"}</SystemQuery>
+6. \u5E38\u5F00 + \u89E3\u7981\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\u4E14\u7ED5\u8FC7\u9152\u9986\u7981\u7528\uFF09\uFF1A
+   <SystemQuery>{"type": "write", "path": "worldBookConfig.worldEntrySelections.\u4E16\u754C\u4E66\u540D\u79F0.\u6761\u76EEUID", "value": "always_bypass"}</SystemQuery>
 
 \u25A0 \u6279\u91CF\u7BA1\u7406\u6761\u76EE\u6D41\u7A0B\uFF1A
 1. \u5728 UI \u4E2D\u9009\u62E9\u76EE\u6807\u4E16\u754C\u4E66
 2. \u4F7F\u7528\u641C\u7D22\u529F\u80FD\u8FC7\u6EE4\u9700\u8981\u7684\u6761\u76EE
 3. \u70B9\u51FB"\u5168\u9009"\u6216"\u53D6\u6D88\u5168\u9009"\u6309\u94AE\u6279\u91CF\u64CD\u4F5C
 4. \u5982\u679C\u6709\u65B0\u6761\u76EE\uFF0C\u53EF\u4EE5\u4F7F\u7528"\u542F\u7528\u6240\u6709\u65B0\u6761\u76EE"\u6216"\u7981\u7528\u6240\u6709\u65B0\u6761\u76EE"\u6309\u94AE
+5. \u6279\u91CF\u72B6\u6001\u6309\u94AE\uFF08\u53EA\u5BF9\u5F53\u524D\u641C\u7D22\u6846\u7B5B\u9009\u51FA\u7684\u7ED3\u679C\u751F\u6548\uFF09\uFF1A"\u5168\u90E8\u5E38\u5F00"\u6253\u5F00\u5E38\u5F00\u4F4D\uFF08\u4FDD\u7559\u89E3\u7981\u4F4D\uFF09\u3001"\u5168\u90E8\u89E3\u7981"\u6253\u5F00\u89E3\u7981\u4F4D\uFF08\u4FDD\u7559\u5E38\u5F00\u4F4D\uFF09\uFF1B"\u53D6\u6D88\u5E38\u5F00"\u628A\u5904\u4E8E\u5E38\u5F00\u72B6\u6001\u7684\u6761\u76EE\u6539\u4E3A false\uFF08\u672A\u52FE\u9009\uFF09\uFF0C"\u53D6\u6D88\u89E3\u7981"\u53EA\u5173\u6389\u89E3\u7981\u4F4D\uFF08\u6761\u76EE\u4FDD\u6301\u542F\u7528\uFF09
+6. \u6279\u91CF\u7ED1\u5B9A\u6309\u94AE\uFF08\u540C\u6837\u53EA\u5BF9\u7B5B\u9009\u7ED3\u679C\u751F\u6548\uFF09\uFF1A"\u5168\u90E8\u7ED1\u5B9A"\u628A\u6761\u76EE\u7ED1\u5B9A\u5230\u5F53\u524D\u89D2\u8272\uFF0C"\u53D6\u6D88\u7ED1\u5B9A"\u89E3\u9664\u7ED1\u5B9A\uFF08\u4E16\u754C\u4E66\u672C\u8EAB\u5C31\u662F\u5F53\u524D\u89D2\u8272\u4E16\u754C\u4E66\u65F6\u65E0\u9700\u7ED1\u5B9A\uFF09
+7. \u4E16\u754C\u4E66\u5217\u8868\u4E0B\u65B9\u8FD8\u6709"\u5168\u90E8\u542F\u7528"/"\u5168\u90E8\u505C\u7528"\uFF0C\u540C\u6837\u53EA\u5BF9\u7B5B\u9009\u51FA\u7684\u4E16\u754C\u4E66\u751F\u6548\uFF08\u5F53\u524D\u89D2\u8272\u7684\u4E16\u754C\u4E66\u4F1A\u81EA\u52A8\u542F\u7528\uFF0C\u4E0D\u5728\u6279\u91CF\u8303\u56F4\u5185\uFF09
 
 \u25A0 \u641C\u7D22\u548C\u8FC7\u6EE4\u6D41\u7A0B\uFF1A
 1. \u5728\u5DE6\u4FA7\u641C\u7D22\u6846\u8F93\u5165\u4E16\u754C\u4E66\u540D\u79F0\u8FDB\u884C\u8FC7\u6EE4
@@ -79269,6 +79627,7 @@ function buildProfileData() {
       api_url: (effectiveCfg.api_url || "").trim(),
       api_key: (effectiveCfg.api_key || "").trim(),
       model: resolvedModel,
+      reasoning_effort: (effectiveCfg.reasoning_effort || "").trim(),
       bypass_proxy: effectiveCfg.bypass_proxy ?? false,
       stream: effectiveCfg.stream ?? aiConfig.stream ?? false,
       temperature: effectiveCfg.enable_temperature !== false ? effectiveCfg.temperature ?? 0.8 : typeof aiConfig.temperature === "number" ? aiConfig.temperature : 0.8,
@@ -94360,6 +94719,8 @@ async function handleExportLog() {
   settingsInfo += `- LLM \u914D\u7F6E\u7684\u9884\u8BBE\u540D\u79F0: ${currentLLMProfileName}
 `;
   settingsInfo += `- \u6A21\u578B\u9009\u62E9: ${currentLLMProfile.model || "\u65E0"}
+`;
+  settingsInfo += `- \u601D\u8003\u5F3A\u5EA6: ${currentLLMProfile.reasoning_effort || "\u9ED8\u8BA4\uFF08\u4E0D\u4F20\u9012\uFF09"}
 `;
   settingsInfo += `- \u6D41\u5F0F\u751F\u6210: ${isSettingTrue4(currentLLMProfile.stream) ? "\u662F" : "\u5426"}
 `;
@@ -113692,6 +114053,7 @@ function getKBConfig() {
   if (settings3.knowledgeBaseConfig.skipConstant === void 0) {
     settings3.knowledgeBaseConfig.skipConstant = true;
   }
+  if (migrateWorldEntryStateValues(settings3.knowledgeBaseConfig)) saveSettingsDebounced64();
   return settings3.knowledgeBaseConfig;
 }
 function saveKBConfig() {
@@ -113854,7 +114216,7 @@ function initKBWorldBookUI(settingsModal) {
         }
         const textSpan = $("<span></span>").addClass("st-chatu8-entry-text").text(displayName);
         if (isConstant) {
-          const constantBadge = $("<span></span>").addClass("st-chatu8-constant-badge").text("\u5E38\u5F00").css({
+          const constantBadge = $("<span></span>").addClass("st-chatu8-constant-badge").text("\u5E38\u5F00").attr("title", "\u8BE5\u6761\u76EE\u5728\u4E16\u754C\u4E66\u4E2D\u7684\u5C5E\u6027\u4E3A\u5E38\u9A7B\uFF08\u4E0D\u4F9D\u8D56\u5173\u952E\u8BCD\uFF09").css({
             marginLeft: "6px",
             padding: "2px 6px",
             background: "rgba(255, 193, 7, 0.2)",
@@ -113865,6 +114227,21 @@ function initKBWorldBookUI(settingsModal) {
             fontWeight: "normal"
           });
           textSpan.append(constantBadge);
+        }
+        if (entry.disable === true) {
+          const tavernDisabledBadge = $("<span></span>").addClass("st-chatu8-tavern-disabled-badge").text("\u9152\u9986\u7981\u7528").attr("title", "\u8BE5\u6761\u76EE\u5728\u9152\u9986\u4E16\u754C\u4E66\u4E2D\u5DF2\u88AB\u7981\u7528\uFF1A\u52FE\u4E0A\u300C\u89E3\u7981\u300D\u6846\u624D\u4F1A\u53D1\u9001").css({
+            marginLeft: "6px",
+            padding: "2px 6px",
+            background: "rgba(244, 67, 54, 0.15)",
+            border: "1px solid rgba(244, 67, 54, 0.35)",
+            borderRadius: "3px",
+            color: "#ef5350",
+            fontSize: "9px",
+            fontWeight: "normal",
+            display: "inline-block",
+            verticalAlign: "middle"
+          });
+          textSpan.append(tavernDisabledBadge);
         }
         const keys = Array.isArray(entry.key) ? entry.key : entry.key ? [entry.key] : [];
         if (keys.length > 0) {
@@ -113891,13 +114268,22 @@ function initKBWorldBookUI(settingsModal) {
           e.stopPropagation();
           showEntryContentModal(displayName, entry.content || "", entry.key || [], isConstant);
         });
-        const checkboxSpan = $("<span></span>").addClass("st-chatu8-entry-checkbox");
-        entryItem.append(checkboxSpan).append(textSpan).append(eyeIcon);
+        const enableCheckbox = $("<span></span>").addClass("st-chatu8-entry-checkbox st-chatu8-check-enable").attr("data-role", "enable").attr("title", "\u52FE\u9009\uFF1A\u542F\u7528\u8BE5\u6761\u76EE\uFF08\u547D\u4E2D\u63D0\u793A\u8BCD\u65F6\u53D1\u9001\uFF09\n\u5355\u51FB = \u52FE\u9009 / \u53D6\u6D88\u52FE\u9009\n\u957F\u6309\u6216\u53F3\u952E = \u5207\u6362\u300C\u5E38\u5F00\u300D\uFF08\u65E0\u89C6\u63D0\u793A\u8BCD\uFF09");
+        const bypassCheckbox = $("<span></span>").addClass("st-chatu8-entry-checkbox st-chatu8-check-bypass").attr("data-role", "bypass").attr("title", "\u89E3\u7981\uFF1A\u7ED5\u8FC7\u9152\u9986\u4E16\u754C\u4E66\u91CC\u8BE5\u6761\u76EE\u7684\u7981\u7528\u5F00\u5173\uFF0C\u88AB\u300C\u9152\u9986\u7981\u7528\u300D\u7684\u6761\u76EE\u4E5F\u80FD\u53D1\u9001\uFF08\u4ECD\u7136\u6309\u63D0\u793A\u8BCD\u89E6\u53D1\uFF09");
+        entryItem.append(enableCheckbox).append(bypassCheckbox).append(textSpan).append(eyeIcon);
         const entryState = currentWorldSelections[entryKey];
-        if (entryState === "force") {
-          entryItem.addClass("selected force-enabled");
-        } else if (entryState === true) {
+        if (isEntryEnabled(entryState)) {
           entryItem.addClass("selected");
+          enableCheckbox.addClass("checked");
+        }
+        if (isEntryAlways(entryState)) {
+          entryItem.addClass("always-enabled");
+        }
+        if (isEntryBypass(entryState)) {
+          entryItem.addClass("bypass-enabled");
+          bypassCheckbox.addClass("checked");
+        } else if (entry.disable === true) {
+          bypassCheckbox.addClass("needed");
         }
         fragment.appendChild(entryItem[0]);
       });
@@ -113937,7 +114323,7 @@ function initKBWorldBookUI(settingsModal) {
     isLongPress2 = false;
     longPressTimer2 = setTimeout(() => {
       isLongPress2 = true;
-      handleForceToggle(target);
+      handleEntryAlwaysToggle(target);
     }, LONG_PRESS_DURATION);
   }
   function handleEntryMouseUp() {
@@ -113950,12 +114336,14 @@ function initKBWorldBookUI(settingsModal) {
     const target = $(event.target).closest(".st-chatu8-list-item");
     if (!target.length || !kbActiveWorld) return;
     if ($(event.target).closest(".st-chatu8-entry-view-icon").length) return;
-    if (!$(event.target).closest(".st-chatu8-entry-checkbox").length) return;
+    const checkbox = $(event.target).closest(".st-chatu8-entry-checkbox");
+    if (!checkbox.length) return;
+    const role = checkbox.attr("data-role") || "enable";
     const entryKey = target.data("entryKey");
     if (entryKey === void 0 || entryKey === null) return;
     if (event.type === "contextmenu") {
       event.preventDefault();
-      handleForceToggle(target);
+      handleEntryAlwaysToggle(target);
       return;
     }
     if (isLongPress2) {
@@ -113967,16 +114355,12 @@ function initKBWorldBookUI(settingsModal) {
       config.worldEntrySelections[kbActiveWorld] = {};
     }
     const currentState = config.worldEntrySelections[kbActiveWorld][entryKey];
-    if (currentState === true || currentState === "force" || currentState === void 0) {
-      config.worldEntrySelections[kbActiveWorld][entryKey] = false;
-    } else {
-      config.worldEntrySelections[kbActiveWorld][entryKey] = true;
-    }
+    config.worldEntrySelections[kbActiveWorld][entryKey] = role === "bypass" ? toggleEntryBypass(currentState) : toggleEntryEnabled(currentState);
     saveKBConfig();
     renderEntryList();
     renderWorldList();
   }
-  function handleForceToggle(target) {
+  function handleEntryAlwaysToggle(target) {
     const entryKey = target.data("entryKey");
     if (entryKey === void 0 || entryKey === null) return;
     const config = getKBConfig();
@@ -113984,12 +114368,14 @@ function initKBWorldBookUI(settingsModal) {
       config.worldEntrySelections[kbActiveWorld] = {};
     }
     const currentState = config.worldEntrySelections[kbActiveWorld][entryKey];
-    if (currentState === "force") {
-      config.worldEntrySelections[kbActiveWorld][entryKey] = true;
-      toastr.info("\u5DF2\u53D6\u6D88\u5F3A\u5236\u542F\u7528");
+    const nextState = toggleEntryAlways(currentState);
+    config.worldEntrySelections[kbActiveWorld][entryKey] = nextState;
+    if (isEntryAlways(nextState)) {
+      toastr.success("\u5DF2\u8BBE\u4E3A\u300C\u5E38\u5F00\u300D\uFF1A\u65E0\u89C6\u63D0\u793A\u8BCD" + (isEntryBypass(nextState) ? "\uFF08\u89E3\u7981\u4FDD\u6301\u5F00\u542F\uFF09" : ""));
+    } else if (isEntryBypass(nextState)) {
+      toastr.info("\u5DF2\u53D6\u6D88\u300C\u5E38\u5F00\u300D\uFF0C\u300C\u89E3\u7981\u300D\u4FDD\u6301\u5F00\u542F");
     } else {
-      config.worldEntrySelections[kbActiveWorld][entryKey] = "force";
-      toastr.success("\u5DF2\u8BBE\u4E3A\u5F3A\u5236\u542F\u7528");
+      toastr.info("\u5DF2\u53D6\u6D88\u300C\u5E38\u5F00\u300D\uFF1A\u56DE\u5230\u300C\u52FE\u9009\u300D");
     }
     saveKBConfig();
     renderEntryList();
@@ -116572,6 +116958,7 @@ image### 1girl, solo, blue hair ###
   "ch-llm_api_url": "OpenAI \u517C\u5BB9 API \u7684 Base URL\uFF08\u4F8B\uFF1A`https://api.openai.com/v1`\uFF09",
   "ch-llm_api_key": "API Key\u3002**\u4E0D\u4F1A\u5728\u524D\u7AEF\u65E5\u5FD7\u91CC\u6253\u5370**\uFF0C\u8BF7\u653E\u5FC3\u586B\u5199",
   "ch-llm_model_select": "\u4F7F\u7528\u7684\u6A21\u578B\u540D\uFF08\u4ECE API \u62C9\u53D6\u6216\u624B\u52A8\u586B\u5199\uFF09",
+  "ch-llm_reasoning_effort": "\u8BBE\u7F6E\u63A8\u7406/\u601D\u8003\u578B\u6A21\u578B\u7684**\u601D\u8003\u5F3A\u5EA6**\u3002\u9009\u201C\u9ED8\u8BA4\uFF08\u4E0D\u4F20\u9012\uFF09\u201D\u65F6\u8BF7\u6C42\u4F53\u4E0D\u643A\u5E26\u8BE5\u5B57\u6BB5\uFF08\u517C\u5BB9\u975E\u63A8\u7406\u6A21\u578B\uFF09\uFF1BOpenAI \u6E20\u9053\u81EA\u52A8\u53D1\u9001 `reasoning_effort`\uFF08\u76F4\u8FDE\u4E0E\u9152\u9986\u4EE3\u7406\u5747\u900F\u4F20\uFF09\uFF0CVertex \u6E20\u9053\u81EA\u52A8\u6309\u6A21\u578B\u6620\u5C04\u4E3A\u539F\u751F `thinkingConfig`\uFF08`thinkingBudget` / `thinkingLevel`\uFF09",
   "ch-llm_temperature": "\u6E29\u5EA6 `0~2`\uFF0C\u8D8A\u9AD8\u8D8A\u53D1\u6563\u3002\u521B\u610F\u5185\u5BB9\u7528 `0.7~1.0`\uFF0C\u7A33\u5B9A\u8F93\u51FA\u7528 `0.2~0.5`",
   "ch-llm_enable_temperature": "\u662F\u5426\u5411 API \u8BF7\u6C42\u4F20\u9012 Temperature \u53C2\u6570\u3002\u82E5\u76EE\u6807\u6A21\u578B\uFF08\u5982 o1 \u7B49 reasoning \u6A21\u578B\uFF09\u6216\u4E2D\u8F6C\u63A5\u53E3\u4E0D\u652F\u6301\u8BE5\u53C2\u6570\uFF0C\u53EF\u53D6\u6D88\u52FE\u9009\u4EE5\u907F\u514D\u62A5\u9519",
   "ch-llm_top_p": "Top-P \u6838\u91C7\u6837 `0~1`\uFF0C`1` = \u4E0D\u9650\u5236\uFF1B\u4E0E temperature \u4E8C\u9009\u4E00\u8C03",
