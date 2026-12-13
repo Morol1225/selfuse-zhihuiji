@@ -12388,6 +12388,7 @@ function showSettingsPanel() {
     panel.find('.st-chatu8-nav-link[data-tab="main"]').click();
   }
   panel.css("display", "grid");
+  syncPendingPreviewsIfVisible();
   applySettingsPanelMobileLayout();
   if (!settingsPanelResizeHandler) {
     settingsPanelResizeHandler = () => {
@@ -22907,7 +22908,7 @@ async function createSignedJWT(credentials) {
   const encodedSignature = base64UrlEncode(signatureBuffer);
   return `${signingInput}.${encodedSignature}`;
 }
-async function getVertexAccessToken(credentials, bypassProxy = false) {
+async function getVertexAccessToken(credentials, bypassProxy = false, signal = void 0) {
   if (!credentials || !credentials.client_email) {
     throw new Error("\u672A\u914D\u7F6E\u6709\u6548\u7684 Vertex Service Account \u51ED\u636E");
   }
@@ -22925,7 +22926,8 @@ async function getVertexAccessToken(credentials, bypassProxy = false) {
     headers: {
       "Content-Type": "application/x-www-form-urlencoded"
     },
-    body: postBody
+    body: postBody,
+    signal
   });
   if (!response.ok) {
     let errText = "";
@@ -23068,32 +23070,36 @@ function convertOpenAIToVertexGemini(openAiBody) {
     }
     let geminiRole = role === "assistant" || role === "model" ? "model" : "user";
     const parts = [];
-    if (typeof content === "string" && content !== "") {
-      parts.push({ text: content });
-    } else if (Array.isArray(content)) {
-      for (const item of content) {
-        if (item.type === "text" && item.text) {
-          parts.push({ text: item.text });
-        } else if (item.type === "image_url" && item.image_url?.url) {
-          const url = item.image_url.url;
-          if (url.startsWith("data:")) {
-            const commaIdx = url.indexOf(",");
-            if (commaIdx > 0) {
-              const header = url.slice(5, commaIdx);
-              const mime = header.split(";")[0] || "image/png";
-              const b64Data = url.slice(commaIdx + 1);
-              parts.push({
-                inlineData: {
-                  mimeType: mime,
-                  data: b64Data
-                }
-              });
+    if (role !== "tool") {
+      if (typeof content === "string" && content !== "") {
+        parts.push({ text: content });
+      } else if (Array.isArray(content)) {
+        for (const item of content) {
+          if (item.type === "text" && item.text) {
+            parts.push({ text: item.text });
+          } else if (item.type === "image_url" && item.image_url?.url) {
+            const url = item.image_url.url;
+            if (url.startsWith("data:")) {
+              const commaIdx = url.indexOf(",");
+              if (commaIdx > 0) {
+                const header = url.slice(5, commaIdx);
+                const mime = header.split(";")[0] || "image/png";
+                const b64Data = url.slice(commaIdx + 1);
+                parts.push({
+                  inlineData: {
+                    mimeType: mime,
+                    data: b64Data
+                  }
+                });
+              }
             }
           }
         }
       }
     }
     if (role === "assistant" && Array.isArray(msg.tool_calls)) {
+      const cleanModelName = typeof openAiBody.model === "string" ? openAiBody.model.trim().toLowerCase() : "";
+      const isLegacyNoThoughtSigModel = /^gemini-(1\.5|2\.0)\b/i.test(cleanModelName);
       for (const tc of msg.tool_calls) {
         const fnName = tc.function?.name || "";
         let fnArgs = {};
@@ -23101,12 +23107,18 @@ function convertOpenAIToVertexGemini(openAiBody) {
           fnArgs = JSON.parse(tc.function?.arguments || "{}");
         } catch (_e) {
         }
-        parts.push({
+        const part = {
           functionCall: {
             name: fnName,
             args: fnArgs
           }
-        });
+        };
+        const explicitThoughtSig = tc.thoughtSignature || tc.thought_signature || tc.extra_content?.google?.thoughtSignature || tc.extra_content?.google?.thought_signature || tc.signature || msg.thoughtSignature || msg.thought_signature || "";
+        const resolvedThoughtSig = explicitThoughtSig || "skip_thought_signature_validator";
+        if (!isLegacyNoThoughtSigModel && resolvedThoughtSig) {
+          part.thoughtSignature = resolvedThoughtSig;
+        }
+        parts.push(part);
       }
     }
     if (role === "tool") {
@@ -23117,6 +23129,9 @@ function convertOpenAIToVertexGemini(openAiBody) {
       } catch (_e) {
         respObj = { response: String(content) };
       }
+      if (!respObj || typeof respObj !== "object" || Array.isArray(respObj)) {
+        respObj = { response: respObj };
+      }
       parts.push({
         functionResponse: {
           name: msg.name || "custom_tool",
@@ -23125,10 +23140,15 @@ function convertOpenAIToVertexGemini(openAiBody) {
       });
     }
     if (parts.length > 0) {
-      contents.push({
-        role: geminiRole,
-        parts
-      });
+      const lastTurn = contents[contents.length - 1];
+      if (lastTurn && lastTurn.role === geminiRole) {
+        lastTurn.parts.push(...parts);
+      } else {
+        contents.push({
+          role: geminiRole,
+          parts
+        });
+      }
     }
   }
   if (contents.length > 0 && contents[0].role === "model") {
@@ -23156,6 +23176,14 @@ function convertOpenAIToVertexGemini(openAiBody) {
     }
     if (declarations.length > 0) {
       geminiPayload.tools = [{ functionDeclarations: declarations }];
+    }
+    if (openAiBody.tool_choice && typeof openAiBody.tool_choice === "object" && openAiBody.tool_choice.type === "function" && openAiBody.tool_choice.function?.name) {
+      geminiPayload.toolConfig = {
+        functionCallingConfig: {
+          mode: "ANY",
+          allowedFunctionNames: [openAiBody.tool_choice.function.name]
+        }
+      };
     }
   }
   return geminiPayload;
@@ -23275,16 +23303,20 @@ function createThrottledUIUpdater(updateResultUI, intervalMs = 120) {
   if (typeof updateResultUI !== "function") {
     return { update: () => {
     }, flush: () => {
+    }, cancel: () => {
     } };
   }
   let lastTime = 0;
   let timer = null;
   let lastContent = "";
-  const flush = () => {
+  const cancel = () => {
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
+  };
+  const flush = () => {
+    cancel();
     lastTime = Date.now();
     updateResultUI(lastContent);
   };
@@ -23301,7 +23333,38 @@ function createThrottledUIUpdater(updateResultUI, intervalMs = 120) {
       }, intervalMs - (now - lastTime));
     }
   };
-  return { update, flush };
+  return { update, flush, cancel };
+}
+function createAbortError(message = "Request aborted") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+function throwIfAborted(signal, taskId = null) {
+  if (signal?.aborted || taskId && !taskQueue.isTaskInQueue(taskId)) {
+    throw createAbortError();
+  }
+}
+function sleepWithAbort(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 function generateRequestKey(prefix) {
   return `${prefix}_${Date.now()}_${++_reqSeq}`;
@@ -23319,14 +23382,7 @@ function releaseFabLoading() {
     stopFabLoading();
   }
 }
-function getLLMRequestController() {
-  for (const entry of activeRequests.values()) {
-    if (entry.controller) return entry.controller;
-  }
-  return null;
-}
-function setLLMRequestController(controller) {
-}
+let activeTestRequestController = null;
 function isLLMRequestActive() {
   return activeRequests.size > 0;
 }
@@ -23334,8 +23390,10 @@ function getActiveLLMRequestCount() {
   return activeRequests.size;
 }
 function abortLLMRequest() {
+  activeTestRequestController?.abort();
+  for (const controller of llmTaskControllers.values()) controller.abort();
   if (activeRequests.size === 0) return;
-  for (const [key, entry] of activeRequests) {
+  for (const entry of activeRequests.values()) {
     entry.controller.abort();
   }
   activeRequests.clear();
@@ -23797,150 +23855,156 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
       }
     }
     const isAiAssistantRequest = String(id).startsWith("ai-assistant-") || String(id).length === 13;
-    if (!isAiAssistantRequest && attempt === 0) {
-      addLog(`===== LLM \u8BF7\u6C42\u5F00\u59CB (${typeName}) [${requestKey}] =====`);
-      addLog(`\u8BF7\u6C42 ID: ${id}`);
-      addLog(`\u53D1\u9001\u7684 Prompt:`);
-      addLog(formatPromptForDisplay(prompt2));
-    }
-    if (attempt > 0) {
-      const retryMsg = `\u7B2C ${attempt} \u6B21\u91CD\u8BD5\uFF08\u5171 ${maxRetries} \u6B21\uFF09...`;
-      console.log(`[LLM Retry] ${typeName} ${retryMsg}`);
-      if (!isAiAssistantRequest) {
-        addLog(`\u23F3 ${retryMsg}`);
+    let throttledUI;
+    try {
+      throwIfAborted(signal, taskId);
+      if (!isAiAssistantRequest && attempt === 0) {
+        addLog(`===== LLM \u8BF7\u6C42\u5F00\u59CB (${typeName}) [${requestKey}] =====`);
+        addLog(`\u8BF7\u6C42 ID: ${id}`);
+        addLog(`\u53D1\u9001\u7684 Prompt:`);
+        addLog(formatPromptForDisplay(prompt2));
       }
-      if (updateResultUI) {
-        updateResultUI(`${retryMsg}
+      if (attempt > 0) {
+        const retryMsg = `\u7B2C ${attempt} \u6B21\u91CD\u8BD5\uFF08\u5171 ${maxRetries} \u6B21\uFF09...`;
+        console.log(`[LLM Retry] ${typeName} ${retryMsg}`);
+        if (!isAiAssistantRequest) {
+          addLog(`\u23F3 ${retryMsg}`);
+        }
+        if (updateResultUI) {
+          updateResultUI(`${retryMsg}
 \u6B63\u5728\u5904\u7406 ${typeName} \u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...`);
+        }
+        await sleepWithAbort(2e3, signal);
+        throwIfAborted(signal, taskId);
       }
-      await new Promise((resolve) => setTimeout(resolve, 2e3));
-    }
-    const config = getEffectiveConfigForRequestType(requestType);
-    const { api_url, api_key, model, temperature, top_p, max_tokens, stream, bypass_proxy, send_images } = config;
-    try {
-      const _typeCfg = (extension_settings18[extensionName].llm_request_type_configs || {})[requestType] || {};
-      const _apiProfileName = _typeCfg.api_profile || "\u9ED8\u8BA4";
-      const _imgCount = countImageParts(prompt2);
-      console.warn(
-        `[\u53D1\u9001\u56FE\u7247\u8BCA\u65AD] requestType=${requestType} | api_profile="${_apiProfileName}" | send_images=${send_images} | prompt \u4E2D\u56FE\u7247\u6570=${_imgCount} | \u5C06${send_images ? "\u4FDD\u7559" : "\u5265\u79BB"}\u56FE\u7247`
-      );
-    } catch (_e) {
-    }
-    const outboundMessages = send_images ? await processImagesInMessages(prompt2) : stripImagesFromMessages(prompt2);
-    let cleanedMessages = dropKnownEmptyMessages(outboundMessages);
-    cleanedMessages = mergeAdjacentMessages(cleanedMessages);
-    cleanedMessages = processVariablePlaceholdersInMessages(cleanedMessages);
-    cleanedMessages = dropKnownEmptyMessages(cleanedMessages);
-    cleanedMessages = mergeAdjacentMessages(cleanedMessages);
-    const firstRole = cleanedMessages[0]?.role;
-    const isFirstRoleInvalid = firstRole === "assistant" || firstRole === "tool" || firstRole === "function";
-    if (!cleanedMessages || cleanedMessages.length === 0 || isFirstRoleInvalid) {
-      const emptyErr = isFirstRoleInvalid ? `${typeName}: \u8D77\u59CB\u6D88\u606F\u9000\u5316\u4E3A\u975E\u6CD5\u7684 ${firstRole} \u89D2\u8272\uFF08\u524D\u7F6E\u8F93\u5165\u5DF2\u88AB\u5B89\u5168\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u975E\u6CD5\u8BF7\u6C42\u3002` : `${typeName}: \u5904\u7406\u540E\u6240\u6709\u6D88\u606F\u5747\u4E3A\u7A7A\uFF08\u4F8B\u5982\u7EAF\u56FE\u7247\u88AB\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u7A7A\u8BF7\u6C42\u3002`;
-      toastr.warning(emptyErr);
-      if (updateResultUI) {
-        updateResultUI(emptyErr);
+      const config = getEffectiveConfigForRequestType(requestType);
+      const { api_url, api_key, model, temperature, top_p, max_tokens, stream, bypass_proxy, send_images } = config;
+      try {
+        const _typeCfg = (extension_settings18[extensionName].llm_request_type_configs || {})[requestType] || {};
+        const _apiProfileName = _typeCfg.api_profile || "\u9ED8\u8BA4";
+        const _imgCount = countImageParts(prompt2);
+        console.warn(
+          `[\u53D1\u9001\u56FE\u7247\u8BCA\u65AD] requestType=${requestType} | api_profile="${_apiProfileName}" | send_images=${send_images} | prompt \u4E2D\u56FE\u7247\u6570=${_imgCount} | \u5C06${send_images ? "\u4FDD\u7559" : "\u5265\u79BB"}\u56FE\u7247`
+        );
+      } catch (_e) {
       }
-      activeRequests.delete(requestKey);
-      if (taskId) {
-        taskQueue.completeTask(taskId, false);
-        llmTaskControllers.delete(taskId);
-      }
-      releaseFabLoading();
-      eventSource6.emit(responseEventName, { success: false, result: emptyErr, id });
-      return;
-    }
-    const isVertexChannel = config.channel_type === "vertex";
-    const targetModel = isVertexChannel ? config.vertex_model || "gemini-2.5-flash" : model;
-    if (isVertexChannel) {
-      if (!config.vertex_credentials || !config.vertex_credentials.client_email) {
-        const errorMsg = `${typeName}: Vertex \u6E20\u9053\u672A\u914D\u7F6E\u6709\u6548\u7684 GCP Service Account JSON \u51ED\u636E\u3002`;
-        toastr.error(errorMsg);
+      const outboundMessages = send_images ? await processImagesInMessages(prompt2) : stripImagesFromMessages(prompt2);
+      throwIfAborted(signal, taskId);
+      let cleanedMessages = dropKnownEmptyMessages(outboundMessages);
+      cleanedMessages = mergeAdjacentMessages(cleanedMessages);
+      cleanedMessages = processVariablePlaceholdersInMessages(cleanedMessages);
+      cleanedMessages = dropKnownEmptyMessages(cleanedMessages);
+      cleanedMessages = mergeAdjacentMessages(cleanedMessages);
+      const firstRole = cleanedMessages[0]?.role;
+      const isFirstRoleInvalid = firstRole === "assistant" || firstRole === "tool" || firstRole === "function";
+      if (!cleanedMessages || cleanedMessages.length === 0 || isFirstRoleInvalid) {
+        const emptyErr = isFirstRoleInvalid ? `${typeName}: \u8D77\u59CB\u6D88\u606F\u9000\u5316\u4E3A\u975E\u6CD5\u7684 ${firstRole} \u89D2\u8272\uFF08\u524D\u7F6E\u8F93\u5165\u5DF2\u88AB\u5B89\u5168\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u975E\u6CD5\u8BF7\u6C42\u3002` : `${typeName}: \u5904\u7406\u540E\u6240\u6709\u6D88\u606F\u5747\u4E3A\u7A7A\uFF08\u4F8B\u5982\u7EAF\u56FE\u7247\u88AB\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u7A7A\u8BF7\u6C42\u3002`;
+        toastr.warning(emptyErr);
+        if (updateResultUI) {
+          updateResultUI(emptyErr);
+        }
         activeRequests.delete(requestKey);
         if (taskId) {
           taskQueue.completeTask(taskId, false);
           llmTaskControllers.delete(taskId);
         }
         releaseFabLoading();
-        eventSource6.emit(responseEventName, { success: false, result: errorMsg, id });
+        eventSource6.emit(responseEventName, { success: false, result: emptyErr, id });
         return;
       }
-    } else {
-      if (!api_url || !api_key || !model) {
-        const errorMsg = `${typeName}: API URL, API Key, \u6216 Model \u672A\u914D\u7F6E\u3002`;
-        toastr.error(errorMsg);
-        activeRequests.delete(requestKey);
-        if (taskId) {
-          taskQueue.completeTask(taskId, false);
-          llmTaskControllers.delete(taskId);
+      const isVertexChannel = config.channel_type === "vertex";
+      const targetModel = isVertexChannel ? config.vertex_model || "gemini-2.5-flash" : model;
+      if (isVertexChannel) {
+        if (!config.vertex_credentials || !config.vertex_credentials.client_email) {
+          const errorMsg = `${typeName}: Vertex \u6E20\u9053\u672A\u914D\u7F6E\u6709\u6548\u7684 GCP Service Account JSON \u51ED\u636E\u3002`;
+          toastr.error(errorMsg);
+          activeRequests.delete(requestKey);
+          if (taskId) {
+            taskQueue.completeTask(taskId, false);
+            llmTaskControllers.delete(taskId);
+          }
+          releaseFabLoading();
+          eventSource6.emit(responseEventName, { success: false, result: errorMsg, id });
+          return;
         }
-        releaseFabLoading();
-        eventSource6.emit(responseEventName, { success: false, result: errorMsg, id });
-        return;
+      } else {
+        if (!api_url || !api_key || !model) {
+          const errorMsg = `${typeName}: API URL, API Key, \u6216 Model \u672A\u914D\u7F6E\u3002`;
+          toastr.error(errorMsg);
+          activeRequests.delete(requestKey);
+          if (taskId) {
+            taskQueue.completeTask(taskId, false);
+            llmTaskControllers.delete(taskId);
+          }
+          releaseFabLoading();
+          eventSource6.emit(responseEventName, { success: false, result: errorMsg, id });
+          return;
+        }
       }
-    }
-    const customApiUrl = api_url ? api_url.replace(/\/$/, "") : "";
-    let requestUrl, requestHeaders, requestBody;
-    const baseRequestBody = {
-      model: targetModel,
-      messages: cleanedMessages,
-      stream
-    };
-    if (config.enable_temperature !== false) {
-      baseRequestBody.temperature = temperature;
-    }
-    if (config.enable_top_p !== false) {
-      baseRequestBody.top_p = top_p;
-    }
-    if (config.enable_max_tokens !== false) {
-      baseRequestBody.max_tokens = max_tokens;
-    }
-    const effort = normalizeReasoningEffort(config.reasoning_effort);
-    if (effort) baseRequestBody.reasoning_effort = effort;
-    if (config.enable_custom_body_params && config.custom_body_params) {
-      const extraBody = parseCustomBody(config.custom_body_params);
-      Object.assign(baseRequestBody, extraBody);
-    }
-    const { toolName: syntheticToolName, transformedBody, isToolCallEnabled, toolFields } = transformToolCallRequest(baseRequestBody, config);
-    if (transformedBody && Array.isArray(transformedBody.messages)) {
-      transformedBody.messages = mergeAdjacentMessages(dropKnownEmptyMessages(transformedBody.messages));
-    }
-    const isPresetGuide = toolFields?.some((f) => f.name === "display_stream");
-    const finalImgCount = countImageParts(transformedBody?.messages);
-    console.log(`st-chatu8 [LLM\u8BF7\u6C42] \u7C7B\u578B: ${requestType} (${typeName}), \u6E20\u9053: ${isVertexChannel ? "Vertex" : "OpenAI"}, \u9884\u8BBE: ${config.apiProfileName || "\u9ED8\u8BA4"}, \u6A21\u578B: ${targetModel}, ToolCall: ${isToolCallEnabled ? "\u5DF2\u542F\u7528 (" + syntheticToolName + (isPresetGuide ? " - \u9884\u8BBE\u5185\u5D4C\u5F15\u5BFC" : "") + ")" : "\u5DF2\u5173\u95ED"}, \u56FE\u7247\u6570: ${finalImgCount}, tool_choice: ${transformedBody.tool_choice ? JSON.stringify(transformedBody.tool_choice) : "\u65E0"}`);
-    const customHeadersMap = config.enable_custom_headers ? parseCustomHeaders(config.custom_headers) : {};
-    if (isVertexChannel) {
-      const vertexToken = await getVertexAccessToken(config.vertex_credentials, bypass_proxy);
-      requestUrl = buildVertexEndpoint(config.vertex_location, config.vertex_credentials.project_id, targetModel, stream);
-      requestHeaders = {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${vertexToken}`,
-        ...customHeadersMap
+      const customApiUrl = api_url ? api_url.replace(/\/$/, "") : "";
+      let requestUrl, requestHeaders, requestBody;
+      const baseRequestBody = {
+        model: targetModel,
+        messages: cleanedMessages,
+        stream
       };
-      requestBody = convertOpenAIToVertexGemini(transformedBody);
-    } else if (bypass_proxy) {
-      requestUrl = `${customApiUrl}/chat/completions`;
-      requestHeaders = {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${api_key}`,
-        ...customHeadersMap
-      };
-      requestBody = transformedBody;
-    } else {
-      let proxyBaseUrl = customApiUrl;
-      requestUrl = "/api/backends/chat-completions/generate";
-      requestHeaders = getRequestHeaders(window.token);
-      requestBody = {
-        chat_completion_source: "custom",
-        custom_url: proxyBaseUrl,
-        custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
-        ...transformedBody
-      };
-      includeProxyReasoningEffort(requestBody);
-    }
-    if (updateResultUI && attempt === 0) {
-      updateResultUI(`\u6B63\u5728\u5904\u7406 ${typeName} \u8BF7\u6C42${isToolCallEnabled ? " [Tool Call \u6A21\u5F0F]" : ""}\uFF0C\u8BF7\u7A0D\u5019...`);
-    }
-    try {
+      if (config.enable_temperature !== false) {
+        baseRequestBody.temperature = temperature;
+      }
+      if (config.enable_top_p !== false) {
+        baseRequestBody.top_p = top_p;
+      }
+      if (config.enable_max_tokens !== false) {
+        baseRequestBody.max_tokens = max_tokens;
+      }
+      const effort = normalizeReasoningEffort(config.reasoning_effort);
+      if (effort) baseRequestBody.reasoning_effort = effort;
+      if (config.enable_custom_body_params && config.custom_body_params) {
+        const extraBody = parseCustomBody(config.custom_body_params);
+        Object.assign(baseRequestBody, extraBody);
+      }
+      const { toolName: syntheticToolName, transformedBody, isToolCallEnabled, toolFields } = transformToolCallRequest(baseRequestBody, config);
+      if (transformedBody && Array.isArray(transformedBody.messages)) {
+        transformedBody.messages = mergeAdjacentMessages(dropKnownEmptyMessages(transformedBody.messages));
+      }
+      const isPresetGuide = toolFields?.some((f) => f.name === "display_stream");
+      const finalImgCount = countImageParts(transformedBody?.messages);
+      console.log(`st-chatu8 [LLM\u8BF7\u6C42] \u7C7B\u578B: ${requestType} (${typeName}), \u6E20\u9053: ${isVertexChannel ? "Vertex" : "OpenAI"}, \u9884\u8BBE: ${config.apiProfileName || "\u9ED8\u8BA4"}, \u6A21\u578B: ${targetModel}, ToolCall: ${isToolCallEnabled ? "\u5DF2\u542F\u7528 (" + syntheticToolName + (isPresetGuide ? " - \u9884\u8BBE\u5185\u5D4C\u5F15\u5BFC" : "") + ")" : "\u5DF2\u5173\u95ED"}, \u56FE\u7247\u6570: ${finalImgCount}, tool_choice: ${transformedBody.tool_choice ? JSON.stringify(transformedBody.tool_choice) : "\u65E0"}`);
+      const customHeadersMap = config.enable_custom_headers ? parseCustomHeaders(config.custom_headers) : {};
+      if (isVertexChannel) {
+        const vertexToken = await getVertexAccessToken(config.vertex_credentials, bypass_proxy, signal);
+        throwIfAborted(signal, taskId);
+        requestUrl = buildVertexEndpoint(config.vertex_location, config.vertex_credentials.project_id, targetModel, stream);
+        requestHeaders = {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${vertexToken}`,
+          ...customHeadersMap
+        };
+        requestBody = convertOpenAIToVertexGemini(transformedBody);
+      } else if (bypass_proxy) {
+        requestUrl = `${customApiUrl}/chat/completions`;
+        requestHeaders = {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${api_key}`,
+          ...customHeadersMap
+        };
+        requestBody = transformedBody;
+      } else {
+        let proxyBaseUrl = customApiUrl;
+        requestUrl = "/api/backends/chat-completions/generate";
+        requestHeaders = getRequestHeaders(window.token);
+        requestBody = {
+          chat_completion_source: "custom",
+          custom_url: proxyBaseUrl,
+          custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
+          ...transformedBody
+        };
+        includeProxyReasoningEffort(requestBody);
+      }
+      if (updateResultUI && attempt === 0) {
+        updateResultUI(`\u6B63\u5728\u5904\u7406 ${typeName} \u8BF7\u6C42${isToolCallEnabled ? " [Tool Call \u6A21\u5F0F]" : ""}\uFF0C\u8BF7\u7A0D\u5019...`);
+      }
+      throwIfAborted(signal, taskId);
       const response = await fetch(requestUrl, {
         method: "POST",
         headers: requestHeaders,
@@ -23964,7 +24028,7 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
         let hasReasoning = false;
         let reasoningEnded = false;
         const streamToolCallParser = new StreamToolCallParser(syntheticToolName, toolFields);
-        const throttledUI = createThrottledUIUpdater(updateResultUI, 120);
+        throttledUI = createThrottledUIUpdater(updateResultUI, 120);
         const streamRespId = `chatcmpl-${Date.now()}`;
         const streamCreated = Math.floor(Date.now() / 1e3);
         const handleParsedChunk = (chunk) => {
@@ -24003,6 +24067,7 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
         };
         while (true) {
           const { done, value } = await reader.read();
+          throwIfAborted(signal, taskId);
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
@@ -24058,6 +24123,7 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
         }
       } else {
         let rawData = await response.json();
+        throwIfAborted(signal, taskId);
         const responseData = isVertexChannel ? convertVertexToOpenAIResponse(rawData, targetModel) : rawData;
         if (responseData.error || !responseData.choices && (responseData.detail || responseData.message || responseData.msg)) {
           const formattedError = extractApiErrorMessage(response, responseData);
@@ -24118,8 +24184,15 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
       releaseFabLoading();
       return;
     } catch (error) {
+      throttledUI?.cancel();
       activeRequests.delete(requestKey);
-      if (error.name === "AbortError") {
+      if (signal.reason === "timeout") {
+        llmTaskControllers.delete(taskId);
+        taskQueue.completeTask(taskId, false);
+        releaseFabLoading();
+        return;
+      }
+      if (signal.aborted || error.name === "AbortError" || !taskQueue.isTaskInQueue(taskId)) {
         if (taskId) {
           taskQueue.updateStatus(taskId, TaskStatus.CANCELLED);
           llmTaskControllers.delete(taskId);
@@ -24203,153 +24276,158 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
       }
     }
     const isAiAssistantRequest = String(id).startsWith("ai-assistant-") || String(id).length === 13;
-    if (!isAiAssistantRequest && attempt === 0) {
-      addLog(`===== LLM \u9ED8\u8BA4\u8BF7\u6C42\u5F00\u59CB [${requestKey}] =====`);
-      addLog(`\u8BF7\u6C42 ID: ${id}`);
-      addLog(`\u53D1\u9001\u7684 Prompt:`);
-      addLog(formatPromptForDisplay(prompt2));
-    }
-    if (attempt > 0) {
-      const retryMsg = `\u7B2C ${attempt} \u6B21\u91CD\u8BD5\uFF08\u5171 ${maxRetries} \u6B21\uFF09...`;
-      console.log(`[LLM Retry] \u5916\u90E8\u8BF7\u6C42 ${retryMsg}`);
-      if (!isAiAssistantRequest) {
-        addLog(`\u23F3 ${retryMsg}`);
+    try {
+      throwIfAborted(signal, taskId);
+      if (!isAiAssistantRequest && attempt === 0) {
+        addLog(`===== LLM \u9ED8\u8BA4\u8BF7\u6C42\u5F00\u59CB [${requestKey}] =====`);
+        addLog(`\u8BF7\u6C42 ID: ${id}`);
+        addLog(`\u53D1\u9001\u7684 Prompt:`);
+        addLog(formatPromptForDisplay(prompt2));
       }
-      if (updateResultUI) {
-        updateResultUI(`${retryMsg}
+      if (attempt > 0) {
+        const retryMsg = `\u7B2C ${attempt} \u6B21\u91CD\u8BD5\uFF08\u5171 ${maxRetries} \u6B21\uFF09...`;
+        console.log(`[LLM Retry] \u5916\u90E8\u8BF7\u6C42 ${retryMsg}`);
+        if (!isAiAssistantRequest) {
+          addLog(`\u23F3 ${retryMsg}`);
+        }
+        if (updateResultUI) {
+          updateResultUI(`${retryMsg}
 \u6B63\u5728\u5904\u7406\u5916\u90E8\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...`);
+        }
+        await sleepWithAbort(2e3, signal);
+        throwIfAborted(signal, taskId);
       }
-      await new Promise((resolve) => setTimeout(resolve, 2e3));
-    }
-    const api_url = (profileData.api_url || "").trim();
-    const api_key = (profileData.api_key || "").trim();
-    const model = (profileData.model || "").trim();
-    const { temperature, top_p, max_tokens, stream, bypass_proxy } = profileData;
-    const send_images = profileData.send_images ?? false;
-    try {
-      const _profileName = extension_settings18[extensionName].current_llm_profile || "\u9ED8\u8BA4";
-      const _imgCount = countImageParts(prompt2);
-      console.warn(
-        `[\u53D1\u9001\u56FE\u7247\u8BCA\u65AD/\u9ED8\u8BA4\u8BF7\u6C42] profile="${_profileName}" | send_images=${send_images} | prompt \u4E2D\u56FE\u7247\u6570=${_imgCount} | \u5C06${send_images ? "\u4FDD\u7559" : "\u5265\u79BB"}\u56FE\u7247`
-      );
-    } catch (_e) {
-    }
-    const outboundMessages = send_images ? await processImagesInMessages(prompt2) : stripImagesFromMessages(prompt2);
-    let cleanedMessages = dropKnownEmptyMessages(outboundMessages);
-    cleanedMessages = mergeAdjacentMessages(cleanedMessages);
-    cleanedMessages = processVariablePlaceholdersInMessages(cleanedMessages);
-    cleanedMessages = dropKnownEmptyMessages(cleanedMessages);
-    cleanedMessages = mergeAdjacentMessages(cleanedMessages);
-    const firstRole = cleanedMessages[0]?.role;
-    const isFirstRoleInvalid = firstRole === "assistant" || firstRole === "tool" || firstRole === "function";
-    if (!cleanedMessages || cleanedMessages.length === 0 || isFirstRoleInvalid) {
-      const emptyErr = isFirstRoleInvalid ? `\u8D77\u59CB\u6D88\u606F\u9000\u5316\u4E3A\u975E\u6CD5\u7684 ${firstRole} \u89D2\u8272\uFF08\u524D\u7F6E\u8F93\u5165\u5DF2\u88AB\u5B89\u5168\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u975E\u6CD5\u8BF7\u6C42\u3002` : "\u5904\u7406\u540E\u6240\u6709\u6D88\u606F\u5747\u4E3A\u7A7A\uFF08\u4F8B\u5982\u7EAF\u56FE\u7247\u88AB\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u7A7A\u8BF7\u6C42\u3002";
-      toastr.warning(emptyErr);
-      if (updateResultUI) {
-        updateResultUI(emptyErr);
+      const api_url = (profileData.api_url || "").trim();
+      const api_key = (profileData.api_key || "").trim();
+      const model = (profileData.model || "").trim();
+      const { temperature, top_p, max_tokens, stream, bypass_proxy } = profileData;
+      const send_images = profileData.send_images ?? false;
+      try {
+        const _profileName = extension_settings18[extensionName].current_llm_profile || "\u9ED8\u8BA4";
+        const _imgCount = countImageParts(prompt2);
+        console.warn(
+          `[\u53D1\u9001\u56FE\u7247\u8BCA\u65AD/\u9ED8\u8BA4\u8BF7\u6C42] profile="${_profileName}" | send_images=${send_images} | prompt \u4E2D\u56FE\u7247\u6570=${_imgCount} | \u5C06${send_images ? "\u4FDD\u7559" : "\u5265\u79BB"}\u56FE\u7247`
+        );
+      } catch (_e) {
       }
-      activeRequests.delete(requestKey);
-      if (taskId) {
-        taskQueue.completeTask(taskId, false);
-        llmTaskControllers.delete(taskId);
-      }
-      releaseFabLoading();
-      eventSource6.emit(eventNames.LLM_EXECUTE_RESPONSE, { success: false, result: emptyErr, id });
-      return { aborted: true, reason: emptyErr };
-    }
-    const isVertexChannel = profileData.channel_type === "vertex";
-    const targetModel = isVertexChannel ? profileData.vertex_model || "gemini-2.5-flash" : model;
-    if (isVertexChannel) {
-      if (!profileData.vertex_credentials || !profileData.vertex_credentials.client_email) {
-        const errorMsg = "Vertex \u6E20\u9053\u672A\u914D\u7F6E\u6709\u6548\u7684 GCP Service Account JSON \u51ED\u636E\u3002";
-        toastr.error(errorMsg);
+      const outboundMessages = send_images ? await processImagesInMessages(prompt2) : stripImagesFromMessages(prompt2);
+      throwIfAborted(signal, taskId);
+      let cleanedMessages = dropKnownEmptyMessages(outboundMessages);
+      cleanedMessages = mergeAdjacentMessages(cleanedMessages);
+      cleanedMessages = processVariablePlaceholdersInMessages(cleanedMessages);
+      cleanedMessages = dropKnownEmptyMessages(cleanedMessages);
+      cleanedMessages = mergeAdjacentMessages(cleanedMessages);
+      const firstRole = cleanedMessages[0]?.role;
+      const isFirstRoleInvalid = firstRole === "assistant" || firstRole === "tool" || firstRole === "function";
+      if (!cleanedMessages || cleanedMessages.length === 0 || isFirstRoleInvalid) {
+        const emptyErr = isFirstRoleInvalid ? `\u8D77\u59CB\u6D88\u606F\u9000\u5316\u4E3A\u975E\u6CD5\u7684 ${firstRole} \u89D2\u8272\uFF08\u524D\u7F6E\u8F93\u5165\u5DF2\u88AB\u5B89\u5168\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u975E\u6CD5\u8BF7\u6C42\u3002` : "\u5904\u7406\u540E\u6240\u6709\u6D88\u606F\u5747\u4E3A\u7A7A\uFF08\u4F8B\u5982\u7EAF\u56FE\u7247\u88AB\u8FC7\u6EE4\uFF09\uFF0C\u5DF2\u963B\u6B62\u53D1\u9001\u7A7A\u8BF7\u6C42\u3002";
+        toastr.warning(emptyErr);
+        if (updateResultUI) {
+          updateResultUI(emptyErr);
+        }
         activeRequests.delete(requestKey);
         if (taskId) {
           taskQueue.completeTask(taskId, false);
           llmTaskControllers.delete(taskId);
         }
         releaseFabLoading();
-        eventSource6.emit(eventNames.LLM_EXECUTE_RESPONSE, { success: false, result: errorMsg, id });
-        return;
+        eventSource6.emit(eventNames.LLM_EXECUTE_RESPONSE, { success: false, result: emptyErr, id });
+        return { aborted: true, reason: emptyErr };
       }
-    } else {
-      if (!api_url || !api_key || !model) {
-        const errorMsg = "API URL, API Key, \u6216 Model \u672A\u914D\u7F6E\u3002";
-        toastr.error(errorMsg);
-        activeRequests.delete(requestKey);
-        if (taskId) {
-          taskQueue.completeTask(taskId, false);
-          llmTaskControllers.delete(taskId);
+      const isVertexChannel = profileData.channel_type === "vertex";
+      const targetModel = isVertexChannel ? profileData.vertex_model || "gemini-2.5-flash" : model;
+      if (isVertexChannel) {
+        if (!profileData.vertex_credentials || !profileData.vertex_credentials.client_email) {
+          const errorMsg = "Vertex \u6E20\u9053\u672A\u914D\u7F6E\u6709\u6548\u7684 GCP Service Account JSON \u51ED\u636E\u3002";
+          toastr.error(errorMsg);
+          activeRequests.delete(requestKey);
+          if (taskId) {
+            taskQueue.completeTask(taskId, false);
+            llmTaskControllers.delete(taskId);
+          }
+          releaseFabLoading();
+          eventSource6.emit(eventNames.LLM_EXECUTE_RESPONSE, { success: false, result: errorMsg, id });
+          return;
         }
-        releaseFabLoading();
-        eventSource6.emit(eventNames.LLM_EXECUTE_RESPONSE, { success: false, result: errorMsg, id });
-        return;
+      } else {
+        if (!api_url || !api_key || !model) {
+          const errorMsg = "API URL, API Key, \u6216 Model \u672A\u914D\u7F6E\u3002";
+          toastr.error(errorMsg);
+          activeRequests.delete(requestKey);
+          if (taskId) {
+            taskQueue.completeTask(taskId, false);
+            llmTaskControllers.delete(taskId);
+          }
+          releaseFabLoading();
+          eventSource6.emit(eventNames.LLM_EXECUTE_RESPONSE, { success: false, result: errorMsg, id });
+          return;
+        }
       }
-    }
-    const customApiUrl = api_url ? api_url.replace(/\/$/, "") : "";
-    let requestUrl, requestHeaders, requestBody;
-    const baseRequestBody = {
-      model: targetModel,
-      messages: cleanedMessages,
-      stream: stream ?? false
-    };
-    if (profileData.enable_temperature !== false) {
-      baseRequestBody.temperature = temperature;
-    }
-    if (profileData.enable_top_p !== false) {
-      baseRequestBody.top_p = top_p;
-    }
-    if (profileData.enable_max_tokens !== false) {
-      baseRequestBody.max_tokens = max_tokens;
-    }
-    const effort = normalizeReasoningEffort(profileData.reasoning_effort);
-    if (effort) baseRequestBody.reasoning_effort = effort;
-    if (profileData.enable_custom_body_params && profileData.custom_body_params) {
-      const extraBody = parseCustomBody(profileData.custom_body_params);
-      Object.assign(baseRequestBody, extraBody);
-    }
-    const { toolName: syntheticToolName, transformedBody, isToolCallEnabled, toolFields } = transformToolCallRequest(baseRequestBody, profileData);
-    if (transformedBody && Array.isArray(transformedBody.messages)) {
-      transformedBody.messages = mergeAdjacentMessages(dropKnownEmptyMessages(transformedBody.messages));
-    }
-    const isPresetGuide = toolFields?.some((f) => f.name === "display_stream");
-    console.log(`st-chatu8 [LLM\u5916\u90E8\u8BF7\u6C42] Channel: ${channel}, \u6E20\u9053\u7C7B\u578B: ${isVertexChannel ? "Vertex" : "OpenAI"}, \u6A21\u578B: ${targetModel}, ToolCall: ${isToolCallEnabled ? "\u5DF2\u542F\u7528 (" + syntheticToolName + (isPresetGuide ? " - \u9884\u8BBE\u5185\u5D4C\u5F15\u5BFC" : "") + ")" : "\u5DF2\u5173\u95ED"}, tool_choice: ${transformedBody.tool_choice ? JSON.stringify(transformedBody.tool_choice) : "\u65E0"}`);
-    const customHeadersMap = profileData.enable_custom_headers ? parseCustomHeaders(profileData.custom_headers) : {};
-    if (isVertexChannel) {
-      const vertexToken = await getVertexAccessToken(profileData.vertex_credentials, bypass_proxy);
-      requestUrl = buildVertexEndpoint(profileData.vertex_location, profileData.vertex_credentials.project_id, targetModel, stream ?? false);
-      requestHeaders = {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${vertexToken}`,
-        ...customHeadersMap
+      const customApiUrl = api_url ? api_url.replace(/\/$/, "") : "";
+      let requestUrl, requestHeaders, requestBody;
+      const baseRequestBody = {
+        model: targetModel,
+        messages: cleanedMessages,
+        stream: stream ?? false
       };
-      requestBody = convertOpenAIToVertexGemini(transformedBody);
-    } else if (bypass_proxy) {
-      requestUrl = `${customApiUrl}/chat/completions`;
-      requestHeaders = {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${api_key}`,
-        ...customHeadersMap
-      };
-      requestBody = transformedBody;
-    } else {
-      let proxyBaseUrl = customApiUrl;
-      requestUrl = "/api/backends/chat-completions/generate";
-      requestHeaders = getRequestHeaders(window.token);
-      requestBody = {
-        chat_completion_source: "custom",
-        custom_url: proxyBaseUrl,
-        custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
-        ...transformedBody
-      };
-      includeProxyReasoningEffort(requestBody);
-    }
-    if (updateResultUI && attempt === 0) {
-      console.log('[DEBUG-SVC] \u2709 \u8C03\u7528 updateResultUI("\u6B63\u5728\u5904\u7406\u5916\u90E8\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...")');
-      updateResultUI(`\u6B63\u5728\u5904\u7406\u5916\u90E8\u8BF7\u6C42${isToolCallEnabled ? " [Tool Call \u6A21\u5F0F]" : ""}\uFF0C\u8BF7\u7A0D\u5019...`);
-      console.log("[DEBUG-SVC]   updateResultUI \u7B2C1\u6B21\u8C03\u7528\u5B8C\u6210");
-    }
-    try {
+      if (profileData.enable_temperature !== false) {
+        baseRequestBody.temperature = temperature;
+      }
+      if (profileData.enable_top_p !== false) {
+        baseRequestBody.top_p = top_p;
+      }
+      if (profileData.enable_max_tokens !== false) {
+        baseRequestBody.max_tokens = max_tokens;
+      }
+      const effort = normalizeReasoningEffort(profileData.reasoning_effort);
+      if (effort) baseRequestBody.reasoning_effort = effort;
+      if (profileData.enable_custom_body_params && profileData.custom_body_params) {
+        const extraBody = parseCustomBody(profileData.custom_body_params);
+        Object.assign(baseRequestBody, extraBody);
+      }
+      const { toolName: syntheticToolName, transformedBody, isToolCallEnabled, toolFields } = transformToolCallRequest(baseRequestBody, profileData);
+      if (transformedBody && Array.isArray(transformedBody.messages)) {
+        transformedBody.messages = mergeAdjacentMessages(dropKnownEmptyMessages(transformedBody.messages));
+      }
+      const isPresetGuide = toolFields?.some((f) => f.name === "display_stream");
+      console.log(`st-chatu8 [LLM\u5916\u90E8\u8BF7\u6C42] Channel: ${channel}, \u6E20\u9053\u7C7B\u578B: ${isVertexChannel ? "Vertex" : "OpenAI"}, \u6A21\u578B: ${targetModel}, ToolCall: ${isToolCallEnabled ? "\u5DF2\u542F\u7528 (" + syntheticToolName + (isPresetGuide ? " - \u9884\u8BBE\u5185\u5D4C\u5F15\u5BFC" : "") + ")" : "\u5DF2\u5173\u95ED"}, tool_choice: ${transformedBody.tool_choice ? JSON.stringify(transformedBody.tool_choice) : "\u65E0"}`);
+      const customHeadersMap = profileData.enable_custom_headers ? parseCustomHeaders(profileData.custom_headers) : {};
+      if (isVertexChannel) {
+        const vertexToken = await getVertexAccessToken(profileData.vertex_credentials, bypass_proxy, signal);
+        throwIfAborted(signal, taskId);
+        requestUrl = buildVertexEndpoint(profileData.vertex_location, profileData.vertex_credentials.project_id, targetModel, stream ?? false);
+        requestHeaders = {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${vertexToken}`,
+          ...customHeadersMap
+        };
+        requestBody = convertOpenAIToVertexGemini(transformedBody);
+      } else if (bypass_proxy) {
+        requestUrl = `${customApiUrl}/chat/completions`;
+        requestHeaders = {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${api_key}`,
+          ...customHeadersMap
+        };
+        requestBody = transformedBody;
+      } else {
+        let proxyBaseUrl = customApiUrl;
+        requestUrl = "/api/backends/chat-completions/generate";
+        requestHeaders = getRequestHeaders(window.token);
+        requestBody = {
+          chat_completion_source: "custom",
+          custom_url: proxyBaseUrl,
+          custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
+          ...transformedBody
+        };
+        includeProxyReasoningEffort(requestBody);
+      }
+      if (updateResultUI && attempt === 0) {
+        console.log('[DEBUG-SVC] \u2709 \u8C03\u7528 updateResultUI("\u6B63\u5728\u5904\u7406\u5916\u90E8\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...")');
+        updateResultUI(`\u6B63\u5728\u5904\u7406\u5916\u90E8\u8BF7\u6C42${isToolCallEnabled ? " [Tool Call \u6A21\u5F0F]" : ""}\uFF0C\u8BF7\u7A0D\u5019...`);
+        console.log("[DEBUG-SVC]   updateResultUI \u7B2C1\u6B21\u8C03\u7528\u5B8C\u6210");
+      }
+      throwIfAborted(signal, taskId);
       console.log("[DEBUG-SVC] \u{1F310} \u53D1\u8D77 fetch \u8BF7\u6C42...");
       console.log("[DEBUG-SVC]   requestUrl:", requestUrl);
       console.log("[DEBUG-SVC]   bypass_proxy:", bypass_proxy);
@@ -24370,6 +24448,7 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
         throw new Error(formattedError);
       }
       const rawResponseData = await response.json();
+      throwIfAborted(signal, taskId);
       const responseData = isVertexChannel ? convertVertexToOpenAIResponse(rawResponseData, targetModel) : rawResponseData;
       console.log("[DEBUG-SVC]   responseData \u5DF2\u89E3\u6790, choices \u6570\u91CF:", responseData.choices?.length);
       if (responseData.error || !responseData.choices && (responseData.detail || responseData.message || responseData.msg)) {
@@ -24434,7 +24513,13 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
       return;
     } catch (error) {
       activeRequests.delete(requestKey);
-      if (error.name === "AbortError") {
+      if (signal.reason === "timeout") {
+        llmTaskControllers.delete(taskId);
+        taskQueue.completeTask(taskId, false);
+        releaseFabLoading();
+        return;
+      }
+      if (signal.aborted || error.name === "AbortError" || !taskQueue.isTaskInQueue(taskId)) {
         console.log("LLM execute request aborted.");
         if (taskId) {
           taskQueue.updateStatus(taskId, TaskStatus.CANCELLED);
@@ -24512,12 +24597,14 @@ var init_llmService = __esm({
     llmTaskControllers = /* @__PURE__ */ new Map();
     fabLoadingRefCount = 0;
     _reqSeq = 0;
-    eventSource6.on("st_chatu8_cancel_llm_task", ({ taskId }) => {
-      const controller = llmTaskControllers.get(taskId);
-      if (controller) {
-        controller.abort();
-        llmTaskControllers.delete(taskId);
-        console.log(`[LLM] \u4EFB\u52A1\u5DF2\u53D6\u6D88: ${taskId}`);
+    eventSource6.on("st_chatu8_cancel_llm_task", ({ taskId } = {}) => {
+      if (taskId) llmTaskControllers.get(taskId)?.abort();
+      else abortLLMRequest();
+    });
+    eventSource6.on("st_chatu8_cancel_llm_request_by_id", ({ id, reason = "timeout" } = {}) => {
+      if (!id) return;
+      for (const entry of activeRequests.values()) {
+        if (entry.id === id) entry.controller.abort(reason);
       }
     });
     REQUEST_TYPE_NAMES = {
@@ -24549,18 +24636,76 @@ var init_llmService = __esm({
 // utils/settings/llmUi.js
 
 
-function updateCombinedPrompt(promptOrText, diagnosticText = "") {
-  if (combinedPromptTextarea) {
-    let displayText = diagnosticText;
-    displayText += formatPromptForDisplay(promptOrText);
-    combinedPromptTextarea.val(displayText);
+const MAX_RESULT_TEXTAREA_CHARS = 30000;
+let pendingResultText = null;
+let pendingCombinedPromptText = null;
+function isLLMSettingsTabVisible() {
+  const modal = document.getElementById("ch-settings-modal");
+  if (!modal || modal.style.display === "none") return false;
+  const tab = document.getElementById("st-chatu8-tab-llm");
+  return Boolean(tab && tab.classList.contains("active"));
+}
+function formatCombinedPromptPreview(text) {
+  return text.length > 20000 ? text.slice(0, 20000) + "\n...（提示词过长，设置页仅展示前 20,000 字符）" : text;
+}
+function formatResultPreviewText(text, maxChars = MAX_RESULT_TEXTAREA_CHARS) {
+  if (typeof text !== "string") {
+    text = text == null ? "" : String(text);
   }
+  if (maxChars <= 0 || text.length <= maxChars) {
+    return text;
+  }
+  const totalChars = text.length.toLocaleString();
+  const shownChars = maxChars.toLocaleString();
+  const header = `...\uFF08\u5185\u5BB9\u8F83\u957F\uFF0C\u5F53\u524D\u5171 ${totalChars} \u5B57\u7B26\uFF0C\u5B8C\u6574\u5185\u5BB9\u5DF2\u4FDD\u7559\uFF0C\u4EE5\u4E0B\u5B9E\u65F6\u5C55\u793A\u6700\u65B0 ${shownChars} \u5B57\u7B26\uFF09...
+
+`;
+  return header + text.slice(-maxChars);
+}
+function writeTextareaValueIfChanged($el, value, { stickToBottom = false } = {}) {
+  if (!$el || !$el.length) return value;
+  const el = $el[0];
+  if (!el || el.value === value) return value;
+  const wasNearBottom = stickToBottom && el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+  $el.val(value);
+  if (wasNearBottom) {
+    el.scrollTop = el.scrollHeight;
+  }
+  return value;
+}
+function setResultTextareaPreview(text) {
+  const formatted = formatResultPreviewText(text, MAX_RESULT_TEXTAREA_CHARS);
+  if (!resultTextarea?.length || !isLLMSettingsTabVisible()) {
+    pendingResultText = formatted;
+    return formatted;
+  }
+  pendingResultText = null;
+  return writeTextareaValueIfChanged(resultTextarea, formatted, { stickToBottom: true });
+}
+function syncPendingPreviewsIfVisible() {
+  if (!isLLMSettingsTabVisible()) return;
+  if (pendingCombinedPromptText !== null && combinedPromptTextarea) {
+    writeTextareaValueIfChanged(combinedPromptTextarea, pendingCombinedPromptText);
+    pendingCombinedPromptText = null;
+  }
+  if (pendingResultText !== null && resultTextarea) {
+    writeTextareaValueIfChanged(resultTextarea, pendingResultText, { stickToBottom: true });
+    pendingResultText = null;
+  }
+}
+function updateCombinedPrompt(promptOrText, diagnosticText = "") {
+  const rawDisplay = String(diagnosticText || "") + formatPromptForDisplay(promptOrText);
+  const safeText = formatCombinedPromptPreview(rawDisplay);
+  if (!combinedPromptTextarea?.length || !isLLMSettingsTabVisible()) {
+    pendingCombinedPromptText = safeText;
+    return;
+  }
+  pendingCombinedPromptText = null;
+  writeTextareaValueIfChanged(combinedPromptTextarea, safeText);
 }
 function getResultTextareaUpdater() {
   return (text) => {
-    if (resultTextarea) {
-      resultTextarea.val(text);
-    }
+    setResultTextareaPreview(text);
   };
 }
 function getEntryEditModalHTML() {
@@ -26104,6 +26249,7 @@ function onImportTestContextClick() {
 async function onFetchModelsClick() {
   if (currentChannelType === "vertex") {
     const defaultVertexModels = [
+      "gemini-4-hydrogen",
       "gemini-4-argon",
       "gemini-3.8-flash",
       "gemini-2.5-flash",
@@ -26214,13 +26360,8 @@ async function onFetchModelsClick() {
   }
 }
 async function onTestLLMClick() {
-  let currentController = getLLMRequestController();
-  if (currentController) {
-    currentController.abort();
-    toastr.info("LLM\u8BF7\u6C42\u5DF2\u4E2D\u65AD\uFF0C\u5F00\u59CB\u65B0\u8BF7\u6C42\u3002");
-  }
+  if (activeTestRequestController) return;
   const controller = new AbortController();
-  setLLMRequestController(controller);
   const signal = controller.signal;
   const currentData = collectProfileDataFromUI();
   const { api_url, api_key, model, temperature, top_p, max_tokens, bypass_proxy } = currentData;
@@ -26233,10 +26374,11 @@ async function onTestLLMClick() {
       toastr.warning("\u8BF7\u8F93\u5165\u6216\u9009\u62E9 Vertex \u6A21\u578B\u540D\u79F0\u3002");
       return;
     }
-    resultTextarea.val("\u6B63\u5728\u5411 Google Vertex AI \u53D1\u9001\u6D4B\u8BD5\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...");
+    setResultTextareaPreview("\u6B63\u5728\u5411 Google Vertex AI \u53D1\u9001\u6D4B\u8BD5\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...");
+    activeTestRequestController = controller;
     testButton.prop("disabled", true);
     try {
-      const token2 = await getVertexAccessToken(currentData.vertex_credentials, currentData.bypass_proxy);
+      const token2 = await getVertexAccessToken(currentData.vertex_credentials, currentData.bypass_proxy, signal);
       const endpoint = buildVertexEndpoint(currentData.vertex_location, currentData.vertex_credentials.project_id, currentData.vertex_model, false);
       const openAiBody = {
         model: currentData.vertex_model,
@@ -26273,21 +26415,23 @@ async function onTestLLMClick() {
         throw new Error(`Vertex \u54CD\u5E94\u9519\u8BEF (${response.status}): ${errText}`);
       }
       const vertexJson = await response.json();
+      throwIfAborted(signal);
       const openAiResp = convertVertexToOpenAIResponse(vertexJson, currentData.vertex_model);
       const reply = openAiResp.choices?.[0]?.message?.content || "\u672A\u8FD4\u56DE\u6709\u6548\u5185\u5BB9";
-      resultTextarea.val(`[Vertex AI \u8FDE\u63A5\u6210\u529F]
+      setResultTextareaPreview(`[Vertex AI \u8FDE\u63A5\u6210\u529F]
 
 ${reply}`);
       toastr.success("Vertex AI \u6D4B\u8BD5\u8FDE\u63A5\u6210\u529F\uFF01");
     } catch (err) {
       if (err.name === "AbortError") {
-        resultTextarea.val("\u8BF7\u6C42\u5DF2\u53D6\u6D88\u3002");
+        setResultTextareaPreview("\u8BF7\u6C42\u5DF2\u53D6\u6D88\u3002");
       } else {
-        resultTextarea.val(`[Vertex \u8BF7\u6C42\u5931\u8D25]
+        setResultTextareaPreview(`[Vertex \u8BF7\u6C42\u5931\u8D25]
 ${err.message}`);
         toastr.error(`Vertex \u6D4B\u8BD5\u5931\u8D25: ${err.message}`);
       }
     } finally {
+      activeTestRequestController = null;
       testButton.prop("disabled", false);
     }
     return;
@@ -26296,7 +26440,8 @@ ${err.message}`);
     toastr.warning("\u8BF7\u5B8C\u6574\u586B\u5199 API URL, API Key, \u548C\u6A21\u578B\u3002");
     return;
   }
-  resultTextarea.val("\u6B63\u5728\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...");
+  setResultTextareaPreview("\u6B63\u5728\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...");
+  activeTestRequestController = controller;
   testButton.prop("disabled", true);
   try {
     const messages = [{ role: "user", content: "Hello" }];
@@ -26359,25 +26504,26 @@ ${err.message}`);
       throw new Error(formattedError);
     }
     const data = await response.json();
+    throwIfAborted(signal);
     if (data.error || !data.choices && (data.detail || data.message || data.msg)) {
       const formattedError = extractApiErrorMessage(response, data);
       throw new Error(formattedError);
     }
     const reply = data.choices?.[0]?.message?.content || "\u672A\u6536\u5230\u6709\u6548\u56DE\u590D\u3002";
-    resultTextarea.val(reply);
+    setResultTextareaPreview(reply);
     eventSource7.emit(eventNames.LLM_TEST_RESULT, { success: true, data });
   } catch (error) {
     if (error.name === "AbortError") {
-      resultTextarea.val("\u8BF7\u6C42\u5DF2\u4E2D\u6B62\u3002");
+      setResultTextareaPreview("\u8BF7\u6C42\u5DF2\u4E2D\u6B62\u3002");
       return;
     }
     const errorMessage = `\u8BF7\u6C42\u9519\u8BEF: ${error.message}`;
-    resultTextarea.val(errorMessage);
+    setResultTextareaPreview(errorMessage);
     toastr.error(errorMessage);
     eventSource7.emit(eventNames.LLM_TEST_RESULT, { success: false, error: errorMessage });
   } finally {
     testButton.prop("disabled", false);
-    setLLMRequestController(null);
+    activeTestRequestController = null;
   }
 }
 function buildPrompt() {
@@ -28544,6 +28690,7 @@ function LLM_TRANSLATION(prompt2, { timeoutMs = 6e4 } = {}) {
     eventSource8.emit(eventNames.LLM_TRANSLATION_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource8.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       reject(new Error(`\u7FFB\u8BD1 LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
   });
@@ -40452,6 +40599,7 @@ function LLM_EXECUTE(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_EXECUTE_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       reject(new Error(`LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
   });
@@ -40516,6 +40664,7 @@ function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText } = {}) {
     });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       debugBranch("LLM_IMAGE_GEN", "\u8D85\u65F6", true);
       debugLog("llmRequest.LLM_IMAGE_GEN", "LLM\u8BF7\u6C42\u8D85\u65F6", {
         \u8D85\u65F6\u65F6\u95F4: `${timeoutMs}ms`
@@ -40562,6 +40711,7 @@ function LLM_VISUAL_MAT_PREP(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_VISUAL_MAT_PREP_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       timer.end("\u8D85\u65F6");
       reject(new Error(`\u89C6\u6750\u51C6\u5907 LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
@@ -40604,6 +40754,7 @@ function LLM_VIDEO_GEN(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_VIDEO_GEN_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       timer.end("\u8D85\u65F6");
       reject(new Error(`\u56FE\u751F\u89C6\u9891 LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
@@ -40646,6 +40797,7 @@ function LLM_VIDEO_ASSET_GEN(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_VIDEO_ASSET_GEN_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       timer.end("\u8D85\u65F6");
       reject(new Error(`\u89C6\u9891\u8D44\u4EA7\u751F\u6210 LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
@@ -40684,6 +40836,7 @@ function LLM_CHAR_DESIGN2(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_CHAR_DESIGN_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       reject(new Error(`\u89D2\u8272/\u670D\u88C5\u8BBE\u8BA1 LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
   });
@@ -40721,6 +40874,7 @@ function LLM_CHAR_DISPLAY2(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_CHAR_DISPLAY_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       reject(new Error(`\u89D2\u8272/\u670D\u88C5\u5C55\u793A LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
   });
@@ -40758,6 +40912,7 @@ function LLM_CHAR_MODIFY2(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_CHAR_MODIFY_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       reject(new Error(`\u89D2\u8272/\u670D\u88C5\u4FEE\u6539 LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
   });
@@ -40795,6 +40950,7 @@ function LLM_TAG_MODIFY(prompt2, { timeoutMs = 6e5 } = {}) {
     eventSource18.emit(eventNames.LLM_TAG_MODIFY_REQUEST, { prompt: prompt2, id: executeRequestId });
     timeoutTimer = setTimeout(() => {
       cleanup();
+      eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
       reject(new Error(`Tag\u4FEE\u6539 LLM \u6267\u884C\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`));
     }, timeoutMs);
   });
@@ -41814,6 +41970,25 @@ async function handleImageToVideoGen(targetEl, imgElement, button, dialogContext
     toastr.error("\u56FE\u751F\u89C6\u9891\u8BF7\u6C42\u5931\u8D25: " + (err.message || err));
   }
 }
+// 解析重试期间也保留可取消的任务，避免用户取消后再次发出请求。
+async function waitForImagePromptRetry(title) {
+  const controller = new AbortController();
+  const taskId = taskQueue.addTask({ name: "LLM: 等待重试 " + title, type: TaskType.LLM });
+  llmTaskControllers.set(taskId, controller);
+  taskQueue.updateStatus(taskId, TaskStatus.RUNNING);
+  try {
+    await sleepWithAbort(1500, controller.signal);
+    throwIfAborted(controller.signal, taskId);
+    taskQueue.completeTask(taskId, true);
+    return true;
+  } catch (err) {
+    if (err.name !== "AbortError") throw err;
+    taskQueue.updateStatus(taskId, TaskStatus.CANCELLED);
+    return false;
+  } finally {
+    llmTaskControllers.delete(taskId);
+  }
+}
 async function processImageLikeRequest(el, gestureId, requestType, title, llmFunction, options = {}) {
   const mainTimer = debugTimer(`promptReq.${requestType}`, `${title}\u6838\u5FC3\u6D41\u7A0B`);
   debugMilestone(requestType, `\u5F00\u59CB\u5904\u7406${title}\u8BF7\u6C42`);
@@ -42117,7 +42292,10 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
       console.log(`[LLM Parse Retry] ${title} ${retryMsg}`);
       addLog(`\u23F3 ${retryMsg}`);
       toastr.info(`\u{1F504} ${retryMsg}`);
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!await waitForImagePromptRetry(title)) {
+        mainTimer.end("取消重试");
+        return;
+      }
     }
     const llmTimer = debugTimer(`LLM_${requestType.toUpperCase()}`, `LLM ${title}\u8BF7\u6C42${attempt > 0 ? ` (\u7B2C${attempt}\u6B21\u91CD\u8BD5)` : ""}`);
     let llmResponse;
@@ -94517,7 +94695,7 @@ function handleCancelTask(taskId) {
     eventSource32.emit("st_chatu8_cancel_task", { taskId });
     console.log("[TaskManager] \u5DF2\u89E6\u53D1\u76F4\u8FDE\u53D6\u6D88\u4E8B\u4EF6");
   }
-  if (taskQueue.getRunningCount() === 0) {
+  if (task.type !== TaskType.LLM && taskQueue.getRunningCount() === 0) {
     try {
       stopFabLoading(false);
       refreshBubbleState();
@@ -118346,7 +118524,9 @@ async function initUI({ check_update: check_update2 }) {
     const targetTab = settingsModal.find(`#st-chatu8-tab-${tabId}`);
     if (targetTab.length) {
       targetTab.addClass("active");
-      if (tabId === "log") {
+      if (tabId === "llm") {
+        syncPendingPreviewsIfVisible();
+      } else if (tabId === "log") {
         updateLogView();
         updateErrorStats();
         updateImageGenStats();

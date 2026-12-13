@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0.6';
+const DNA_VERSION = '3.0.7';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -4723,6 +4723,7 @@ const VERTEX_LOCATIONS = [
     ['global', 'global（全球端点）']
 ];
 const VERTEX_MODELS = [
+    'gemini-4-hydrogen',
     'gemini-4-argon',
     'gemini-3.8-flash',
     'gemini-2.5-flash',
@@ -5185,7 +5186,7 @@ async function callVertex(prompt, api, signal, replyMax, onDelta, scope) {
     if (api.reasoningEffort) body.reasoning_effort = api.reasoningEffort;
     const wantStream = !!onDelta && !plan.tools;
     if (wantStream) body.stream = true;
-    const token = await V.getToken(cred, !!api.bypassProxy);
+    const token = await V.getToken(cred, !!api.bypassProxy, signal);
     const url = V.buildEndpoint(api.vertexLocation, cred.project_id, api.model, wantStream);
     const res = await fetch(url, {
         method: 'POST',
@@ -7387,9 +7388,9 @@ function libHit(e, q, scope) {
 }
 
 /* 列表翻页条：上一页 / 页码窗口 / 下一页。点一下由列表上的事件委托接住 */
-function libPagerHtml(page, pages, total) {
+function libPagerHtml(page, pages, total, attr = 'data-libpage') {
     const mk = (p, label, on, dis) => '<button type="button" class="dna-page-btn'
-        + (on ? ' is-on' : '') + '" data-libpage="' + p + '"' + (dis ? ' disabled' : '') + '>' + label + '</button>';
+        + (on ? ' is-on' : '') + '" ' + attr + '="' + p + '"' + (dis ? ' disabled' : '') + '>' + label + '</button>';
     const parts = [mk(page - 1, '‹', false, page <= 1)];
     let from = Math.max(1, page - 2), to = Math.min(pages, from + 4);
     from = Math.max(1, Math.min(from, to - 4));
@@ -9478,6 +9479,7 @@ const PANEL_HTML = `
           </span>
         </div>
         <div class="dna-entries" data-dna="genEntryList"></div>
+        <div data-dna="genEntryPager"></div>
       </div>
 
       <div class="dna-actions">
@@ -9826,6 +9828,9 @@ const PANEL_HTML = `
    ① 酒馆世界书（书 → 条目），走 ST 自己的 /api/worldinfo/get，只读不改
    ② 智绘姬世界书（worldBookList，一条一段文本）                                    */
 
+const GEN_ENTRY_PAGE_SIZE = 20;
+let genEntryPage = 1;
+let genSourceRevision = 0;
 let genEntriesCache = [];   // 当前来源下能选的全部条目
 let genCharsCache = [];     // 智绘姬「角色管理」里的角色预设
 let genOutfitsCache = [];   // 智绘姬「服装」里的服装预设
@@ -10042,14 +10047,31 @@ function dnaEntryRowHtml(o) {
 }
 
 /* ---------- 渲染：条目列表 ---------- */
+function filteredGenEntries() {
+    const sEl = document.querySelector('#dna-tab [data-dna="genEntrySearch"]');
+    const q = String((sEl && sEl.value) || '').trim().toLowerCase();
+    return genEntriesCache.filter((e) => !q || (e.title + ' ' + e.keywords).toLowerCase().indexOf(q) >= 0);
+}
+
+function showGenEntryPage(page) {
+    genEntryPage = page;
+    renderGenEntries();
+    const box = document.querySelector('#dna-tab [data-dna="genEntryList"]');
+    if (box) box.scrollTop = 0;
+}
+
 function renderGenEntries() {
     const box = document.querySelector('#dna-tab [data-dna="genEntryList"]');
     if (!box) return;
     const picked = new Set(S.genEntries || []);
-    const sEl = document.querySelector('#dna-tab [data-dna="genEntrySearch"]');
-    const q = String((sEl && sEl.value) || '').trim().toLowerCase();
-    const list = onFirst(genEntriesCache.filter((e) => !q || (e.title + ' ' + e.keywords).toLowerCase().indexOf(q) >= 0),
-        (e) => picked.has(e.key));
+    const matches = filteredGenEntries();
+    const pages = Math.max(1, Math.ceil(matches.length / GEN_ENTRY_PAGE_SIZE));
+    genEntryPage = Math.max(1, Math.min(genEntryPage, pages));
+    const start = (genEntryPage - 1) * GEN_ENTRY_PAGE_SIZE;
+    // 先分页再把本页勾选项置顶，避免翻页时漏掉被挤到上一页的条目。
+    const list = matches.slice(start, start + GEN_ENTRY_PAGE_SIZE);
+    const pager = document.querySelector('#dna-tab [data-dna="genEntryPager"]');
+    if (pager) pager.innerHTML = pages > 1 ? libPagerHtml(genEntryPage, pages, matches.length, 'data-genpage') : '';
     if (!list.length) {
         box.innerHTML = '<div class="dna-entries-empty">' +
             (genEntriesCache.length ? '没有匹配的条目' : '这里没有可选的条目') + '</div>';
@@ -10060,7 +10082,7 @@ function renderGenEntries() {
         const on = picked.has(e.key);
         return dnaEntryRowHtml({
             on,
-            boxAttr: 'data-genentry="' + esc(e.key) + '" data-ord="' + ord + '"',
+            boxAttr: 'data-genentry="' + esc(e.key) + '" data-ord="' + (start + ord) + '"',
             badge: '世界书',
             badgeColor: '#a855f7',
             toggleTitle: '选中这条词条一起发给 AI',
@@ -10072,6 +10094,7 @@ function renderGenEntries() {
             buttons: '<button type="button" class="dna-eye" data-genlook="' + esc(e.key) + '" title="看一眼这条的内容（可以改，也可以存回去）"><i class="fa-solid fa-eye"></i></button>'
         });
     }).join('');
+    onTopRows(box);
     renderGenInfo();
 }
 
@@ -10639,9 +10662,7 @@ function toggleGenChar(key, on) {
 
 /* 一次勾上 / 勾掉当前筛选出来的全部 */
 function setAllGenEntries(on) {
-    const sEl = document.querySelector('#dna-tab [data-dna="genEntrySearch"]');
-    const q = String((sEl && sEl.value) || '').trim().toLowerCase();
-    const list = genEntriesCache.filter((e) => !q || (e.title + ' ' + e.keywords).toLowerCase().indexOf(q) >= 0);
+    const list = filteredGenEntries();
     const set = new Set(S.genEntries || []);
     list.forEach((e) => { if (on) set.add(e.key); else set.delete(e.key); });
     S.genEntries = [...set];
@@ -10711,6 +10732,11 @@ async function followCardWorldBook() {
 
 /* ---------- 初始化 / 换来源 ---------- */
 async function loadGenSource() {
+    const revision = ++genSourceRevision;
+    genEntryPage = 1;
+    genEntriesCache = [];
+    const pager = document.querySelector('#dna-tab [data-dna="genEntryPager"]');
+    if (pager) pager.innerHTML = '';
     const isSt = S.genSource !== 'chatu8';
     const row = document.querySelector('#dna-tab [data-dna="genBookRow"]');
     if (row) row.style.display = isSt ? '' : 'none';
@@ -10718,12 +10744,14 @@ async function loadGenSource() {
     if (tools) tools.style.display = isSt ? '' : 'none';
     renderGenBookHint();
     const box = document.querySelector('#dna-tab [data-dna="genEntryList"]');
+    if (box) box.scrollTop = 0;
     if (box) box.innerHTML = '<div class="dna-entries-empty">读取中…</div>';
     try {
         if (S.genSource === 'chatu8') {
             genEntriesCache = chatu8WorldEntries();
         } else {
             const names = await stWorldNames();
+            if (revision !== genSourceRevision) return;
             const sel = document.querySelector('#dna-tab [data-dna="genBook"]');
             if (sel) {
                 sel.innerHTML = names.length
@@ -10735,9 +10763,12 @@ async function loadGenSource() {
                 else { S.genBook = names[0] || ''; if (S.genBook) sel.value = S.genBook; }
                 renderGenBookHint();
             }
-            genEntriesCache = S.genBook ? await stWorldEntries(S.genBook) : [];
+            const entries = S.genBook ? await stWorldEntries(S.genBook) : [];
+            if (revision !== genSourceRevision) return;
+            genEntriesCache = entries;
         }
     } catch (e) {
+        if (revision !== genSourceRevision) return;
         genEntriesCache = [];
         if (box) box.innerHTML = '<div class="dna-entries-empty">读取失败：' + esc(e && e.message ? e.message : e) + '</div>';
         renderGenInfo();
@@ -12310,7 +12341,11 @@ function bindPanel() {
         }
     });
     tab.querySelector('[data-dna="genReload"]').addEventListener('click', () => loadGenSource());
-    tab.querySelector('[data-dna="genEntrySearch"]').addEventListener('input', () => renderGenEntries());
+    tab.querySelector('[data-dna="genEntrySearch"]').addEventListener('input', () => showGenEntryPage(1));
+    tab.querySelector('[data-dna="genEntryPager"]').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-genpage]');
+        if (btn && !btn.disabled) showGenEntryPage(Number(btn.dataset.genpage));
+    });
     tab.querySelector('[data-dna="genEntryList"]').addEventListener('click', (e) => {
         const eye = e.target.closest('[data-genlook]');
         if (!eye) return;
