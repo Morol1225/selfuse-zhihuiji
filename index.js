@@ -9104,6 +9104,23 @@ function deduplicateTags(tagString) {
   }
   return result;
 }
+function parseValidCoordinateAxis(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? Number(Math.min(1, Math.max(0, value)).toFixed(3)) : 0.5;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Number(Math.min(1, Math.max(0, parsed)).toFixed(3)) : 0.5;
+  }
+  return 0.5;
+}
+function normalizeCharacterCoordinates(coords) {
+  const source = coords && typeof coords === "object" ? coords : {};
+  return {
+    x: parseValidCoordinateAxis(source.x),
+    y: parseValidCoordinateAxis(source.y)
+  };
+}
 function getSortedCharacterIds(promptData) {
   if (!promptData || typeof promptData !== "object") return [];
   const ids = Object.keys(promptData).map((k) => {
@@ -18463,8 +18480,12 @@ ${body}
     warnings
   };
 }
+function unwrapHiddenTags(text) {
+  if (!text || typeof text !== "string") return text || "";
+  return text.replace(/<\/?hidden\b[^>]*>/gi, "");
+}
 function _splitEntries(rawBody) {
-  const body = rawBody.replace(/<\\images>/gi, "").replace(/<image>/gi, "").replace(/<\\image>/gi, "</image>").replace(/<\/image>/gi, "").trim();
+  const body = unwrapHiddenTags(rawBody).replace(/<\\images>/gi, "").replace(/<image>/gi, "").replace(/<\\image>/gi, "</image>").replace(/<\/image>/gi, "").trim();
   if (!body) {
     return [];
   }
@@ -18481,7 +18502,7 @@ function _splitEntries(rawBody) {
   return [body];
 }
 function _normalizeEntry(entry) {
-  const cleaned = entry.replace(IMAGE_CLOSE_RE, "").replace(/<\/images>|<\\images>/gi, "").replace(/<\/?tr>/gi, "").replace(/<\/?table>/gi, "").trim();
+  const cleaned = unwrapHiddenTags(entry).replace(IMAGE_CLOSE_RE, "").replace(/<\/images>|<\\images>/gi, "").replace(/<\/?tr>/gi, "").replace(/<\/?table>/gi, "").trim();
   if (!cleaned) {
     return null;
   }
@@ -18551,7 +18572,7 @@ function convertNewXmlFormatToOld(text) {
   const imagesMatches = [...text.matchAll(/<images>([\s\S]*?)<\/images>/gi)];
   if (imagesMatches.length === 0) return text;
   const lastMatch = imagesMatches[imagesMatches.length - 1];
-  const rawImagesInner = lastMatch[1];
+  const rawImagesInner = unwrapHiddenTags(lastMatch[1]);
   if (!/<prompts>|<title_styled>/i.test(rawImagesInner)) {
     return text;
   }
@@ -18649,6 +18670,7 @@ function parseImagesFromPrompt(text) {
   }
   text = applyWordReplacement(text, "ai");
   text = removeThinkingTextOnly(text);
+  text = unwrapHiddenTags(text);
   debugLog("imageInserter.parseImagesFromPrompt", "\u5F00\u59CB\u89E3\u6790", {
     \u6587\u672C\u957F\u5EA6: text.length
   });
@@ -23436,10 +23458,48 @@ function shouldRetryError(error, attempt, maxRetries) {
 function isEmptyResponse(reply) {
   return !reply || reply.trim() === "";
 }
+function truncateTextSafely(text, maxLength = 1200, suffix = "...\uFF08\u5185\u5BB9\u8FC7\u957F\uFF0C\u5DF2\u81EA\u52A8\u622A\u65AD\uFF09") {
+  if (typeof text !== "string") {
+    text = text == null ? "" : String(text);
+  }
+  if (maxLength <= 0 || text.length <= maxLength) {
+    return text;
+  }
+  return text.slice(0, maxLength) + suffix;
+}
+function hasApiErrorPayload(data) {
+  if (!data || typeof data !== "object") return false;
+  if (Array.isArray(data)) {
+    return data.length > 0 && hasApiErrorPayload(data[0]);
+  }
+  if (data.error) return true;
+  if (!data.choices && !data.candidates && !data.data && !data.models) {
+    if (data.detail || data.message || data.msg || data.error_msg || Array.isArray(data.errors) && data.errors.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+async function parseJsonResponseSafely(response) {
+  const rawText = await response.text();
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return {};
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch (_parseErr) {
+    const formattedError = extractApiErrorMessage(response, rawText);
+    throw new Error(formattedError);
+  }
+}
 function extractApiErrorMessage(response, raw) {
   let errorDetail = "";
   let parsedJson = null;
-  let isSillyTavernProxyError = false;
+  let isSillyTavernStatusProxyError = false;
+  let isSillyTavernChatProxyError = false;
+  let isQuotaError = false;
+  let hasStructuredError = false;
   if (typeof raw === "object" && raw !== null) {
     parsedJson = raw;
   } else if (typeof raw === "string") {
@@ -23451,35 +23511,56 @@ function extractApiErrorMessage(response, raw) {
       }
     }
   }
-  if (parsedJson) {
+  if (Array.isArray(parsedJson) && parsedJson.length > 0 && typeof parsedJson[0] === "object" && parsedJson[0] !== null) {
+    if (parsedJson[0].error || parsedJson[0].message || parsedJson[0].detail) {
+      parsedJson = parsedJson[0];
+    }
+  }
+  if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+    if ("quota_error" in parsedJson && parsedJson.error) {
+      isSillyTavernChatProxyError = true;
+      isQuotaError = parsedJson.quota_error === true;
+    }
     if (parsedJson.error) {
+      hasStructuredError = true;
       if (typeof parsedJson.error === "object" && parsedJson.error !== null) {
-        errorDetail = parsedJson.error.message || JSON.stringify(parsedJson.error);
+        errorDetail = parsedJson.error.message || parsedJson.error.msg || parsedJson.error.detail || parsedJson.error.error?.message || JSON.stringify(parsedJson.error);
         const meta = [];
         if (parsedJson.error.type) meta.push(`\u7C7B\u578B: ${parsedJson.error.type}`);
         if (parsedJson.error.code) meta.push(`\u4EE3\u7801: ${parsedJson.error.code}`);
+        if (parsedJson.error.status && parsedJson.error.status !== parsedJson.error.code) {
+          meta.push(`\u72B6\u6001: ${parsedJson.error.status}`);
+        }
         if (meta.length > 0) errorDetail += ` (${meta.join(", ")})`;
       } else if (parsedJson.error === true) {
-        isSillyTavernProxyError = true;
+        isSillyTavernStatusProxyError = true;
         errorDetail = "\u9152\u9986\u540E\u7AEF\u4EE3\u7406\u8FDE\u63A5\u5931\u8D25\uFF1AAPI Key \u9519\u8BEF/\u65E0\u6548\uFF0C\u6216 API \u5730\u5740\u65E0\u6CD5\u8FDE\u63A5 (401/404)";
       } else {
         errorDetail = String(parsedJson.error);
       }
+      if (isQuotaError && !/quota|额度|欠费/i.test(errorDetail)) {
+        errorDetail += "\uFF08API \u989D\u5EA6\u8017\u5C3D / 429 \u9650\u6D41\uFF09";
+      }
     } else if (parsedJson.detail) {
+      hasStructuredError = true;
       if (Array.isArray(parsedJson.detail)) {
-        errorDetail = parsedJson.detail.map((d) => typeof d === "object" ? d.msg || JSON.stringify(d) : String(d)).join("; ");
+        errorDetail = parsedJson.detail.map((d) => typeof d === "object" ? d.msg || d.message || JSON.stringify(d) : String(d)).join("; ");
       } else if (typeof parsedJson.detail === "object") {
-        errorDetail = JSON.stringify(parsedJson.detail);
+        errorDetail = parsedJson.detail.message || JSON.stringify(parsedJson.detail);
       } else {
         errorDetail = String(parsedJson.detail);
       }
     } else if (parsedJson.message) {
+      hasStructuredError = true;
       errorDetail = String(parsedJson.message);
     } else if (parsedJson.msg) {
+      hasStructuredError = true;
       errorDetail = String(parsedJson.msg);
     } else if (parsedJson.error_msg) {
+      hasStructuredError = true;
       errorDetail = String(parsedJson.error_msg);
     } else if (Array.isArray(parsedJson.errors) && parsedJson.errors.length > 0) {
+      hasStructuredError = true;
       errorDetail = parsedJson.errors.map((e) => typeof e === "object" ? e.message || JSON.stringify(e) : String(e)).join("; ");
     }
   }
@@ -23500,13 +23581,32 @@ function extractApiErrorMessage(response, raw) {
       errorDetail = text.length > 300 ? text.substring(0, 300) + "..." : text;
     }
   }
-  const isOkWithProxyErr = response && response.status === 200 && isSillyTavernProxyError;
-  const statusText = response && !isOkWithProxyErr ? `${response.status} ${response.statusText || ""}`.trim() : "";
-  let finalMsg = errorDetail ? statusText ? `[${statusText}] ${errorDetail}` : errorDetail : `\u8BF7\u6C42\u5931\u8D25: ${statusText || "\u672A\u77E5\u9519\u8BEF"}`;
-  const lower = finalMsg.toLowerCase();
+  const isHttp200 = Boolean(response && response.status === 200);
+  let prefixLabel = "";
+  if (isHttp200) {
+    if (isSillyTavernChatProxyError) {
+      prefixLabel = "\u9152\u9986\u4EE3\u7406\u8F6C\u53D1\u5931\u8D25";
+    }
+  } else if (response && response.status) {
+    const rawStatusText = `${response.status} ${response.statusText || ""}`.trim();
+    if (response.statusText && errorDetail.trim().toLowerCase() === response.statusText.trim().toLowerCase()) {
+      prefixLabel = String(response.status);
+    } else {
+      prefixLabel = rawStatusText;
+    }
+  }
+  const diagnosticSource = prefixLabel ? `[${prefixLabel}] ${errorDetail}` : errorDetail;
+  const lower = diagnosticSource.slice(0, 8e3).toLowerCase();
+  const lowerWithoutFalseQuota = lower.replace(/["']?quota_error["']?\s*:\s*false/g, "");
   const suggestions = [];
-  if (isSillyTavernProxyError) {
+  if (isSillyTavernStatusProxyError) {
     suggestions.push("\u8BF7\u68C0\u67E5\u586B\u5199\u7684 API Key \u662F\u5426\u6709\u8BEF\uFF0CAPI \u57FA\u7840\u5730\u5740\u662F\u5426\u6B63\u786E\uFF08\u5982\u7F3A\u5C11 /v1\uFF09\uFF0C\u6216\u5C1D\u8BD5\u52FE\u9009\u300C\u76F4\u63A5\u8BF7\u6C42 (\u4E0D\u901A\u8FC7\u9152\u9986\u4EE3\u7406)\u300D");
+  }
+  if (isSillyTavernChatProxyError) {
+    suggestions.push("\u9152\u9986\u975E\u6D41\u5F0F\u4EE3\u7406\u4EC5\u8FD4\u56DE HTTP \u72B6\u6001\u77ED\u8BED\u4E14\u9690\u85CF\u4E86\u4E0A\u6E38\u5177\u4F53\u9519\u8BEF\u6B63\u6587\uFF08\u5E76\u4EE5 200 \u5305\u88C5\uFF09\uFF1B\u53EF\u67E5\u770B\u9152\u9986\u540E\u53F0\u7EC8\u7AEF\u65E5\u5FD7\uFF0C\u6216\u5F00\u542F\u300C\u6D41\u5F0F\u751F\u6210\u300D/ \u52FE\u9009\u300C\u4E0D\u901A\u8FC7\u9152\u9986\u4EE3\u7406\u300D\u4EE5\u67E5\u770B\u4E0A\u6E38\u5B8C\u6574\u62A5\u9519");
+  }
+  if (lower.includes("bad gateway") || lower.includes("gateway timeout") || lower.includes("service unavailable") || lower.includes("502") || lower.includes("503") || lower.includes("504")) {
+    suggestions.push("\u4E0A\u6E38\u4E2D\u8F6C\u7AD9\u6216\u7F51\u5173\u6682\u65F6\u5F02\u5E38/\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5 API \u5730\u5740\u4E0E\u4E2D\u8F6C\u7AD9\u670D\u52A1\u72B6\u6001\uFF0C\u6216\u7A0D\u540E\u91CD\u8BD5");
   }
   if (lower.includes("context_length") || lower.includes("maximum context") || lower.includes("token") && (lower.includes("limit") || lower.includes("exceed") || lower.includes("too large") || lower.includes("greater than"))) {
     suggestions.push("\u4E0A\u4E0B\u6587\u8D85\u51FA\u6A21\u578B\u4E0A\u9650\uFF0C\u5EFA\u8BAE\u8C03\u5C0F max_tokens\u3001\u51CF\u5C11\u9644\u52A0\u4FE1\u606F\u6216\u5207\u6362\u5927\u4E0A\u4E0B\u6587\u6A21\u578B");
@@ -23517,17 +23617,19 @@ function extractApiErrorMessage(response, raw) {
   if (lower.includes("role") || lower.includes("system") || lower.includes("consecutive") || lower.includes("alternate") || lower.includes("must alternate")) {
     suggestions.push("\u6D88\u606F\u683C\u5F0F\u6216\u89D2\u8272\u987A\u5E8F\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u5C1D\u8BD5\u5F00\u542F\u300C\u5408\u5E76\u76F8\u90BB\u6D88\u606F\u300D\u6216\u300C\u5408\u5E76 System \u5230 User\u300D");
   }
-  if (lower.includes("quota") || lower.includes("balance") || lower.includes("credit") || lower.includes("insufficient") || lower.includes("\u6B20\u8D39") || lower.includes("\u989D\u5EA6")) {
+  if (isQuotaError || lowerWithoutFalseQuota.includes("quota") || lowerWithoutFalseQuota.includes("balance") || lowerWithoutFalseQuota.includes("credit") || lowerWithoutFalseQuota.includes("insufficient") || lowerWithoutFalseQuota.includes("\u6B20\u8D39") || lowerWithoutFalseQuota.includes("\u989D\u5EA6")) {
     suggestions.push("API \u8D26\u6237\u989D\u5EA6\u4E0D\u8DB3\u6216\u5DF2\u6B20\u8D39");
   }
   if (lower.includes("model") && (lower.includes("not found") || lower.includes("does not exist") || lower.includes("invalid_model"))) {
     suggestions.push("\u6A21\u578B\u540D\u79F0\u4E0D\u5B58\u5728\u6216\u4E2D\u8F6C\u7F51\u5173\u672A\u6620\u5C04\u8BE5\u6A21\u578B");
   }
+  const safeErrorDetail = truncateTextSafely(errorDetail, 1e3, "...\uFF08\u9519\u8BEF\u8BE6\u60C5\u8FC7\u957F\u5DF2\u622A\u65AD\uFF09");
+  let finalMsg = safeErrorDetail ? prefixLabel ? `[${prefixLabel}] ${safeErrorDetail}` : safeErrorDetail : hasStructuredError ? "API \u8FD4\u56DE\u4E86\u7A7A\u9519\u8BEF\u5BF9\u8C61" : `\u8BF7\u6C42\u5931\u8D25: ${prefixLabel || (isHttp200 ? "\u670D\u52A1\u7AEF\u8FD4\u56DE\u4E86\u5F02\u5E38\u54CD\u5E94" : "\u672A\u77E5\u9519\u8BEF")}`;
   if (suggestions.length > 0) {
     finalMsg += `
 \u{1F4A1} \u5EFA\u8BAE: ${suggestions.join("\uFF1B")}`;
   }
-  return finalMsg;
+  return truncateTextSafely(finalMsg, 1500, "...\uFF08\u5DF2\u622A\u65AD\uFF09");
 }
 function countImageParts(messages) {
   if (!Array.isArray(messages)) return 0;
@@ -23730,11 +23832,23 @@ function normalizeReasoningEffort(value) {
   if (typeof value !== "string") return "";
   return value.trim();
 }
-function includeProxyReasoningEffort(payload) {
-  const effort = normalizeReasoningEffort(payload.reasoning_effort);
-  if (effort && payload.custom_include_body === undefined) {
-    payload.custom_include_body = JSON.stringify({ reasoning_effort: effort });
+function buildProxyIncludeBody(body, extraBody = null) {
+  const includeObj = {};
+  if (extraBody && typeof extraBody === "object" && !Array.isArray(extraBody)) {
+    for (const [k, v] of Object.entries(extraBody)) {
+      if (k !== "custom_include_body" && v !== void 0) {
+        includeObj[k] = v;
+      }
+    }
   }
+  const effort = normalizeReasoningEffort(body?.reasoning_effort);
+  if (effort) {
+    includeObj.reasoning_effort = effort;
+  }
+  if (Object.keys(includeObj).length === 0) {
+    return void 0;
+  }
+  return JSON.stringify(includeObj);
 }
 function getEffectiveConfigForRequestType(requestType) {
   const configs = extension_settings18[extensionName].llm_request_type_configs || {};
@@ -23959,8 +24073,9 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
       }
       const effort = normalizeReasoningEffort(config.reasoning_effort);
       if (effort) baseRequestBody.reasoning_effort = effort;
+      let extraBody = null;
       if (config.enable_custom_body_params && config.custom_body_params) {
-        const extraBody = parseCustomBody(config.custom_body_params);
+        extraBody = parseCustomBody(config.custom_body_params);
         Object.assign(baseRequestBody, extraBody);
       }
       const { toolName: syntheticToolName, transformedBody, isToolCallEnabled, toolFields } = transformToolCallRequest(baseRequestBody, config);
@@ -23999,7 +24114,10 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
           custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
           ...transformedBody
         };
-        includeProxyReasoningEffort(requestBody);
+        const proxyIncludeBody = buildProxyIncludeBody(transformedBody, extraBody);
+        if (proxyIncludeBody && requestBody.custom_include_body === void 0) {
+          requestBody.custom_include_body = proxyIncludeBody;
+        }
       }
       if (updateResultUI && attempt === 0) {
         updateResultUI(`\u6B63\u5728\u5904\u7406 ${typeName} \u8BF7\u6C42${isToolCallEnabled ? " [Tool Call \u6A21\u5F0F]" : ""}\uFF0C\u8BF7\u7A0D\u5019...`);
@@ -24122,10 +24240,14 @@ async function executeTypedLLMRequest(data, requestType, responseEventName, upda
           }
         }
       } else {
-        let rawData = await response.json();
+        let rawData = await parseJsonResponseSafely(response);
         throwIfAborted(signal, taskId);
+        if (hasApiErrorPayload(rawData)) {
+          const formattedError = extractApiErrorMessage(response, rawData);
+          throw new Error(formattedError);
+        }
         const responseData = isVertexChannel ? convertVertexToOpenAIResponse(rawData, targetModel) : rawData;
-        if (responseData.error || !responseData.choices && (responseData.detail || responseData.message || responseData.msg)) {
+        if (hasApiErrorPayload(responseData)) {
           const formattedError = extractApiErrorMessage(response, responseData);
           throw new Error(formattedError);
         }
@@ -24381,8 +24503,9 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
       }
       const effort = normalizeReasoningEffort(profileData.reasoning_effort);
       if (effort) baseRequestBody.reasoning_effort = effort;
+      let extraBody = null;
       if (profileData.enable_custom_body_params && profileData.custom_body_params) {
-        const extraBody = parseCustomBody(profileData.custom_body_params);
+        extraBody = parseCustomBody(profileData.custom_body_params);
         Object.assign(baseRequestBody, extraBody);
       }
       const { toolName: syntheticToolName, transformedBody, isToolCallEnabled, toolFields } = transformToolCallRequest(baseRequestBody, profileData);
@@ -24420,7 +24543,10 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
           custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
           ...transformedBody
         };
-        includeProxyReasoningEffort(requestBody);
+        const proxyIncludeBody = buildProxyIncludeBody(transformedBody, extraBody);
+        if (proxyIncludeBody && requestBody.custom_include_body === void 0) {
+          requestBody.custom_include_body = proxyIncludeBody;
+        }
       }
       if (updateResultUI && attempt === 0) {
         console.log('[DEBUG-SVC] \u2709 \u8C03\u7528 updateResultUI("\u6B63\u5728\u5904\u7406\u5916\u90E8\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u5019...")');
@@ -24447,11 +24573,15 @@ async function executeDefaultLLMRequest(data, profileData, updateResultUI = null
         const formattedError = extractApiErrorMessage(response, errorBodyText);
         throw new Error(formattedError);
       }
-      const rawResponseData = await response.json();
+      const rawResponseData = await parseJsonResponseSafely(response);
       throwIfAborted(signal, taskId);
+      if (hasApiErrorPayload(rawResponseData)) {
+        const formattedError = extractApiErrorMessage(response, rawResponseData);
+        throw new Error(formattedError);
+      }
       const responseData = isVertexChannel ? convertVertexToOpenAIResponse(rawResponseData, targetModel) : rawResponseData;
       console.log("[DEBUG-SVC]   responseData \u5DF2\u89E3\u6790, choices \u6570\u91CF:", responseData.choices?.length);
-      if (responseData.error || !responseData.choices && (responseData.detail || responseData.message || responseData.msg)) {
+      if (hasApiErrorPayload(responseData)) {
         const formattedError = extractApiErrorMessage(response, responseData);
         throw new Error(formattedError);
       }
@@ -26321,8 +26451,8 @@ async function onFetchModelsClick() {
       const formattedError = extractApiErrorMessage(response, errorBodyText);
       throw new Error(`\u83B7\u53D6\u6A21\u578B\u5217\u8868\u5931\u8D25: ${formattedError}`);
     }
-    const data = await response.json();
-    if (data.error || !data.data && !data.models && (data.detail || data.message || data.msg)) {
+    const data = await parseJsonResponseSafely(response);
+    if (hasApiErrorPayload(data)) {
       const formattedError = extractApiErrorMessage(response, data);
       throw new Error(`\u83B7\u53D6\u6A21\u578B\u5217\u8868\u5931\u8D25: ${formattedError}`);
     }
@@ -26414,8 +26544,12 @@ async function onTestLLMClick() {
         }
         throw new Error(`Vertex \u54CD\u5E94\u9519\u8BEF (${response.status}): ${errText}`);
       }
-      const vertexJson = await response.json();
+      const vertexJson = await parseJsonResponseSafely(response);
       throwIfAborted(signal);
+      if (hasApiErrorPayload(vertexJson)) {
+        const formattedError = extractApiErrorMessage(response, vertexJson);
+        throw new Error(formattedError);
+      }
       const openAiResp = convertVertexToOpenAIResponse(vertexJson, currentData.vertex_model);
       const reply = openAiResp.choices?.[0]?.message?.content || "\u672A\u8FD4\u56DE\u6709\u6548\u5185\u5BB9";
       setResultTextareaPreview(`[Vertex AI \u8FDE\u63A5\u6210\u529F]
@@ -26459,8 +26593,9 @@ ${err.message}`);
     if (testReasoningEffort) {
       body.reasoning_effort = testReasoningEffort;
     }
+    let extraBody = null;
     if (currentData.enable_custom_body_params && currentData.custom_body_params) {
-      const extraBody = parseCustomBody(currentData.custom_body_params);
+      extraBody = parseCustomBody(currentData.custom_body_params);
       Object.assign(body, extraBody);
     }
     const customHeadersMap = currentData.enable_custom_headers ? parseCustomHeaders(currentData.custom_headers) : {};
@@ -26486,7 +26621,10 @@ ${err.message}`);
         custom_include_headers: buildProxyIncludeHeaders(api_key, customHeadersMap),
         ...body
       };
-      includeProxyReasoningEffort(proxyPayload);
+      const proxyIncludeBody = buildProxyIncludeBody(body, extraBody);
+      if (proxyIncludeBody && proxyPayload.custom_include_body === void 0) {
+        proxyPayload.custom_include_body = proxyIncludeBody;
+      }
       response = await fetch(proxyUrl, {
         method: "POST",
         headers: getRequestHeaders(window.token),
@@ -26503,9 +26641,9 @@ ${err.message}`);
       const formattedError = extractApiErrorMessage(response, errorBodyText);
       throw new Error(formattedError);
     }
-    const data = await response.json();
+    const data = await parseJsonResponseSafely(response);
     throwIfAborted(signal);
-    if (data.error || !data.choices && (data.detail || data.message || data.msg)) {
+    if (hasApiErrorPayload(data)) {
       const formattedError = extractApiErrorMessage(response, data);
       throw new Error(formattedError);
     }
@@ -28831,7 +28969,7 @@ function extractImagePrompt(text) {
     return "";
   }
   const { startTag, endTag } = getImageTags2();
-  text = text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, "").trim();
+  text = unwrapHiddenTags(text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")).trim();
   const imagesBlockRegex = /<images>([\s\S]*?)<\/images>/i;
   const imagesBlockMatch = text.match(imagesBlockRegex);
   if (imagesBlockMatch && imagesBlockMatch[1]) {
@@ -33552,7 +33690,7 @@ function extractImagePrompt2(text) {
     return "";
   }
   const { startTag, endTag } = getImageTags3();
-  text = text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, "").trim();
+  text = unwrapHiddenTags(text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")).trim();
   const imagesBlockRegex = /<images>([\s\S]*?)<\/images>/i;
   const imagesBlockMatch = text.match(imagesBlockRegex);
   if (imagesBlockMatch && imagesBlockMatch[1]) {
@@ -41145,7 +41283,7 @@ __export(promptReq_exports, {
 
 
 function buildParseFailureToastInfo(text, requestType) {
-  const source = typeof text === "string" ? text.trim() : "";
+  const source = typeof text === "string" ? unwrapHiddenTags(text).trim() : "";
   const isVideo = requestType === "visual_mat_prep";
   const typeName = isVideo ? "\u89C6\u9891" : "\u56FE\u7247";
   const containerTag = isVideo ? "<Videos>" : "<images>";
@@ -42723,7 +42861,7 @@ function stripNonPromptXmlTags(text) {
 }
 function parseImageTagFromResponse(text) {
   if (!text || typeof text !== "string") return null;
-  let normalizedText = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  let normalizedText = unwrapHiddenTags(text.replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
   const settings3 = extension_settings42[extensionName];
   const startTag = settings3?.startTag || "image###";
   const endTag = settings3?.endTag || "###";
@@ -50753,11 +50891,16 @@ async function readOpenAIResponse(response) {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
   const isSSE = contentType.includes("text/event-stream") || trimmed.startsWith("data:") || /\n\s*data:\s*/.test(text);
   if (!isSSE) {
+    let parsed;
     try {
-      return JSON.parse(text);
-    } catch (e) {
-      throw new Error(`\u65E0\u6CD5\u89E3\u6790\u54CD\u5E94 JSON: ${e.message}; \u539F\u59CB\u54CD\u5E94: ${text.slice(0, 500)}`);
+      parsed = JSON.parse(text);
+    } catch (_e) {
+      throw new Error(extractApiErrorMessage(response, text));
     }
+    if (hasApiErrorPayload(parsed)) {
+      throw new Error(extractApiErrorMessage(response, parsed));
+    }
+    return parsed;
   }
   addLog("[Banana] \u68C0\u6D4B\u5230 SSE \u6D41\u5F0F\u54CD\u5E94\uFF0C\u5F00\u59CB\u805A\u5408 chunk");
   let aggregatedContentText = "";
@@ -50781,6 +50924,9 @@ async function readOpenAIResponse(response) {
     } catch (e) {
       addLog(`[Banana] \u8DF3\u8FC7\u65E0\u6CD5\u89E3\u6790\u7684 SSE chunk: ${payload.slice(0, 200)}`);
       continue;
+    }
+    if (hasApiErrorPayload(chunk)) {
+      throw new Error(extractApiErrorMessage(response, chunk));
     }
     if (chunk.id && !id) id = chunk.id;
     if (chunk.model && !model) model = chunk.model;
@@ -89762,13 +89908,9 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
     prompt_data = parsePromptStringWithCoordinates(promptForGeneration);
     mainPrompt = prompt_data["Scene Composition"];
     const charIds = getSortedCharacterIds(prompt_data);
+    const isAiDefaultCoords2 = extension_settings65[extensionName].AI_use_coords === true || extension_settings65[extensionName].AI_use_coords === "true";
     for (const i of charIds) {
-      if (prompt_data[`Character ${i} coordinates`]) {
-        const isAiDefaultCoords2 = extension_settings65[extensionName].AI_use_coords === true || extension_settings65[extensionName].AI_use_coords === "true";
-        if (isAiDefaultCoords2) {
-          prompt_data[`Character ${i} coordinates`] = {};
-        }
-      }
+      prompt_data[`Character ${i} coordinates`] = isAiDefaultCoords2 ? { x: 0.5, y: 0.5 } : normalizeCharacterCoordinates(prompt_data[`Character ${i} coordinates`]);
       if (prompt_data[`Character ${i} Prompt`]) {
         other_prompt = other_prompt + ", " + prompt_data[`Character ${i} Prompt`];
       }
@@ -89935,23 +90077,17 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
           prompt_data[`Character ${i} Prompt`] = prompt_data[`Character ${i} Prompt`].replace(/1boy/gi, "boy").replace(/1girl/gi, "girl");
         }
       }
-      let characterPrompts = [];
+      const characterPrompts = [];
+      const v4_negative_prompt = { caption: { base_caption: negative_prompt, char_captions: [] }, legacy_uc: false };
+      const v4_prompt = { caption: { base_caption: prompt2, char_captions: [] }, use_coords, use_order: true };
       for (const i of charIds) {
-        if (prompt_data[`Character ${i} Prompt`]) {
-          characterPrompts.push({ enabled: true, prompt: prompt_data[`Character ${i} Prompt`], center: prompt_data[`Character ${i} coordinates`], uc: prompt_data[`Character ${i} UC`] ? prompt_data[`Character ${i} UC`] : "" });
-        }
-      }
-      let v4_negative_prompt = { caption: { base_caption: negative_prompt, char_captions: [] }, legacy_uc: false };
-      for (const i of charIds) {
-        if (prompt_data[`Character ${i} Prompt`]) {
-          v4_negative_prompt.caption.char_captions.push({ char_caption: prompt_data[`Character ${i} UC`] ? prompt_data[`Character ${i} UC`] : "", centers: [prompt_data[`Character ${i} coordinates`]] });
-        }
-      }
-      let v4_prompt = { caption: { base_caption: prompt2, char_captions: [] }, use_coords, use_order: true };
-      for (const i of charIds) {
-        if (prompt_data[`Character ${i} Prompt`]) {
-          v4_prompt.caption.char_captions.push({ char_caption: prompt_data[`Character ${i} Prompt`], centers: [prompt_data[`Character ${i} coordinates`]] });
-        }
+        const charPrompt = prompt_data[`Character ${i} Prompt`];
+        if (!charPrompt) continue;
+        const charUc = prompt_data[`Character ${i} UC`] ? prompt_data[`Character ${i} UC`] : "";
+        const charCoords = normalizeCharacterCoordinates(prompt_data[`Character ${i} coordinates`]);
+        characterPrompts.push({ enabled: true, prompt: charPrompt, center: { ...charCoords }, uc: charUc });
+        v4_negative_prompt.caption.char_captions.push({ char_caption: charUc, centers: [{ ...charCoords }] });
+        v4_prompt.caption.char_captions.push({ char_caption: charPrompt, centers: [{ ...charCoords }] });
       }
       preset_data = { ...preset_data, characterPrompts, v4_prompt, v4_negative_prompt, add_original_image: true, skip_cfg_above_sigma: isSettingFalse(extension_settings65[extensionName].nai3Variety) ? null : 19.343056794463642 };
       if (!isSettingFalse(extension_settings65[extensionName].nai3Variety) && extension_settings65[extensionName].novelaimode == "nai-diffusion-4-full") {

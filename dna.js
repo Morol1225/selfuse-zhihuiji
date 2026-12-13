@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0.7';
+const DNA_VERSION = '3.0.8';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -621,6 +621,29 @@ function bucket(key, create) {
     return b;
 }
 
+/* 自愈：把旧版本剥掉标记的全局角色认回来。
+   非「全局共用一份」模式下，共用库只用来放全局角色，缺 _global 标记的一律补回；
+   「全局共用一份」模式下共用库本身包含普通档案，直接跳过。幂等，每会话只跑一次。 */
+let orphanGlobalAdopted = false;
+function adoptOrphanGlobals() {
+    if (orphanGlobalAdopted) return 0;
+    orphanGlobalAdopted = true;
+    if (followMode() === 'global') return 0;
+    const g = S.records[SHARED];
+    if (!g || !g.entries || typeof g.entries !== 'object') return 0;
+    let fixed = 0;
+    for (const k in g.entries) {
+        const rec = g.entries[k];
+        if (rec && typeof rec === 'object' && !rec._global) { rec._global = true; fixed++; }
+    }
+    if (fixed) {
+        g.updated = Date.now();
+        saveSettings(true);
+        log('已认回 ' + fixed + ' 条被旧版本弄丢全局标记的档案，它们重新回到全局栏位（不用重新设为全局）');
+    }
+    return fixed;
+}
+
 /* 全局角色：存在共用库里并带 _global 标记，任何库读的时候都会合并进来 */
 function globalEntries() {
     const g = S.records[SHARED] && S.records[SHARED].entries;
@@ -654,7 +677,8 @@ function setGlobalRecord(name, on) {
             rec._global = true;
         } else {
             const g = bucket(SHARED, true);
-            if (g.entries[name] && g.entries[name] !== rec) {
+            /* 只有「确实还带着全局标记」的同名才挡，避免旧存档残留的无标记影子档案误挡。 */
+            if (g.entries[name] && g.entries[name] !== rec && g.entries[name]._global) {
                 /* 同名一律不上传，避免两边打架。要传就把其中一个改名，或先取消那条的全局。 */
                 toast('全局库里已经有同名角色「' + name + '」了，不能重复设为全局', 'error');
                 log('未上传：全局库里已有同名角色「' + name + '」', 'error');
@@ -6647,9 +6671,15 @@ function renderReqBreak() {
     if (dnaRows.length) {
         html += '<details class="dna-reqbreak-det" open><summary>DNA 明细（' + dnaRows.length + ' 份 · '
             + (REQ_BREAK.dna || 0) + ' token）</summary>'
-            + dnaRows.map((x) => '<div class="dna-reqbreak-row">'
-                + '<span class="dna-reqbreak-l">' + escp(x.name) + '</span>'
-                + bar(x.tokens) + '</div>').join('')
+            + dnaRows.map((x) => '<details class="dna-reqbreak-more">'
+                + '<summary style="opacity:1;font-size:.82rem"><span class="dna-reqbreak-row">'
+                    + '<span class="dna-reqbreak-l">' + escp(x.name) + '</span>'
+                    + bar(x.tokens)
+                + '</span></summary>'
+                + (x.full
+                    ? '<div class="dna-reqbreak-msg-full">' + escp(x.full) + '</div>'
+                    : '<div class="dna-hint">这一份没有正文缓存（重新发一次请求再看）</div>')
+                + '</details>').join('')
             + '</details>';
     }
 
@@ -6713,7 +6743,9 @@ function onSendData(kind, data) {
         const block = buildSendBlock(recs);
         const dnaRows = recs.map((r) => ({
             name: r.name,
-            tokens: estimateTokens('▍' + r.name + '\n' + r.content)
+            tokens: estimateTokens('▍' + r.name + '\n' + r.content),
+            /* 正文留着：界面上点角色名要能展开看这次到底发了哪些字段 */
+            full: String(r.content || '')
         }));
         if (!appendToPrompt(data.prompt, block)) return;
         sendStamp.add(data.prompt);
@@ -13069,6 +13101,8 @@ function renderList() {
 
     updateDerivedUI();
     try { migrateFieldLocks(); } catch (e) { /* 迁移失败不影响查看 */ }
+    /* 全局栏位的数据源就是 globalEntries()，所以自愈必须排在渲染之前 */
+    try { adoptOrphanGlobals(); } catch (e) { /* 认回失败不影响查看 */ }
     try { sanitizeAliases(); } catch (e) { /* 清别称失败就下次再说 */ }
     const globalRecords = globalEntries();
     const library = bucket(cardKey(), false);
