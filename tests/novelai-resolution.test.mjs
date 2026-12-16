@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NOVELAI_SIZES, allowPromptSize, estimateAnlas, sizeWarning } from "../novelai-resolution.js";
+import { NOVELAI_SIZES, allowPromptSize, estimateAnlas, quoteText, sizeWarning } from "../novelai-resolution.js";
 
 const v5 = { novelaimode: "nai-diffusion-5-full", novelai_steps: 23 };
 const medium = { ...v5, novelai_v5_effort: "medium" };
@@ -44,6 +44,13 @@ test("Opus waiver applies to base only, and only within both limits", () => {
   assert.equal(estimateAnlas(1024, 1024, { ...s, client: "jiuguan" }).opus, 0);
   assert.equal(estimateAnlas(1024, 1024, s, { steps: 23, director_reference_images_cached: [] }).opus, 0);
   assert.equal(estimateAnlas(1024, 1024, v45, { reference_image_multiple_cached: Array(6) }).opus, 4);
+});
+
+test("quoteText always shows Opus pricing including high-resolution sizes", () => {
+  assert.equal(quoteText(estimateAnlas(832, 1216, v5)), "26 点 · Opus 0 点");
+  assert.equal(quoteText(estimateAnlas(1536, 1024, v5)), "Opus/全档位 39 点");
+  assert.equal(quoteText(estimateAnlas(1920, 1088, medium)), "Opus/全档位 29 点");
+  assert.equal(quoteText(estimateAnlas(1024, 1024, { ...v5, novelai_steps: 29 })), "Opus/全档位 32 点");
 });
 
 test("NovelAI size lock does not require changing global AI preferences", () => {

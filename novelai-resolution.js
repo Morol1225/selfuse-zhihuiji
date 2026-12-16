@@ -69,7 +69,10 @@ export function estimateAnlas(width, height, settings, actual = null) {
 export function quoteText(quote) {
   if (quote.warning) return quote.warning;
   const { total, opus, eligible, randomVibe } = quote;
-  return `${total} 点${eligible ? " · Opus " + opus + " 点" : ""}${randomVibe ? "＋随机氛围费" : ""}`;
+  const suffix = randomVibe ? "＋随机氛围费" : "";
+  return eligible
+    ? `${total} 点 · Opus ${opus} 点${suffix}`
+    : `Opus/全档位 ${opus} 点${suffix}`;
 }
 
 // Both the model settings and the long-press dialog use the same menu.
@@ -122,7 +125,14 @@ export function refreshSizeQuote(select, width, height, output, settings) {
     notes.push(`${w}×${h} · ${quote.steps} 步 · ${quoteText(quote)}`);
     if (quote.extra) notes.push(`含参考附加费 ${quote.extra} 点`);
     if (quote.randomVibe) notes.push("随机组超出 4 张的部分每张加 2 点");
-    if (quote.eligible) notes.push(quote.v5 ? "Opus 需有可用 V5 额度" : "Opus 优惠需订阅有效");
+    if (quote.eligible) {
+      notes.push(quote.v5 ? "Opus 免费需有可用 V5 额度，Tablet/Scroll 按全额扣点" : "Opus 免费需订阅有效，Tablet/Scroll 按全额扣点");
+    } else {
+      const overPx = w * h > 1048576;
+      const overSteps = quote.steps > 28;
+      const reason = overPx && overSteps ? "超出 1024×1024 且超过 28 步" : overPx ? "超出 1024×1024 免费像素上限" : "超过 28 步免费上限";
+      notes.push(`${reason}，Opus 无折扣、与 Tablet/Scroll 同价${quote.v5 ? "（直接扣 Anlas，不扣 V5 额度）" : ""}`);
+    }
     if (w === 1920 && h === 1088) notes.push("上下各裁 4 像素即为 1080p");
   } else {
     notes.push(quote.warning);
