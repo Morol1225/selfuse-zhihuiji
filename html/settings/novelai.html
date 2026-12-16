@@ -409,23 +409,22 @@
         <div class="st-chatu8-grid">
             <div class="st-chatu8-field">
                 <label for="novelai_size">预设尺寸</label>
-                <select id="novelai_size" class="st-chatu8-select">
-                    <option value="512x512">512x512 (1:1, 图标)</option>
-                    <option value="640x640">640x640 (1:1, 图标)</option>
-                    <option value="512x768">512x768 (2:3, 垂直)</option>
-                    <option value="768x512">768x512 (3:2, 水平)</option>
-                    <option value="1024x1024">1024x1024 (1:1, SDXL)</option>
-                    <option value="1216x832">1216x832 (19:13, 超高清)</option>
-                    <option value="832x1216">832x1216 (13:19, 超高清)</option>
-                </select>
+                <select id="novelai_size" class="st-chatu8-select" aria-describedby="novelai_size_cost"></select>
+            </div>
+            <div class="st-chatu8-field">
+                <label for="novelai_lock_size">固定尺寸，忽略 AI 指定的宽高</label>
+                <div class="st-chatu8-toggle">
+                    <input id="novelai_lock_size" type="checkbox" />
+                    <span class="st-chatu8-slider"></span>
+                </div>
             </div>
             <div class="st-chatu8-field">
                 <label for="novelai_width">宽度 (width)</label>
-                <input type="number" id="novelai_width" class="st-chatu8-text-input">
+                <input type="number" id="novelai_width" step="64" min="64" class="st-chatu8-text-input">
             </div>
             <div class="st-chatu8-field">
                 <label for="novelai_height">高度 (height)</label>
-                <input type="number" id="novelai_height" class="st-chatu8-text-input">
+                <input type="number" id="novelai_height" step="64" min="64" class="st-chatu8-text-input">
             </div>
             <div class="st-chatu8-field">
                 <label for="novelai_steps">生成步数 (steps)</label>
@@ -436,6 +435,7 @@
                 <input type="number" id="novelai_seed" class="st-chatu8-text-input">
             </div>
         </div>
+        <output id="novelai_size_cost" class="st-chatu8-nai-cost" aria-live="polite"></output>
     </div>
     <div class="st-chatu8-settings-section" id="nai-vibe-transfer-section" style="display: none;">
         <h3>氛围参考图 (Vibe Transfer)</h3>

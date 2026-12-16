@@ -968,3 +968,29 @@
 #st-chatu8-settings .st-chatu8-quota-separator {
     opacity: 0.4;
 }
+
+/* NovelAI 单张点数与尺寸提示 */
+#st-chatu8-settings #novelai_size {
+    min-width: 0;
+    max-width: 100%;
+}
+#st-chatu8-settings .st-chatu8-nai-cost,
+#image-size-overlay .st-chatu8-nai-cost {
+    display: block;
+    line-height: 1.65;
+    padding: 9px 12px;
+    font-size: .89rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--st-chatu8-text-primary, inherit);
+    background: var(--st-chatu8-bg-secondary, transparent);
+    border-inline-start: 3px solid var(--st-chatu8-accent-primary, #9682da);
+    border-radius: 5px;
+}
+#st-chatu8-settings .st-chatu8-nai-cost[data-warning="true"],
+#image-size-overlay .st-chatu8-nai-cost[data-warning="true"] {
+    border-inline-start-color: #e8a143;
+}
+#image-size-overlay .st-chatu8-popup-size-input {
+    min-width: 0;
+    max-width: 100%;
+}

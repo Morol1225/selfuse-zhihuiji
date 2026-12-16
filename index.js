@@ -1,3 +1,4 @@
+import { allowPromptSize, applySize, estimateAnlas, populateSizes, quoteText, refreshSizeQuote } from "./novelai-resolution.js";
 import { bindSceneImages, chooseScenes, markedSceneBody, readSceneTotal, sceneInsertPosition, sceneInstructions } from "./scene-selection.js";
 /**
  * ====================================================
@@ -2680,6 +2681,7 @@ var init_config = __esm({
       sd_cheight: "1024",
       sd_cseed: "-1",
       novelai_steps: "28",
+      novelai_lock_size: false,
       novelai_width: "1024",
       novelai_height: "1024",
       novelai_seed: "0",
@@ -44939,7 +44941,7 @@ async function openPositionEditorDialog({ input, button, doc = document, onApply
   let canvasHeight2 = 1216;
   const sizeMatch = currentText.match(/\b(\d{3,4})\s*[xX*×]\s*(\d{3,4})\b/);
   const settings3 = extension_settings45?.[extensionName] || {};
-  const aiAutoRes = settings3.aiAutonomousResolution !== false;
+  const aiAutoRes = allowPromptSize(settings3);
   if (sizeMatch && aiAutoRes) {
     canvasWidth2 = parseInt(sizeMatch[1], 10);
     canvasHeight2 = parseInt(sizeMatch[2], 10);
@@ -45511,7 +45513,7 @@ function showImageSizePopup(button, inputEl, onConfirm) {
         const tagToMatch = (currentActiveMode === "video" ? button.dataset.video : button.dataset.change) || button.dataset.link || "";
         const match = tagToMatch.match(sizeRegex);
         if (match) {
-          if (String(settings3.aiAutonomousResolution) !== "false") {
+          if (mode === "novelai" ? allowPromptSize(settings3) : String(settings3.aiAutonomousResolution) !== "false") {
             currentWidth = match[1];
             currentHeight = match[2];
           }
@@ -45631,6 +45633,24 @@ function showImageSizePopup(button, inputEl, onConfirm) {
       formSection.appendChild(widthRow);
       formSection.appendChild(heightRow);
       formSection.appendChild(swapRow);
+      if (mode === "novelai") {
+        const menu = doc.createElement("select");
+        menu.className = "st-chatu8-popup-size-input";
+        menu.setAttribute("aria-label", "NovelAI 预设尺寸");
+        populateSizes(menu);
+        const cost = doc.createElement("output");
+        cost.className = "st-chatu8-nai-cost";
+        const refresh = () => refreshSizeQuote(menu, widthInput, heightInput, cost, settings3);
+        menu.addEventListener("change", () => {
+          applySize(menu, widthInput, heightInput);
+          if (menu.value !== "custom") refresh();
+        });
+        for (const el of [widthInput, heightInput]) el.addEventListener("input", refresh);
+        swapBtn.addEventListener("click", refresh);
+        formSection.prepend(menu);
+        formSection.append(cost);
+        refresh();
+      }
     }
     const buttonContainer = doc.createElement("div");
     buttonContainer.className = "st-chatu8-popup-buttons";
@@ -45641,6 +45661,7 @@ function showImageSizePopup(button, inputEl, onConfirm) {
     confirmBtn.textContent = "\u786E\u5B9A\u5E76\u751F\u6210";
     confirmBtn.className = "st-chatu8-popup-btn-confirm";
     const closePopup = (result) => {
+      doc.removeEventListener("keydown", handleKeydown);
       overlay2.classList.add("closing");
       setTimeout(() => {
         overlay2.remove();
@@ -45661,12 +45682,10 @@ function showImageSizePopup(button, inputEl, onConfirm) {
       }
     });
     const handleKeydown = (e) => {
-      if (e.key === "Escape") {
-        closePopup(null);
-        doc.removeEventListener("keydown", handleKeydown);
-      } else if (e.key === "Enter") {
+      if (e.key === "Escape") closePopup(null);
+      if (e.key === "Enter" && e.target.tagName !== "SELECT" && e.target.tagName !== "BUTTON") {
+        e.preventDefault();
         confirmBtn.click();
-        doc.removeEventListener("keydown", handleKeydown);
       }
     };
     doc.addEventListener("keydown", handleKeydown);
@@ -56210,9 +56229,11 @@ var init_generation = __esm({
           let requestChange = buttonChange;
           let finalWidth = button.dataset.width || null;
           let finalHeight = button.dataset.height || null;
+          const useNovelaiSize = extension_settings55[extensionName].mode === "novelai" && !isVideoMode;
           let isSizeExplicitlySet = !!button.dataset.width;
           const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]|$)/i;
-          if (requestChange) {
+          // NovelAI resolves prompt sizes once in generateNovelAIImage, after explicit choices.
+          if (!useNovelaiSize && requestChange) {
             const changeMatch = requestChange.match(sizeRegex);
             if (changeMatch) {
               if (String(extension_settings55[extensionName].aiAutonomousResolution) !== "false") {
@@ -56223,7 +56244,7 @@ var init_generation = __esm({
             }
           }
           const linkMatch = requestPrompt.match(sizeRegex);
-          if (linkMatch) {
+          if (!useNovelaiSize && linkMatch) {
             if (!isSizeExplicitlySet) {
               if (String(extension_settings55[extensionName].aiAutonomousResolution) !== "false") {
                 finalWidth = linkMatch[1];
@@ -67723,16 +67744,9 @@ var init_novelaiSettingsModule = __esm({
 - nai3Variety\uFF1AVariety\uFF0C\u589E\u52A0\u56FE\u50CF\u591A\u6837\u6027\uFF08\u901A\u8FC7 skip_cfg_above_sigma \u5B9E\u73B0\uFF09
 
 \u25A0 \u751F\u6210\u53C2\u6570\u533A\u57DF
-- novelai_size\uFF1A\u9884\u8BBE\u5C3A\u5BF8\u4E0B\u62C9\u6846\uFF0C\u5FEB\u901F\u9009\u62E9\u5E38\u7528\u5C3A\u5BF8\uFF08\u8FD9\u4E9B\u90FD\u7B97\u662F\u5C0F\u56FE\uFF0Cnovelai\u7684\u5927\u4F1A\u5458\u9ED8\u8BA4\u4E0D\u6536\u53D6\u70B9\u6570\u3002\u5E76\u4E14\u5206\u8FA8\u7387\u4E0D\u80FD\u968F\u610F\u8C03\u6574\uFF0C\u5426\u5219\u4F1A\u62A5\u9519\u3002\uFF09
-  - 512x512\uFF1A\u5C0F\u56FE\u6807\uFF081:1\uFF09
-  - 640x640\uFF1A\u4E2D\u56FE\u6807\uFF081:1\uFF09
-  - 512x768\uFF1A\u5782\u76F4\u56FE\uFF082:3\uFF09
-  - 768x512\uFF1A\u6C34\u5E73\u56FE\uFF083:2\uFF09
-  - 1024x1024\uFF1ASDXL \u6807\u51C6\u5C3A\u5BF8\uFF081:1\uFF09
-  - 1216x832\uFF1A\u8D85\u9AD8\u6E05\u6C34\u5E73\uFF0819:13\uFF09
-  - 832x1216\uFF1A\u8D85\u9AD8\u6E05\u5782\u76F4\uFF0813:19\uFF09
-- novelai_width / novelai_height\uFF1A\u56FE\u7247\u7684\u5BBD\u5EA6\u548C\u9AD8\u5EA6\uFF08\u50CF\u7D20\uFF09
-- novelai_steps\uFF1A\u91C7\u6837\u6B65\u6570\uFF0C\u8D8A\u9AD8\u8D28\u91CF\u8D8A\u597D\u4F46\u901F\u5EA6\u8D8A\u6162\uFF08\u901A\u5E38 20-40\uFF09\uFF08\u5927\u4F1A\u5458\u5728\u5C0F\u4E8E\u7B49\u4E8E28\u6B65\u4E0D\u6536\u53D6\u70B9\u6570\u3002\uFF09
+- novelai_size 可选小图 512x768、768x512、640x640，标准图 832x1216、1216x832、1024x1024，大图 1024x1536、1536x1024、1472x1472，壁纸 1920x1088、1088x1920。扩展尺寸包括 2048x1152（16:9）、2048x1280（16:10）、1024x576、512x512。
+- novelai_width / novelai_height 为像素宽高，均按 64 的倍数设置，总像素不超过 3145728。novelai_lock_size 开启时忽略提示词的宽高。
+- novelai_steps 为采样步数。有效 Opus 单张不超过 1048576 像素且步数不超过 28 时可免基础费，V5 还需要可用额度。参考附加费另计。
 - novelai_seed\uFF1A\u968F\u673A\u79CD\u5B50\uFF0C0 \u6216 -1 \u8868\u793A\u968F\u673A\uFF0C\u56FA\u5B9A\u503C\u53EF\u590D\u73B0\u76F8\u540C\u56FE\u7247
 
 \u25A0 \u63D0\u793A\u8BCD\u9884\u8BBE\u533A\u57DF
@@ -84323,6 +84337,7 @@ function showVibeGroupEditorDialog() {
       e.preventDefault();
       e.stopPropagation();
     }
+    refreshNovelaiCost();
     if (backdrop.parentNode) {
       backdrop.parentNode.removeChild(backdrop);
     }
@@ -87633,11 +87648,13 @@ function showCharRefGroupEditorDialog() {
     `;
   parent.appendChild(backdrop);
   const closeBtn = backdrop.querySelector(".st-chatu8-workflow-viz-close");
-  closeBtn.onclick = () => parent.removeChild(backdrop);
+  const closeGroupEditor = () => {
+    parent.removeChild(backdrop);
+    refreshNovelaiCost();
+  };
+  closeBtn.onclick = closeGroupEditor;
   backdrop.onclick = (e) => {
-    if (e.target === backdrop) {
-      parent.removeChild(backdrop);
-    }
+    if (e.target === backdrop) closeGroupEditor();
   };
   const groupSelect = document.getElementById("char-ref-group-select");
   const newBtn = document.getElementById("char-ref-group-new");
@@ -88354,6 +88371,7 @@ function setPreciseReferenceEnabled(enabled) {
   const checkbox = document.getElementById("nai5PreciseCharRef");
   if (checkbox) checkbox.checked = enabled;
   saveSettingsDebounced37();
+  refreshNovelaiCost();
   refreshFabPreciseReference?.();
 }
 function setPreciseReferenceGroup(name) {
@@ -88361,6 +88379,7 @@ function setPreciseReferenceGroup(name) {
   if (!Object.hasOwn(settings3.preciseCharRefGroups || {}, name)) return;
   settings3.preciseCharRefGroupId = name;
   saveSettingsDebounced37();
+  refreshNovelaiCost();
   refreshFabPreciseReference?.();
 }
 function loadPreciseGroupList(selectElement) {
@@ -88816,6 +88835,7 @@ function showPreciseCharRefGroupEditorDialog() {
   parent.appendChild(backdrop);
   const closeBtn = backdrop.querySelector(".st-chatu8-workflow-viz-close");
   const closeDialog = () => {
+    refreshNovelaiCost();
     if (backdrop.parentNode === parent) {
       parent.removeChild(backdrop);
     }
@@ -89842,14 +89862,15 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
   } else {
     change_ = link;
   }
+  const usePromptSize = !(Xwidth && Xheight) && allowPromptSize(extension_settings65[extensionName]);
   const _naiLinkSize = extractAndStripPromptSize(link);
-  if (_naiLinkSize.matched && String(extension_settings65[extensionName].aiAutonomousResolution) !== "false") {
+  if (_naiLinkSize.matched && usePromptSize) {
     Xwidth = _naiLinkSize.width;
     Xheight = _naiLinkSize.height;
   }
   link = _naiLinkSize.text;
   const _naiChangeSize = extractAndStripPromptSize(change);
-  if (_naiChangeSize.matched && String(extension_settings65[extensionName].aiAutonomousResolution) !== "false") {
+  if (_naiChangeSize.matched && usePromptSize) {
     Xwidth = _naiChangeSize.width;
     Xheight = _naiChangeSize.height;
   }
@@ -90308,6 +90329,8 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
     throw validationError;
   }
   const payload = preset_data;
+  const cost = estimateAnlas(payload.width, payload.height, extension_settings65[extensionName], { ...payload, model: actualModel });
+  addLog(`[NovelAI] ${payload.width}×${payload.height} · ${payload.steps} 步 · 官网单张预估 ${quoteText(cost)}${isOfficialSite ? "" : "（第三方实际收费以站点为准）"}`);
   _nai_gen_params = buildGenParams("NovelAI", {
     model: actualModel,
     effort: isMediumEffort ? "medium" : "high",
@@ -98777,17 +98800,6 @@ function loadModelConfigIntoUI(modelName) {
       }
     }
   });
-  const sizeSelect = document.getElementById("novelai_size");
-  const widthInput = document.getElementById("novelai_width");
-  const heightInput = document.getElementById("novelai_height");
-  if (sizeSelect && widthInput && heightInput) {
-    const currentDim = `${widthInput.value}x${heightInput.value}`;
-    const hasOption = [...sizeSelect.options].some((opt) => opt.value === currentDim);
-    if (hasOption) {
-      sizeSelect.value = currentDim;
-      settings3.novelai_size = currentDim;
-    }
-  }
   updateNovelaiModelUIState(modelName);
 }
 function updateNovelaiEffortUIState(targetModel = null) {
@@ -98905,6 +98917,7 @@ function updateNovelaiModelUIState(targetModel = null) {
   updateNovelaiEffortUIState(selectedModel);
   updateNovelaiScheduleVisibility(selectedModel);
   updateNovelaiReferenceSectionsVisibility(selectedModel);
+  refreshNovelaiCost();
 }
 function updateNovelaiReferenceSectionsVisibility(targetModel = null) {
   const settings3 = extension_settings79[extensionName] || {};
@@ -99205,7 +99218,33 @@ async function queryNovelaiQuota(settingsModal) {
     btnText.text("\u67E5\u8BE2\u989D\u5EA6");
   }
 }
+function refreshNovelaiCost() {
+  const select = document.getElementById("novelai_size");
+  const output = document.getElementById("novelai_size_cost");
+  if (!select?.options.length || !output) return;
+  const settings = extension_settings79[extensionName];
+  const width = document.getElementById("novelai_width");
+  const height = document.getElementById("novelai_height");
+  refreshSizeQuote(select, width, height, output, {
+    ...settings,
+    novelaimode: document.getElementById("novelaimode").value,
+    novelai_steps: document.getElementById("novelai_steps").value,
+    novelai_v5_effort: document.getElementById("novelai_v5_effort").value
+  });
+  settings.novelai_size = select.value;
+}
 function initNovelaiUI(settingsModal) {
+  const sizeMenu = settingsModal.find("#novelai_size")[0];
+  if (sizeMenu) {
+    populateSizes(sizeMenu);
+    // A label or keyboard click already changes the native checkbox.
+    settingsModal.find("#novelai_lock_size").on("click", e => e.stopPropagation());
+    $(sizeMenu).on("change", () => {
+      applySize(sizeMenu, document.getElementById("novelai_width"), document.getElementById("novelai_height"));
+      if (sizeMenu.value !== "custom") refreshNovelaiCost();
+    });
+    settingsModal.on("change", "#client, #novelaisite, #nai5PreciseCharRef, #nai3CharRef, #enableVibeGroupTransfer, #randomVibeGroup", refreshNovelaiCost);
+  }
   const settings3 = extension_settings79[extensionName];
   const novelaiModeSelect = document.getElementById("novelaimode");
   if (novelaiModeSelect) {
@@ -99216,10 +99255,12 @@ function initNovelaiUI(settingsModal) {
   });
   NOVELAI_MODEL_PARAM_KEYS.forEach((key) => {
     settingsModal.find(`#${key}`).on("change input", function() {
+      if (key === "novelai_width" || key === "novelai_height") refreshNovelaiCost();
       const modeSelect = document.getElementById("novelaimode");
       const currentModel = modeSelect ? modeSelect.value : null;
       if (currentModel) {
         saveModelConfigFromUI(currentModel);
+        if (["novelai_steps", "novelai_v5_effort", "sm", "dyn"].includes(key)) refreshNovelaiCost();
         saveSettingsDebounced50();
       }
     });
@@ -99293,6 +99334,7 @@ function initNovelaiUI(settingsModal) {
     }
     updateNovelaiEffortUIState();
     updateNovelaiReferenceSectionsVisibility();
+    refreshNovelaiCost();
     const modeSelect = document.getElementById("novelaimode");
     const currentModel = modeSelect ? modeSelect.value : null;
     if (currentModel) {
@@ -115424,6 +115466,7 @@ var NOVELAI_PROFILE_KEYS = [
   "normalizeRefStrength",
   // 生成参数
   "novelai_size",
+  "novelai_lock_size",
   "novelai_width",
   "novelai_height",
   "novelai_steps",
@@ -115649,6 +115692,7 @@ function collectComfyuiProfile() {
 function applyNovelaiProfile(profile) {
   const settings3 = getSettings3();
   if (!profile) return;
+  if (profile.novelai_lock_size === void 0) profile.novelai_lock_size = false;
   if (profile.enableVibeGroupTransfer === void 0) {
     profile.enableVibeGroupTransfer = "false";
   }
@@ -117154,9 +117198,9 @@ image### 1girl, solo, blue hair ###
   nai3Variety: "Variety Plus\uFF1A\u589E\u5F3A\u753B\u9762\u591A\u6837\u6027\uFF08v4 \u7CFB\u5217\u4E13\u7528\uFF09",
   nai3Deceisp: "Decrisper\uFF1A\u51CF\u5C11\u9AD8 CFG \u4E0B\u7684\u7126\u8106\u611F",
   AI_use_coords: "\u4E0D\u4F7F\u7528\u5F53\u524D\u7684\u800C\u662F\u81EA\u52A8\u4F9D\u7167\u5B98\u7F51\u9ED8\u8BA4\u89D2\u8272\u5750\u6807\uFF08v4 \u7CFB\u5217\u591A\u89D2\u8272\u5B9A\u4F4D\uFF09",
-  novelai_width: "\u56FE\u7247\u5BBD\u5EA6\uFF08\u50CF\u7D20\uFF09\uFF0CNovelAI \u5EFA\u8BAE\u7528\u5B98\u65B9\u9884\u8BBE\u5206\u8FA8\u7387\uFF08\u81EA\u5B9A\u4E49\u5206\u8FA8\u7387\u53EF\u80FD\u4F1A\u62A5\u9519\uFF09",
-  novelai_height: "\u56FE\u7247\u9AD8\u5EA6\uFF08\u50CF\u7D20\uFF09\uFF0CNovelAI \u5EFA\u8BAE\u7528\u5B98\u65B9\u9884\u8BBE\u5206\u8FA8\u7387\uFF08\u81EA\u5B9A\u4E49\u5206\u8FA8\u7387\u53EF\u80FD\u4F1A\u62A5\u9519\uFF09",
-  novelai_steps: "\u91C7\u6837\u6B65\u6570\uFF0CNovelAI \u8BA2\u9605\u9650\u5236\u6700\u9AD8 28\uFF0C\u9AD8\u4E86\u4F1A\u6536\u8D39\uFF01",
+  novelai_width: "宽度须为 64 的倍数。横屏壁纸可选 1920×1088，严格 16∶9 可选 2048×1152。",
+  novelai_height: "高度须为 64 的倍数。宽高乘积最多 3,145,728 像素。",
+  novelai_steps: "增加步数会提高点数消耗。Opus 免基础费需单张不超过 1,048,576 像素且不超过 28 步，V5 还需可用额度。",
   novelai_seed: "\u968F\u673A\u79CD\u5B50\uFF0C`-1` \u968F\u673A\uFF1B\u56FA\u5B9A\u503C\u53EF\u590D\u73B0",
   nai3VibeTransfer: "\u542F\u7528 Vibe Transfer\uFF08\u53C2\u8003\u56FE\u63A7\u5236\u753B\u98CE\uFF09",
   enableVibeGroupTransfer: "\u542F\u7528 Vibe **\u7EC4**\uFF08\u591A\u5F20\u53C2\u8003\u56FE\u5206\u7EC4\u5207\u6362\uFF09",
@@ -118171,7 +118215,7 @@ async function initUI({ check_update: check_update2 }) {
       settings2.theme_id = "\u9ED8\u8BA4-\u767D\u5929";
     }
     applyTheme(settings2.themes[settings2.theme_id]);
-    const mainKeys = ["scriptEnabled", "helpTipsEnabled", "disablePluginToast", "newlineFixEnabled", "mode", "client", "displayMode", "heavyFrontendMode", "insertOriginalText", "dbclike", "collapseImage", "zidongdianji", "zidongdianji2", "longPressToEdit", "clickToPreview", "startTag", "endTag", "cache", "sdUrl", "st_chatu8_sd_auth", "comfyuiUrl", "comfyui_max_concurrency", "comfyui_timeout", "novelaiApi", "novelaisite", "novelaiOtherSite", "enableCloudQueue", "cloudQueueUrl", "cloudQueueGreeting", "showQueueGreeting", "novelaimode", "novelai_v5_effort", "novelai_sampler", "Schedule", "novelai_v5_schedule", "nai3Scale", "cfg_rescale", "AI_use_coords", "sm", "dyn", "nai3Variety", "nai3Deceisp", "sd_cwidth", "sd_cheight", "sd_csteps", "sd_cseed", "sdCfgScale", "restoreFaces", "novelai_width", "novelai_height", "novelai_steps", "novelai_seed", "nai3VibeTransfer", "enableVibeGroupTransfer", "randomVibeGroup", "normalizeRefStrength", "InformationExtracted", "ReferenceStrength", "nai3CharRef", "nai5PreciseCharRef", "nai3StylePerception", "comfyui_width", "comfyui_height", "comfyui_steps", "comfyui_seed", "cfg_comfyui", "worker", "ipa", "c_fenwei", "c_xijie", "c_quanzhong", "c_idquanzhong", "AQT_sd", "UCP_sd", "AQT_novelai", "UCP_novelai", "AQT_comfyui", "UCP_comfyui", "addFurryDataset", "sd_cupscale_factor", "sd_chires_fix", "sd_chires_steps", "sd_cdenoising_strength", "sd_cclip_skip", "sd_cadetailer", "worldBookEnabled", "ai_temperature", "ai_top_p", "ai_presence_penalty", "ai_frequency_penalty", "ai_stream", "ai_private", "ai_token", "vocabulary_search_startswith", "vocabulary_search_limit", "vocabulary_search_sort", "enablePregen", "autoLLMImageGen", "randomYushe", "aiAutonomousResolution", "videoChannel", "imageAlignment", "imageSizeScale", "imageGenInterval", "translation_system_prompt", "ai_test_system", "ai_test_user", "ai_test_output", "jiuguanchucun", "vibeJiuguanchucun", "convertToJpegStorage", "weilin_lora_fix"];
+    const mainKeys = ["scriptEnabled", "helpTipsEnabled", "disablePluginToast", "newlineFixEnabled", "mode", "client", "displayMode", "heavyFrontendMode", "insertOriginalText", "dbclike", "collapseImage", "zidongdianji", "zidongdianji2", "longPressToEdit", "clickToPreview", "startTag", "endTag", "cache", "sdUrl", "st_chatu8_sd_auth", "comfyuiUrl", "comfyui_max_concurrency", "comfyui_timeout", "novelaiApi", "novelaisite", "novelaiOtherSite", "enableCloudQueue", "cloudQueueUrl", "cloudQueueGreeting", "showQueueGreeting", "novelaimode", "novelai_v5_effort", "novelai_sampler", "Schedule", "novelai_v5_schedule", "nai3Scale", "cfg_rescale", "AI_use_coords", "sm", "dyn", "nai3Variety", "nai3Deceisp", "sd_cwidth", "sd_cheight", "sd_csteps", "sd_cseed", "sdCfgScale", "restoreFaces", "novelai_lock_size", "novelai_width", "novelai_height", "novelai_steps", "novelai_seed", "nai3VibeTransfer", "enableVibeGroupTransfer", "randomVibeGroup", "normalizeRefStrength", "InformationExtracted", "ReferenceStrength", "nai3CharRef", "nai5PreciseCharRef", "nai3StylePerception", "comfyui_width", "comfyui_height", "comfyui_steps", "comfyui_seed", "cfg_comfyui", "worker", "ipa", "c_fenwei", "c_xijie", "c_quanzhong", "c_idquanzhong", "AQT_sd", "UCP_sd", "AQT_novelai", "UCP_novelai", "AQT_comfyui", "UCP_comfyui", "addFurryDataset", "sd_cupscale_factor", "sd_chires_fix", "sd_chires_steps", "sd_cdenoising_strength", "sd_cclip_skip", "sd_cadetailer", "worldBookEnabled", "ai_temperature", "ai_top_p", "ai_presence_penalty", "ai_frequency_penalty", "ai_stream", "ai_private", "ai_token", "vocabulary_search_startswith", "vocabulary_search_limit", "vocabulary_search_sort", "enablePregen", "autoLLMImageGen", "randomYushe", "aiAutonomousResolution", "videoChannel", "imageAlignment", "imageSizeScale", "imageGenInterval", "translation_system_prompt", "ai_test_system", "ai_test_user", "ai_test_output", "jiuguanchucun", "vibeJiuguanchucun", "convertToJpegStorage", "weilin_lora_fix"];
     mainKeys.forEach((key) => {
       const element = document.getElementById(key);
       if (element) {
@@ -118848,7 +118892,6 @@ async function initUI({ check_update: check_update2 }) {
     }
   });
   settingsModal.find("#sd_csize").on("change", () => size_change("sd"));
-  settingsModal.find("#novelai_size").on("change", () => size_change("novelai"));
   settingsModal.find("#comfyui_size").on("change", () => size_change("comfyui"));
   const allIDs = Object.keys(defaultSettings);
   const ignoreIDs = ["yushe", "yusheid", "fixedPrompt", "fixedPrompt_end", "negativePrompt", "workers", "workerid", "worker", "themes", "theme_id", "prompt_replace", "prompt_replace_id", "prompt_replace_text", "promptTriggersEnabled", "promptTriggerProfileId", "promptTriggerProfiles", "UCP", "AQT", "nai3CharRef", "nai5PreciseCharRef", "worldBookList", "worldBookList_id", "worldbook_content", "insertOriginalText", "convertToJpegStorage", "randomYushe", "randomVibeGroup", "enablePregen", "zidongdianji", "zidongdianji2"];
@@ -119442,6 +119485,7 @@ async function initUI({ check_update: check_update2 }) {
             toastr.info("Vibe Transfer \u5DF2\u81EA\u52A8\u5173\u95ED\uFF0C\u56E0\u4E3A\u89D2\u8272\u53C2\u8003\u5DF2\u542F\u7528", "\u89D2\u8272\u53C2\u8003");
             addLog("[CharRef] Vibe Transfer disabled due to Character Reference activation");
           }
+          refreshNovelaiCost();
           saveSettingsDebounced73();
         } else {
           checkbox.prop("checked", false);
@@ -119634,7 +119678,7 @@ async function dispatchPregenTask(normPrompt) {
     let finalHeight = null;
     const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]|$)/i;
     const linkMatch = normPrompt.match(sizeRegex);
-    if (linkMatch && String(extension_settings117[extensionName]?.aiAutonomousResolution) !== "false") {
+    if (linkMatch && extension_settings117[extensionName]?.mode !== "novelai" && String(extension_settings117[extensionName]?.aiAutonomousResolution) !== "false") {
       finalWidth = linkMatch[1];
       finalHeight = linkMatch[2];
     }
