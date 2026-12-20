@@ -1,3 +1,4 @@
+import { createNovelAIGuard, delayWithSignal, GUARD_KEY, submitNovelAI } from "./novelai-guard.js";
 import { allowPromptSize, applySize, estimateAnlas, populateSizes, quoteText, refreshSizeQuote } from "./novelai-resolution.js";
 import { bindSceneImages, chooseScenes, markedSceneBody, readSceneTotal, sceneInsertPosition, sceneInstructions } from "./scene-selection.js";
 /**
@@ -2780,7 +2781,7 @@ var init_config = __esm({
       // 图片对齐方式：left（靠左）、center（居中）、right（靠右）
       imageSizeScale: "100",
       // 图片显示大小：100（自适应）、75（3/4）、50（1/2）、25（1/4）
-      imageGenInterval: 100,
+      imageGenInterval: 2000,
       // 生图间隔时间（毫秒），默认为 0（无延迟）
       ai_temperature: 1,
       ai_top_p: 1,
@@ -10389,9 +10390,11 @@ var init_utils = __esm({
               const reasonErr = signal.reason instanceof Error ? signal.reason : signal.reason ? new Error(String(signal.reason)) : new Error("\u4EFB\u52A1\u5DF2\u53D6\u6D88");
               reject(reasonErr);
             };
+            queueItem.onAbort = abortHandler;
             signal.addEventListener("abort", abortHandler, { once: true });
           }
           if (!this.activeTaskId && !this.coolingTimer && this.queue.length === 0) {
+            if (signal) signal.removeEventListener("abort", queueItem.onAbort);
             this.activeTaskId = taskId;
             window.xiancheng = false;
             resolve();
@@ -10423,6 +10426,7 @@ var init_utils = __esm({
             if (nextItem.isAborted || nextItem.signal && nextItem.signal.aborted) {
               continue;
             }
+            nextItem.signal?.removeEventListener("abort", nextItem.onAbort);
             this.activeTaskId = nextItem.taskId;
             window.xiancheng = false;
             nextItem.resolve();
@@ -10462,6 +10466,7 @@ var init_utils = __esm({
         while (this.queue.length > 0) {
           const item = this.queue.shift();
           try {
+            item.signal?.removeEventListener("abort", item.onAbort);
             item.reject(new Error("\u4EFB\u52A1\u961F\u5217\u5DF2\u91CD\u7F6E"));
           } catch (_) {
           }
@@ -42130,6 +42135,7 @@ async function waitForImagePromptRetry(title) {
   }
 }
 async function processImageLikeRequest(el, gestureId, requestType, title, llmFunction, options = {}) {
+  const batchEpoch = autoClickEpoch;
   const mainTimer = debugTimer(`promptReq.${requestType}`, `${title}\u6838\u5FC3\u6D41\u7A0B`);
   debugMilestone(requestType, `\u5F00\u59CB\u5904\u7406${title}\u8BF7\u6C42`);
   debugLog(`promptReq.${requestType}`, "\u8BF7\u6C42\u521D\u59CB\u5316", {
@@ -42522,7 +42528,7 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     await insertImagesIntoElement(el, images);
     insertTimer.end("\u63D2\u5165\u5B8C\u6210");
     const autoClickEnabled = String(extension_settings41[extensionName]?.zidongdianji) === "true";
-    if (autoClickEnabled) {
+    if (autoClickEnabled && batchEpoch === autoClickEpoch) {
       const { taskQueue: taskQueue2, TaskType: TaskType2, TaskStatus: TaskStatus2 } = await Promise.resolve().then(() => (init_taskQueue(), taskQueue_exports));
       const { eventSource: eventSource49 } = await import("../../../../script.js");
       const { activateAutoClickWindow: activateAutoClickWindow2, deactivateAutoClickWindow: deactivateAutoClickWindow2 } = await Promise.resolve().then(() => (init_iframe(), iframe_exports));
@@ -42544,6 +42550,11 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
       eventSource49.on("st_chatu8_auto_click_complete", completeHandler);
       setTimeout(() => {
         Promise.resolve().then(() => (init_iframe(), iframe_exports)).then(({ processImagePlaceholdersForElement: processImagePlaceholdersForElement2 }) => {
+          if (batchEpoch !== autoClickEpoch || !taskQueue2.isTaskInQueue(autoClickTaskId)) {
+            eventSource49.removeListener("st_chatu8_auto_click_complete", completeHandler);
+            return;
+          }
+          autoClickStopped = false;
           let targetEl = scene ? scene.currentFloor() : el;
           if (scene && !targetEl) throw new Error("选区所在楼层已切换，已停止自动生图");
           if (!targetEl?.isConnected) {
@@ -55995,7 +56006,8 @@ var init_generation = __esm({
     _chatu8PendingImageRespHandlers = /* @__PURE__ */ new Map();
     _chatu8RespDedupBound = false;
     _chatu8RespDedupEnabledCache = null;
-    triggerGeneration = (button, isMountExisting = false) => {
+    triggerGeneration = (button, isMountExisting = false, batchEpoch = null) => {
+      const cancelEpoch = cancelAllEpoch;
       if (!isMountExisting && button.hasAttribute("data-loading")) {
         addLog(`\u6309\u94AE\u5DF2\u5728\u52A0\u8F7D\u4E2D\uFF0C\u8DF3\u8FC7\u91CD\u590D\u70B9\u51FB: ${button.dataset.link?.substring(0, 50)}`);
         return;
@@ -56148,6 +56160,7 @@ var init_generation = __esm({
         }
       }
       const startGenerationProcess = () => {
+        if (cancelEpoch !== cancelAllEpoch || (batchEpoch !== null && batchEpoch !== autoClickEpoch)) return;
         console.log("Triggering generation for button:", button);
         const alreadyGenerating = isGenerating(link);
         if (alreadyGenerating) {
@@ -56697,8 +56710,38 @@ async function createButtonAtPosition(insertPosition, tag, nodeInfos, doc, rootE
   } else if (shouldAutoClickBatch) {
   }
 }
+let autoClickEpoch = 0;
+let cancelAllEpoch = 0;
+let autoClickStopped = false;
+let lastBatchStop = 0;
+let pregenStopped = false;
+function stopAutoClickBatch() {
+  autoClickEpoch++;
+  autoClickStopped = true;
+  lastBatchStop = Date.now();
+  deactivateAutoClickWindow();
+}
+async function runAutoClickBatch(buttons, epoch) {
+  if (!buttons.length) return;
+  const settings = extension_settings56[extensionName];
+  for (const [index, btn] of buttons.entries()) {
+    if (epoch !== autoClickEpoch || autoClickStopped || String(settings.zidongdianji) !== "true") break;
+    if (String(settings.zidongdianji2) !== "true" && !window.zidongdianji) break;
+    // Another observer may have dispatched this button during our delay.
+    if (!btn.isConnected || !isButtonEligibleForAutoClick(btn)) continue;
+    registerAutoClickHandled(btn.dataset.link, btn.dataset.requestId);
+    btn.dataset.autoClickHandled = "true";
+    triggerGeneration(btn, false, epoch);
+    if (index < buttons.length - 1) {
+      await sleep(Math.max(100, Math.min(500, parseInt(settings.imageGenInterval, 10) || 300)));
+    }
+  }
+  if (epoch === autoClickEpoch && String(settings.zidongdianji2) !== "true") deactivateAutoClickWindow();
+}
 function isButtonEligibleForAutoClick(button) {
-  if (!button) return false;
+  if (!button || autoClickStopped) return false;
+  // A future stream can reopen the window, but not the previously cancelled batch.
+  if (lastBatchStop && Number(button.dataset.createdAt) <= lastBatchStop) return false;
   const isPermanent = String(extension_settings56[extensionName]?.zidongdianji2) === "true";
   if (!window.zidongdianji && !isPermanent) {
     return false;
@@ -56779,6 +56822,7 @@ async function tryMountImageFromDB(button, span, settings3, imageAlt = "Generate
   return false;
 }
 async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image", taskId = null) {
+  const batchEpoch = autoClickEpoch;
   if (!rootElement) {
     return;
   }
@@ -56821,34 +56865,7 @@ async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image"
           }
           return true;
         });
-        if (eligibleButtons.length > 0) {
-          console.log("[iframe] \u81EA\u52A8\u70B9\u51FB\u5BF9\u5143\u7D20\u4E2D\u65B0\u6309\u94AE\u9519\u5CF0\u89E6\u53D1\u751F\u6210\uFF0C\u6570\u91CF:", eligibleButtons.length);
-          for (let i = 0; i < eligibleButtons.length; i++) {
-            if (String(extension_settings56[extensionName]?.zidongdianji2) !== "true" && !window.zidongdianji) {
-              console.log("[iframe] \u81EA\u52A8\u70B9\u51FB\u7A97\u53E3\u5DF2\u5173\u95ED\uFF0C\u505C\u6B62\u7EE7\u7EED\u89E6\u53D1");
-              break;
-            }
-            const btn = eligibleButtons[i];
-            const reqId = btn.dataset.requestId;
-            const link = btn.dataset.link || "";
-            const promptMd5 = getPromptMd5(link);
-            if (promptMd5) {
-              handledAutoClickPromptMd5s.add(promptMd5);
-            }
-            if (reqId) {
-              handledAutoClickRequestIds.add(reqId);
-            }
-            btn.dataset.autoClickHandled = "true";
-            triggerGeneration(btn);
-            if (i < eligibleButtons.length - 1) {
-              const clickInterval = Math.max(100, Math.min(500, parseInt(extension_settings56[extensionName]?.imageGenInterval, 10) || 300));
-              await sleep(clickInterval);
-            }
-          }
-          if (String(extension_settings56[extensionName]?.zidongdianji2) !== "true") {
-            deactivateAutoClickWindow();
-          }
-        }
+        await runAutoClickBatch(eligibleButtons, batchEpoch);
       }
       notifyAutoClick(true);
       return;
@@ -57139,35 +57156,7 @@ async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image"
   Promise.all(clickPromises).then(async () => {
     if (shouldAutoClickBatch) {
       const buttonsInOrder = Array.from(rootElement.querySelectorAll("button.image-tag-button")).filter(isButtonEligibleForAutoClick);
-      if (buttonsInOrder.length > 0) {
-        console.log("[iframe] \u6309 DOM \u81EA\u7136\u6B63\u5E8F\uFF08\u4ECE\u4E0A\u5230\u4E0B\uFF09\u9519\u5CF0\u89E6\u53D1\u81EA\u52A8\u751F\u6210\uFF0C\u6309\u94AE\u6570\u91CF:", buttonsInOrder.length);
-        for (let i = 0; i < buttonsInOrder.length; i++) {
-          if (String(extension_settings56[extensionName]?.zidongdianji2) !== "true" && !window.zidongdianji) {
-            console.log("[iframe] \u81EA\u52A8\u70B9\u51FB\u7A97\u53E3\u5DF2\u5173\u95ED\uFF0C\u505C\u6B62\u7EE7\u7EED\u89E6\u53D1");
-            break;
-          }
-          const btn = buttonsInOrder[i];
-          const reqId = btn.dataset.requestId;
-          const link = btn.dataset.link || "";
-          const promptMd5 = getPromptMd5(link);
-          if (promptMd5) {
-            handledAutoClickPromptMd5s.add(promptMd5);
-          }
-          if (reqId) {
-            handledAutoClickRequestIds.add(reqId);
-          }
-          console.log(`[iframe] \u81EA\u52A8\u70B9\u51FB\u89E6\u53D1\u751F\u6210 #${i + 1} (\u6B63\u5E8F):`, btn);
-          btn.dataset.autoClickHandled = "true";
-          triggerGeneration(btn);
-          if (i < buttonsInOrder.length - 1) {
-            const clickInterval = Math.max(100, Math.min(500, parseInt(extension_settings56[extensionName]?.imageGenInterval, 10) || 300));
-            await sleep(clickInterval);
-          }
-        }
-        if (String(extension_settings56[extensionName]?.zidongdianji2) !== "true") {
-          deactivateAutoClickWindow();
-        }
-      }
+      await runAutoClickBatch(buttonsInOrder, batchEpoch);
     }
     if (taskId) {
       eventSource27.emit("st_chatu8_auto_click_complete", {
@@ -59015,6 +59004,7 @@ var init_iframe = __esm({
       }
     });
     eventSource29.on(event_types4.CHAT_CHANGED, async (data) => {
+      autoClickEpoch++;
       deactivateAutoClickWindow();
       clearHandledAutoClickCache();
     });
@@ -73618,7 +73608,7 @@ var init_configDescriptions = __esm({
       vibeJiuguanchucun: "\u662F\u5426\u4F7F\u7528\u9152\u9986\u5B58\u50A8\u6765\u4FDD\u5B58 Vibe \u6570\u636E\u3001Vibe \u9884\u89C8\u56FE\u548C Vibe \u7EC4\u5C01\u9762 (\u5E03\u5C14\u5B57\u7B26\u4E32 'true'/'false')",
       convertToJpegStorage: "\u662F\u5426\u5C06\u56FE\u7247\u8F6C\u6362\u4E3A JPEG \u683C\u5F0F\u5B58\u50A8\u4EE5\u51CF\u5C0F\u4F53\u79EF (\u5E03\u5C14\u5B57\u7B26\u4E32 'true'/'false')",
       jiuguanStorage: "\u9152\u9986\u5B58\u50A8\u7684\u6570\u636E\u5BF9\u8C61",
-      imageGenInterval: "\u8FDE\u7EED\u751F\u56FE\u7684\u95F4\u9694\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9632\u6B62\u8BF7\u6C42\u8FC7\u5FEB\uFF0C\u9ED8\u8BA4 100",
+      imageGenInterval: "连续生图的间隔时间（毫秒），新安装默认 2000",
       defaultCharDemand: "\u9ED8\u8BA4\u7684\u89D2\u8272\u9700\u6C42\u63CF\u8FF0\u6587\u672C\uFF0C\u4EC5\u5728\u7528\u6237\u672A\u8F93\u5165\u4EFB\u4F55\u5185\u5BB9\u65F6\u751F\u6548",
       defaultImageDemand: "\u9ED8\u8BA4\u7684\u56FE\u7247\u9700\u6C42\u63CF\u8FF0\u6587\u672C\uFF0C\u4EC5\u5728\u7528\u6237\u672A\u8F93\u5165\u4EFB\u4F55\u5185\u5BB9\u65F6\u751F\u6548",
       defaultVisualPrepDemand: "\u9ED8\u8BA4\u7684\u89C6\u6750\u51C6\u5907\u9700\u6C42\u63CF\u8FF0\u6587\u672C\uFF0C\u4EC5\u5728\u7528\u6237\u672A\u8F93\u5165\u4EFB\u4F55\u5185\u5BB9\u65F6\u751F\u6548",
@@ -83858,7 +83848,7 @@ async function hashKey(key) {
 function getQueueBaseUrl() {
   return extension_settings60[extensionName].cloudQueueUrl || "";
 }
-async function joinQueue(keyHash, userId, taskId) {
+async function joinQueue(keyHash, userId, taskId, signal) {
   const baseUrl = getQueueBaseUrl();
   if (!baseUrl) {
     throw new Error("\u4E91\u7AEF\u961F\u5217\u670D\u52A1\u5730\u5740\u672A\u914D\u7F6E");
@@ -83866,6 +83856,7 @@ async function joinQueue(keyHash, userId, taskId) {
   addLog(`[\u961F\u5217] \u6B63\u5728\u52A0\u5165\u961F\u5217... (taskId: ${taskId.substring(0, 8)}...)`);
   const greeting = (extension_settings60[extensionName].cloudQueueGreeting || "").substring(0, 15);
   const response = await fetch(`${baseUrl}/join-queue`, {
+    signal,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ key_hash: keyHash, user_id: userId, task_id: taskId, greeting: greeting || null })
@@ -83878,12 +83869,12 @@ async function joinQueue(keyHash, userId, taskId) {
   addLog(`[\u961F\u5217] \u5DF2\u52A0\u5165\u961F\u5217\uFF0C\u4F4D\u7F6E: ${result.position + 1}/${result.queue_size || "?"}`);
   return result;
 }
-async function checkMyTurn(keyHash, userId, taskId) {
+async function checkMyTurn(keyHash, userId, taskId, signal) {
   const baseUrl = getQueueBaseUrl();
   if (!baseUrl) {
     throw new Error("\u4E91\u7AEF\u961F\u5217\u670D\u52A1\u5730\u5740\u672A\u914D\u7F6E");
   }
-  const response = await fetch(`${baseUrl}/my-turn?key_hash=${encodeURIComponent(keyHash)}&user_id=${encodeURIComponent(userId)}&task_id=${encodeURIComponent(taskId)}`);
+  const response = await fetch(`${baseUrl}/my-turn?key_hash=${encodeURIComponent(keyHash)}&user_id=${encodeURIComponent(userId)}&task_id=${encodeURIComponent(taskId)}`, { signal });
   if (!response.ok) {
     const error = await response.text();
     throw new Error(`\u68C0\u67E5\u961F\u5217\u72B6\u6001\u5931\u8D25: ${response.status} - ${error}`);
@@ -83896,6 +83887,7 @@ async function completeQueue(keyHash, userId, taskId, lockToken) {
   addLog(`[\u961F\u5217] \u6B63\u5728\u91CA\u653E\u9501...`);
   try {
     const response = await fetch(`${baseUrl}/complete`, {
+      signal: AbortSignal.timeout(10000),
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key_hash: keyHash, user_id: userId, task_id: taskId, lock_token: lockToken })
@@ -83916,6 +83908,7 @@ async function leaveQueue(keyHash, userId, taskId, lockToken = null) {
   addLog(`[\u961F\u5217] \u6B63\u5728\u9000\u51FA\u961F\u5217...`);
   try {
     const response = await fetch(`${baseUrl}/leave-queue`, {
+      signal: AbortSignal.timeout(10000),
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key_hash: keyHash, user_id: userId, task_id: taskId, lock_token: lockToken })
@@ -83932,9 +83925,9 @@ async function leaveQueue(keyHash, userId, taskId, lockToken = null) {
 }
 async function waitForTurn(keyHash, userId, taskId, taskQueue2, options = {}) {
   const queueTimeoutMs = Number(options.timeoutMs) || Number(extension_settings60[extensionName]?.cloudQueueTimeout) * 1e3 || 18e4;
-  const signal = options.signal || null;
+  const signal = options.signal || new AbortController().signal;
   const queueStartTime = Date.now();
-  const joinResult = await joinQueue(keyHash, userId, taskId);
+  const joinResult = await joinQueue(keyHash, userId, taskId, signal);
   if (joinResult.position === 0 && joinResult.lock_token) {
     addLog(`[\u961F\u5217] \u76F4\u63A5\u83B7\u5F97\u9501\uFF0C\u65E0\u9700\u7B49\u5F85`);
     toastr.success("\u83B7\u5F97\u9501\uFF0C\u5F00\u59CB\u751F\u6210", "\u961F\u5217");
@@ -83948,12 +83941,10 @@ async function waitForTurn(keyHash, userId, taskId, taskQueue2, options = {}) {
   while (true) {
     if (signal && signal.aborted) {
       addLog(`[\u961F\u5217] \u68C0\u6D4B\u5230\u4EFB\u52A1\u4E2D\u6B62\u4FE1\u53F7\uFF0C\u9000\u51FA\u961F\u5217`);
-      await leaveQueue(keyHash, userId, taskId, null);
       throw signal.reason || new Error("\u4EFB\u52A1\u5DF2\u53D6\u6D88");
     }
     if (taskQueue2 && !taskQueue2.isTaskInQueue(taskId)) {
       addLog(`[\u961F\u5217] \u4EFB\u52A1\u5DF2\u88AB\u53D6\u6D88\uFF0C\u9000\u51FA\u961F\u5217`);
-      await leaveQueue(keyHash, userId, taskId, null);
       throw new Error("\u4EFB\u52A1\u5DF2\u53D6\u6D88");
     }
     const elapsed = Date.now() - queueStartTime;
@@ -83961,12 +83952,11 @@ async function waitForTurn(keyHash, userId, taskId, taskQueue2, options = {}) {
       const timeoutSec = Math.round(queueTimeoutMs / 1e3);
       addLog(`[\u961F\u5217] \u274C \u4E91\u7AEF\u6392\u961F\u7B49\u5F85\u8D85\u65F6\uFF08\u5DF2\u7B49\u5F85 ${Math.round(elapsed / 1e3)} \u79D2 / \u4E0A\u9650 ${timeoutSec} \u79D2\uFF09\uFF0C\u81EA\u52A8\u9000\u51FA\u961F\u5217`);
       toastr.error(`\u4E91\u7AEF\u6392\u961F\u8D85\u65F6\uFF08\u7B49\u5F85\u8D85\u8FC7 ${timeoutSec} \u79D2\uFF09\uFF0C\u5DF2\u81EA\u52A8\u9000\u51FA`, "\u961F\u5217\u8D85\u65F6");
-      await leaveQueue(keyHash, userId, taskId, null);
       throw new Error(`\u4E91\u7AEF\u6392\u961F\u7B49\u5F85\u8D85\u65F6\uFF08\u5DF2\u8D85\u8FC7 ${timeoutSec} \u79D2\uFF0C\u524D\u65B9\u7B49\u5F85\u4EBA\u6570\u8FC7\u591A\uFF09`);
     }
-    await sleep2(POLL_INTERVAL);
+    await delayWithSignal(POLL_INTERVAL, signal);
     try {
-      const status = await checkMyTurn(keyHash, userId, taskId);
+      const status = await checkMyTurn(keyHash, userId, taskId, signal);
       retryCount = 0;
       if (status.is_my_turn && status.lock_token) {
         const waitSec = Math.round((Date.now() - queueStartTime) / 1e3);
@@ -83987,21 +83977,18 @@ async function waitForTurn(keyHash, userId, taskId, taskQueue2, options = {}) {
       }
       addLog(logMsg);
     } catch (error) {
+      if (signal?.aborted) throw signal.reason;
       if (error.message?.includes("\u8D85\u65F6") || error.message?.includes("\u5DF2\u53D6\u6D88")) {
         throw error;
       }
       retryCount++;
       addLog(`[\u961F\u5217] \u8F6E\u8BE2\u5931\u8D25 (${retryCount}/${MAX_POLL_RETRIES}): ${error.message}`);
       if (retryCount >= MAX_POLL_RETRIES) {
-        toastr.error(`\u961F\u5217\u670D\u52A1\u4E0D\u53EF\u7528: ${error.message}`, "\u961F\u5217");
-        await leaveQueue(keyHash, userId, taskId, null);
+        toastr.error(`队列服务不可用: ${error.message}`, "队列");
         throw new Error(`\u961F\u5217\u670D\u52A1\u4E0D\u53EF\u7528: ${error.message}`);
       }
     }
   }
-}
-function sleep2(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // utils/novelai.js
@@ -88954,145 +88941,62 @@ function getNovelAICandidateUrls(endpointPath = "/ai/generate-image", { novelais
     rawOtherSite: otherSite
   };
 }
-async function postNovelAIWithFallback({
-  candidates,
-  rawOtherSite = "",
-  endpointPath = "/ai/generate-image",
-  headers,
-  body,
-  signal,
-  preciseReferenceUpload,
-  logPrefix = "[NovelAI]"
-}) {
-  let lastError = null;
-  let lastResponse = null;
-  let lastErrorText = "";
-  for (let i = 0; i < candidates.length; i++) {
-    const currentUrl = candidates[i];
-    const isLast = i === candidates.length - 1;
-    const nextUrl = !isLast ? candidates[i + 1] : null;
-    addLog(`${logPrefix} \u5C1D\u8BD5\u8BF7\u6C42\u7AEF\u70B9: ${currentUrl}`);
-    let response = null;
+async function postNovelAIWithFallback(options) {
+  const { logPrefix = "[NovelAI]", preciseReferenceUpload } = options;
+  const { response: lastResponse, url } = await submitNovelAI({
+    ...options, log: message => addLog(logPrefix + " " + message)
+  });
+  if (lastResponse.ok) {
+    lastResponse._verifiedCandidateUrl = url;
+    return lastResponse;
+  }
+  const lastErrorText = await lastResponse.text().catch(() => "");
+  if (preciseReferenceUpload) {
+    const status = lastResponse.status;
+    let detail = lastErrorText.trim();
     try {
-      response = await fetch(currentUrl, {
-        method: "POST",
-        headers,
-        body,
-        signal
-      });
-      if (preciseReferenceUpload?.toJson && response.status === 415) {
-        await response.body?.cancel().catch(() => {});
-        addLog(`${logPrefix} 接口拒绝 multipart（HTTP 415），改用 JSON 发送同一组参考图。`);
-        response = await fetch(currentUrl, {
-          method: "POST",
-          headers: { ...headers, "Content-Type": "application/json" },
-          body: await preciseReferenceUpload.toJson(),
-          signal
-        });
-      }
-    } catch (networkError) {
-      if (signal && signal.aborted) {
-        throw networkError;
-      }
-      if (preciseReferenceUpload) {
-        // A dropped connection can occur after the API has accepted the paid generation.
-        throw new Error(`V5 精准参考请求未收到浏览器可读取的 HTTP 响应（${preciseReferenceUpload.summary}）。${networkError.message}`, { cause: networkError });
-      }
-      if (isLast) {
-        addLog(`${logPrefix} \u7F51\u7EDC\u9519\u8BEF: ${networkError.message}\u3002\u5C06\u57281\u79D2\u540E\u91CD\u8BD5...`);
-        await sleep(1e3);
-        try {
-          response = await fetch(currentUrl, {
-            method: "POST",
-            headers,
-            body,
-            signal
-          });
-        } catch (retryError) {
-          lastError = retryError;
-          continue;
-        }
-      } else {
-        addLog(`${logPrefix} \u7AEF\u70B9\u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25 (${networkError.message})\uFF0C\u56DE\u9000\u5C1D\u8BD5\u5019\u9009\u7AEF\u70B9: ${nextUrl}`);
-        lastError = networkError;
-        continue;
-      }
+      const errorJson = JSON.parse(detail);
+      detail = errorJson?.message || errorJson?.error?.message || errorJson?.error || errorJson?.detail;
+    } catch (_) {
     }
-    if (response && response.ok) {
-      const contentType = (response.headers.get("content-type") || "").toLowerCase();
-      if (contentType.includes("text/html") && !isLast) {
-        addLog(`${logPrefix} \u7AEF\u70B9 ${currentUrl} \u8FD4\u56DE\u4E86 HTML (HTTP 200)\uFF0C\u7591\u4F3C\u672A\u5339\u914D\u7684\u8DEF\u7531\u9875\u9762\uFF0C\u56DE\u9000\u5C1D\u8BD5\u5019\u9009\u7AEF\u70B9: ${nextUrl}`);
-        continue;
-      }
-      response._verifiedCandidateUrl = currentUrl;
-      return response;
+    if (typeof detail !== "string" || detail.length > 500 || detail.startsWith("<") || detail.includes(";base64,")) {
+      detail = "";
     }
-    if (response) {
-      lastResponse = response;
+    if (status === 413) {
+      detail = "接口拒绝了过大的请求。请减少同组启用的参考图，或检查反向代理的上传限制。";
+    }
+    throw new Error(`V5 精准参考生图失败（HTTP ${status}，${preciseReferenceUpload.summary}）${detail ? `。${detail}` : ""}`);
+  }
+  let userFriendlyError = `\u8BF7\u6C42\u5931\u8D25, \u72B6\u6001\u7801: ${lastResponse.status}, \u9519\u8BEF\u4FE1\u606F: ${lastErrorText}`;
+  switch (lastResponse.status) {
+    case 400:
       try {
-        lastErrorText = await response.text();
+        const errorJson = JSON.parse(lastErrorText);
+        if (errorJson.message) {
+          userFriendlyError = `\u8BF7\u6C42\u9A8C\u8BC1\u5931\u8D25: ${errorJson.message}`;
+          addLog(`${logPrefix} [API \u9519\u8BEF] 400 \u9A8C\u8BC1\u9519\u8BEF: ${errorJson.message}`);
+        }
       } catch (e) {
-        lastErrorText = "";
-      }
-      if (!isLast && (!preciseReferenceUpload || response.status === 404 || response.status === 405)) {
-        addLog(`${logPrefix} \u7AEF\u70B9 ${currentUrl} \u8FD4\u56DE HTTP ${response.status}\uFF0C\u56DE\u9000\u5C1D\u8BD5\u5019\u9009\u7AEF\u70B9: ${nextUrl}`);
-        continue;
+        userFriendlyError = `\u8BF7\u6C42\u9A8C\u8BC1\u5931\u8D25: ${lastErrorText}`;
+        addLog(`${logPrefix} [API \u9519\u8BEF] 400 \u9A8C\u8BC1\u9519\u8BEF: ${lastErrorText}`);
       }
       break;
-    }
+    case 401:
+      userFriendlyError = "API Key \u9519\u8BEF\u6216\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5 API Key\u3002";
+      addLog(`${logPrefix} [API \u9519\u8BEF] 401 \u8BA4\u8BC1\u5931\u8D25`);
+      break;
+    case 402:
+      userFriendlyError = "\u9700\u8981\u6709\u6548\u8BA2\u9605\u624D\u80FD\u8BBF\u95EE\u6B64\u7AEF\u70B9\u3002";
+      addLog(`${logPrefix} [API \u9519\u8BEF] 402 \u9700\u8981\u8BA2\u9605`);
+      break;
+    case 405:
+      userFriendlyError = `\u7AEF\u70B9\u4E0D\u652F\u6301 POST \u8BF7\u6C42 (405 Method Not Allowed): ${lastErrorText || "\u8BF7\u68C0\u67E5\u662F\u5426\u4E3A\u5355 Endpoint \u6216\u8DEF\u5F84\u914D\u7F6E"}`;
+      addLog(`${logPrefix} [API \u9519\u8BEF] 405 Method Not Allowed`);
+      break;
+    default:
+      addLog(`${logPrefix} [API \u9519\u8BEF] ${lastResponse.status}: ${lastErrorText}`);
   }
-  if (lastResponse) {
-    if (preciseReferenceUpload) {
-      const status = lastResponse.status;
-      let detail = lastErrorText.trim();
-      try {
-        const errorJson = JSON.parse(detail);
-        detail = errorJson?.message || errorJson?.error?.message || errorJson?.error || errorJson?.detail;
-      } catch (_) {
-      }
-      if (typeof detail !== "string" || detail.length > 500 || detail.startsWith("<") || detail.includes(";base64,")) {
-        detail = "";
-      }
-      if (status === 413) {
-        detail = "接口拒绝了过大的请求。请减少同组启用的参考图，或检查反向代理的上传限制。";
-      }
-      throw new Error(`V5 精准参考生图失败（HTTP ${status}，${preciseReferenceUpload.summary}）${detail ? `。${detail}` : ""}`);
-    }
-    let userFriendlyError = `\u8BF7\u6C42\u5931\u8D25, \u72B6\u6001\u7801: ${lastResponse.status}, \u9519\u8BEF\u4FE1\u606F: ${lastErrorText}`;
-    switch (lastResponse.status) {
-      case 400:
-        try {
-          const errorJson = JSON.parse(lastErrorText);
-          if (errorJson.message) {
-            userFriendlyError = `\u8BF7\u6C42\u9A8C\u8BC1\u5931\u8D25: ${errorJson.message}`;
-            addLog(`${logPrefix} [API \u9519\u8BEF] 400 \u9A8C\u8BC1\u9519\u8BEF: ${errorJson.message}`);
-          }
-        } catch (e) {
-          userFriendlyError = `\u8BF7\u6C42\u9A8C\u8BC1\u5931\u8D25: ${lastErrorText}`;
-          addLog(`${logPrefix} [API \u9519\u8BEF] 400 \u9A8C\u8BC1\u9519\u8BEF: ${lastErrorText}`);
-        }
-        break;
-      case 401:
-        userFriendlyError = "API Key \u9519\u8BEF\u6216\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5 API Key\u3002";
-        addLog(`${logPrefix} [API \u9519\u8BEF] 401 \u8BA4\u8BC1\u5931\u8D25`);
-        break;
-      case 402:
-        userFriendlyError = "\u9700\u8981\u6709\u6548\u8BA2\u9605\u624D\u80FD\u8BBF\u95EE\u6B64\u7AEF\u70B9\u3002";
-        addLog(`${logPrefix} [API \u9519\u8BEF] 402 \u9700\u8981\u8BA2\u9605`);
-        break;
-      case 405:
-        userFriendlyError = `\u7AEF\u70B9\u4E0D\u652F\u6301 POST \u8BF7\u6C42 (405 Method Not Allowed): ${lastErrorText || "\u8BF7\u68C0\u67E5\u662F\u5426\u4E3A\u5355 Endpoint \u6216\u8DEF\u5F84\u914D\u7F6E"}`;
-        addLog(`${logPrefix} [API \u9519\u8BEF] 405 Method Not Allowed`);
-        break;
-      default:
-        addLog(`${logPrefix} [API \u9519\u8BEF] ${lastResponse.status}: ${lastErrorText}`);
-    }
-    throw new Error(userFriendlyError);
-  }
-  if (lastError) {
-    throw lastError;
-  }
-  throw new Error(`${logPrefix} \u672A\u80FD\u83B7\u5F97\u6709\u6548\u54CD\u5E94`);
+  throw new Error(userFriendlyError);
 }
 function buildPreciseReferenceUpload(payload, authorization, transport) {
   const references = payload.parameters.director_reference_images_cached;
@@ -89138,7 +89042,73 @@ function buildPreciseReferenceUpload(payload, authorization, transport) {
   };
 }
 var activeAbortControllers = /* @__PURE__ */ new Map();
-var currentCloudQueueInfo = null;
+const novelaiGuard = createNovelAIGuard({
+  interval: () => extension_settings65[extensionName]?.imageGenInterval,
+  onChange: renderNovelAIGuard,
+  onPause(reason) {
+    const msg = guardPauseReason(reason) +
+      "，已暂停 NovelAI。请在「日志 → 任务管理」检查队列并手动恢复。";
+    addLog("[NovelAI] " + msg);
+    toastr.warning(msg);
+  }
+});
+
+// Keep the FIFO lock through cancellation and cloud cleanup. Waiting for a
+// previous job, another tab or manual recovery never uses the upload timeout.
+async function runNovelAITask(task, generate) {
+  const taskId = taskQueue.addTask({ ...task, type: TaskType.NOVELAI });
+  const controller = new AbortController();
+  const { signal } = controller;
+  activeAbortControllers.set(taskId, controller);
+  let timeoutId, cloud;
+  function resetTimeout() {
+    clearTimeout(timeoutId);
+    timeoutId = setTimeout(() => controller.abort(new Error("NovelAI 请求超时")), NOVELAI_TIMEOUT_SECONDS * 1000);
+  }
+  async function beforeUpload(token) {
+    signal.throwIfAborted();
+    if (!taskQueue.isTaskInQueue(taskId)) throw new DOMException("任务已取消", "AbortError");
+    if (isSettingTrue3(extension_settings65[extensionName].enableCloudQueue)) {
+      const keyHash = await hashKey(token);
+      signal.throwIfAborted();
+      const userId = getUserId();
+      cloud = { keyHash, userId };
+      addLog("[云端队列] 开始等待...");
+      const result = await waitForTurn(keyHash, userId, taskId, taskQueue, { signal });
+      cloud.lockToken = result.lockToken;
+      await delayWithSignal(1000, signal);
+    }
+    signal.throwIfAborted();
+    resetTimeout();
+  }
+  try {
+    await acquireSerialLock(taskId, signal);
+    const result = await novelaiGuard.run(signal, async post => {
+      if (!taskQueue.isTaskInQueue(taskId)) throw new DOMException("任务已取消", "AbortError");
+      taskQueue.updateStatus(taskId, TaskStatus.RUNNING);
+      resetTimeout();
+      return generate({ signal, post, beforeUpload });
+    });
+    if (taskQueue.isTaskInQueue(taskId)) taskQueue.completeTask(taskId, true);
+    return result;
+  } catch (error) {
+    if (taskQueue.isTaskInQueue(taskId)) taskQueue.completeTask(taskId, false);
+    throw signal.aborted ? signal.reason : error;
+  } finally {
+    clearTimeout(timeoutId);
+    try {
+      if (cloud) {
+        const release = signal.aborted || !cloud.lockToken ? leaveQueue : completeQueue;
+        await release(cloud.keyHash, cloud.userId, taskId, cloud.lockToken ?? null);
+      }
+    } catch (err) {
+      console.warn("[NovelAI] 释放云端锁异常", err);
+    } finally {
+      activeAbortControllers.delete(taskId);
+      releaseSerialLock(taskId);
+    }
+  }
+}
 function cleanNovelAIPayload(payload, modelVersion) {
   const isNAI3 = modelVersion === "nai-diffusion-3";
   const isNAI4or45 = modelVersion.includes("nai-diffusion-4");
@@ -89822,31 +89792,13 @@ function uint8ArrayToBase642(uint8Array) {
   }
   return btoa(binary);
 }
-async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheight, change, extraNegativePrompt }) {
+async function generateNovelAIImage(options) {
   clearLog();
-  const taskId = taskQueue.addTask({
-    name: (link || "").substring(0, 30) + (link && link.length > 30 ? "..." : ""),
-    type: TaskType.NOVELAI,
-    prompt: link
-  });
-  const abortController = new AbortController();
-  activeAbortControllers.set(taskId, abortController);
-  let timeoutId = null;
-  const resetGenerationTimeout = (sec = NOVELAI_TIMEOUT_SECONDS) => {
-    if (timeoutId) clearTimeout(timeoutId);
-    timeoutId = setTimeout(() => {
-      try {
-        abortController.abort(new Error(`NovelAI \u8BF7\u6C42\u8D85\u65F6\uFF08${sec}\u79D2\u65E0\u54CD\u5E94\uFF09`));
-      } catch (_) {
-      }
-    }, sec * 1e3);
-  };
-  let lockAcquired = false;
-  let isTaskAborted = false;
-  await acquireSerialLock(taskId, abortController.signal);
-  lockAcquired = true;
-  taskQueue.updateStatus(taskId, TaskStatus.RUNNING);
-  resetGenerationTimeout(NOVELAI_TIMEOUT_SECONDS);
+  const link = options.prompt || "";
+  return runNovelAITask({ name: link.length > 30 ? link.slice(0, 30) + "..." : link, prompt: link },
+    ctx => generateNovelAIImageLocked(options, ctx));
+}
+async function generateNovelAIImageLocked({ prompt: link, width: Xwidth, height: Xheight, change, extraNegativePrompt }, { signal, post, beforeUpload }) {
   const startTime = Date.now();
   if (!isPluginToastDisabled()) {
     toastr.info("\u{1F3A8} \u5DF2\u53D1\u8D77 NovelAI \u751F\u56FE\u8BF7\u6C42...");
@@ -89881,11 +89833,9 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
   link = await stripChineseAnnotations(link);
   change = await stripChineseAnnotations(change);
   console.log("\u6B63\u5728\u5904\u7406\u4E2D\u6587\u6CE8\u91CA\u5B8C\u6210...", link);
-  if (extension_settings65[extensionName].novelaiApi == "000000") {
+  if (!extension_settings65[extensionName].novelaiApi?.trim() || extension_settings65[extensionName].novelaiApi == "000000") {
     addLog("\u8BF7\u586B\u5199 NovelAI API Key");
     toastr.error("\u8BF7\u586B\u5199 NovelAI API Key");
-    taskQueue.completeTask(taskId, false);
-    currentTaskId = null;
     throw new Error("\u8BF7\u586B\u5199 NovelAI API Key");
   }
   let promptForGeneration = change && change.trim() !== "" ? change : link;
@@ -89951,8 +89901,6 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
   }
   if (!_nai_trigger_res.basePresetFound) {
     toastr.error("\u672A\u80FD\u627E\u5230\u6240\u9009\u7684\u56FA\u5B9A\u63D0\u793A\u8BCD\u9884\u8BBE\u3002\u8BF7\u524D\u5F80\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u65B0\u5EFA\u6216\u9009\u62E9\u4E00\u4E2A\u56FA\u5B9A\u63D0\u793A\u8BCD\u3002", "NovelAI \u751F\u56FE\u9519\u8BEF");
-    taskQueue.completeTask(taskId, false);
-    currentTaskId = null;
     throw new Error("\u56FA\u5B9A\u63D0\u793A\u8BCD\u9884\u8BBE\u672A\u914D\u7F6E");
   }
   const _nai_yushe_id = _nai_trigger_res.effectivePresetLabel;
@@ -90324,8 +90272,6 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
   } catch (validationError) {
     addLog(`[\u9A8C\u8BC1\u5931\u8D25] ${validationError.message}`);
     toastr.error(`Payload \u9A8C\u8BC1\u5931\u8D25: ${validationError.message}`, "NovelAI \u751F\u6210\u9519\u8BEF");
-    taskQueue.completeTask(taskId, false);
-    currentTaskId = null;
     throw validationError;
   }
   const payload = preset_data;
@@ -90358,37 +90304,15 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
   }
   if (!isOfficialSite) {
     if (!isBrowserClient) {
-      taskQueue.completeTask(taskId, false);
       throw new Error("\u9152\u9986\u7AEF\u4E0D\u652F\u6301\u81EA\u5B9A\u4E49\u7AD9\u70B9\uFF01");
     }
     if (!normalizeNovelAIOtherSiteUrl(novelaiOtherSite)) {
-      taskQueue.completeTask(taskId, false);
       throw new Error("\u5DF2\u9009\u62E9\u7B2C\u4E09\u65B9\u7AD9\u70B9\uFF0C\u4F46\u672A\u586B\u5199 novelaiOtherSite \u5730\u5740");
     }
   }
   try {
     let re = "";
-    if (!taskQueue.isTaskInQueue(taskId)) {
-      addLog("\u6B63\u5F0F\u8BF7\u6C42\u524D\u68C0\u6D4B\u5230\u4EFB\u52A1\u5DF2\u88AB\u53D6\u6D88\u3002");
-      throw new Error("\u4EFB\u52A1\u5DF2\u53D6\u6D88");
-    }
-    if (isSettingTrue3(extension_settings65[extensionName].enableCloudQueue)) {
-      const keyHash = await hashKey(access_token);
-      const userId = getUserId();
-      try {
-        addLog("[\u4E91\u7AEF\u961F\u5217] \u5F00\u59CB\u7B49\u5F85...");
-        const result = await waitForTurn(keyHash, userId, taskId, taskQueue, {
-          signal: abortController.signal
-        });
-        currentCloudQueueInfo = { keyHash, userId, taskId, lockToken: result.lockToken };
-        addLog("[\u4E91\u7AEF\u961F\u5217] \u5DF2\u83B7\u5F97\u9501\uFF0C\u7B49\u5F851\u79D2\u540E\u5F00\u59CB\u751F\u6210");
-        await sleep(1e3);
-      } catch (error) {
-        currentCloudQueueInfo = null;
-        throw error;
-      }
-    }
-    resetGenerationTimeout(NOVELAI_TIMEOUT_SECONDS);
+    await beforeUpload(access_token);
     if (!isBrowserClient) {
       const read = await fetch("/api/secrets/read", {
         method: "POST",
@@ -90396,6 +90320,7 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
         body: JSON.stringify({})
       });
       if (read.ok) {
+        signal.throwIfAborted();
         if (extension_settings65[extensionName].novelaiApi_id != "") {
           await fetch("/api/secrets/delete", {
             method: "POST",
@@ -90440,7 +90365,7 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
         }
       }
       addLog(`\u6700\u7EC8\u751F\u56FE\u53C2\u6570 (payload): ${JSON.stringify(tavernAIPayload, null, 2)}`);
-      const result = await fetch("/api/novelai/generate-image", { method: "POST", headers: getRequestHeaders(window.token), body: JSON.stringify(tavernAIPayload), signal: abortController.signal });
+      const result = await post("/api/novelai/generate-image", { method: "POST", headers: getRequestHeaders(window.token), body: JSON.stringify(tavernAIPayload), signal });
       if (!result.ok) {
         const text = await result.text();
         throw new Error(`\u751F\u6210\u56FE\u7247\u5931\u8D25\uFF0C\u8BE6\u60C5\u67E5\u770B\u9152\u9986\u63A7\u5236\u53F0: ${text}`);
@@ -90465,16 +90390,14 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
       const response = await postNovelAIWithFallback({
         ...request,
         candidates,
-        rawOtherSite,
-        endpointPath: "/ai/generate-image",
-        signal: abortController.signal,
+        post, signal,
         logPrefix: "[NovelAI]"
       });
       let resultBytes;
       try {
         resultBytes = await response.arrayBuffer();
       } catch (error) {
-        if (request.preciseReferenceUpload && !abortController.signal.aborted) {
+        if (request.preciseReferenceUpload && !signal.aborted) {
           throw new Error(`V5 精准参考成图响应中断（HTTP ${response.status}，${request.preciseReferenceUpload.summary}）。${error.message}`, { cause: error });
         }
         throw error;
@@ -90497,7 +90420,6 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
     let imageUrl = "data:image/png;base64," + re;
     const duration = ((Date.now() - startTime) / 1e3).toFixed(1);
     addLog(`\u56FE\u50CF\u5DF2\u6210\u529F\u83B7\u53D6\u5E76\u683C\u5F0F\u5316\u4E3A data URL (\u8017\u65F6 ${duration} \u79D2)\u3002`);
-    taskQueue.completeTask(taskId, true);
     if (!isPluginToastDisabled()) {
       toastr.success(`\u2705 NovelAI \u751F\u56FE\u5B8C\u6210\uFF0C\u8017\u65F6 ${duration} \u79D2`);
     }
@@ -90510,37 +90432,11 @@ async function generateNovelAIImage({ prompt: link, width: Xwidth, height: Xheig
       const otherSite = normalizeNovelAIOtherSiteUrl(novelaiOtherSite);
       evictNovelAIUrlCache(otherSite, "/ai/generate-image");
     }
-    isTaskAborted = error.name === "AbortError" || error.message === "\u4EFB\u52A1\u5DF2\u53D6\u6D88" || abortController.signal.aborted || error.message?.includes("\u8D85\u65F6");
-    if (isTaskAborted) {
-      addLog(`[NovelAI] \u4EFB\u52A1\u5DF2\u88AB\u7528\u6237\u53D6\u6D88\u6216\u8D85\u65F6: ${error.message}`);
-    } else {
-      taskQueue.completeTask(taskId, false);
-    }
     throw error;
-  } finally {
-    clearTimeout(timeoutId);
-    activeAbortControllers.delete(taskId);
-    if (currentCloudQueueInfo) {
-      try {
-        if (isTaskAborted) {
-          await leaveQueue(currentCloudQueueInfo.keyHash, currentCloudQueueInfo.userId, currentCloudQueueInfo.taskId, currentCloudQueueInfo.lockToken);
-        } else {
-          await completeQueue(currentCloudQueueInfo.keyHash, currentCloudQueueInfo.userId, currentCloudQueueInfo.taskId, currentCloudQueueInfo.lockToken);
-        }
-      } catch (qErr) {
-        console.warn("[NovelAI] \u91CA\u653E\u4E91\u7AEF\u9501\u5F02\u5E38:", qErr);
-      }
-      currentCloudQueueInfo = null;
-    }
-    if (lockAcquired) {
-      const interval = Math.max(0, parseInt(extension_settings65[extensionName]?.imageGenInterval, 10) || 0);
-      releaseSerialLock(taskId, interval);
-    }
   }
 }
 async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xheight, change }) {
   clearLog();
-  let _inpaint_gen_params = null;
   const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]*$)/i;
   if (typeof link === "string") {
     const match = link.match(sizeRegex);
@@ -90578,39 +90474,26 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
     addLog(`[NovelAI Inpaint] \u9519\u8BEF: ${error}`);
     throw new Error(error);
   }
-  const taskId = taskQueue.addTask({
-    name: "\u5C40\u90E8\u91CD\u7ED8: " + (window.novelaiInpaintPrompt || "").substring(0, 20) + "...",
-    type: TaskType.NOVELAI,
-    prompt: window.novelaiInpaintPrompt
-  });
-  const abortController = new AbortController();
-  activeAbortControllers.set(taskId, abortController);
-  let timeoutId = null;
-  const resetInpaintTimeout = (sec = NOVELAI_TIMEOUT_SECONDS) => {
-    if (timeoutId) clearTimeout(timeoutId);
-    timeoutId = setTimeout(() => {
-      try {
-        abortController.abort(new Error(`NovelAI \u5C40\u90E8\u91CD\u7ED8\u8BF7\u6C42\u8D85\u65F6\uFF08${sec}\u79D2\u65E0\u54CD\u5E94\uFF09`));
-      } catch (_) {
-      }
-    }, sec * 1e3);
-  };
-  let lockAcquired = false;
-  let isTaskAborted = false;
-  await acquireSerialLock(taskId, abortController.signal);
-  lockAcquired = true;
-  taskQueue.updateStatus(taskId, TaskStatus.RUNNING);
-  resetInpaintTimeout(NOVELAI_TIMEOUT_SECONDS);
+  const input = {};
+  for (const suffix of ["Image", "Mask", "Prompt", "NegativePrompt", "Strength", "Width", "Height"]) {
+    const key = "novelaiInpaint" + suffix;
+    input[suffix] = window[key];
+    delete window[key];
+  }
+  return runNovelAITask({ name: "局部重绘: " + input.Prompt.slice(0, 20), prompt: input.Prompt },
+    ctx => generateNovelAIInpaintLocked(input, Xwidth, Xheight, change, ctx));
+}
+async function generateNovelAIInpaintLocked(input, Xwidth, Xheight, change, { signal, post, beforeUpload }) {
   const inpaintStartTime = Date.now();
   if (!isPluginToastDisabled()) {
     toastr.info("\u{1F3A8} \u5DF2\u53D1\u8D77 NovelAI \u5C40\u90E8\u91CD\u7ED8\u8BF7\u6C42...");
   }
   try {
-    const imageBase64 = window.novelaiInpaintImage.split(",")[1];
-    const maskBase64 = window.novelaiInpaintMask.split(",")[1];
-    const inpaintPrompt = window.novelaiInpaintPrompt;
-    const negativePrompt = window.novelaiInpaintNegativePrompt || "blurry, lowres, bad quality";
-    const strength = window.novelaiInpaintStrength || 0.54;
+    const imageBase64 = input.Image.split(",")[1];
+    const maskBase64 = input.Mask.split(",")[1];
+    const inpaintPrompt = input.Prompt;
+    const negativePrompt = input.NegativePrompt || "blurry, lowres, bad quality";
+    const strength = input.Strength || 0.54;
     addLog(`[NovelAI Inpaint] \u63D0\u793A\u8BCD: ${inpaintPrompt}`);
     addLog(`[NovelAI Inpaint] \u8D1F\u9762\u63D0\u793A\u8BCD: ${negativePrompt}`);
     addLog(`[NovelAI Inpaint] \u5F3A\u5EA6: ${strength}`);
@@ -90618,8 +90501,8 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
     if (!access_token || access_token === "000000") {
       throw new Error("\u8BF7\u586B\u5199 NovelAI API Key");
     }
-    const imgWidth = Number(window.novelaiInpaintWidth) || Number(Xwidth) || Number(extension_settings65[extensionName].novelai_width) || 1024;
-    const imgHeight = Number(window.novelaiInpaintHeight) || Number(Xheight) || Number(extension_settings65[extensionName].novelai_height) || 1024;
+    const imgWidth = Number(input.Width) || Number(Xwidth) || Number(extension_settings65[extensionName].novelai_width) || 1024;
+    const imgHeight = Number(input.Height) || Number(Xheight) || Number(extension_settings65[extensionName].novelai_height) || 1024;
     addLog(`[NovelAI Inpaint] \u56FE\u50CF\u5C3A\u5BF8: ${imgWidth}x${imgHeight}`);
     const seed = extension_settings65[extensionName].novelai_seed === "0" || extension_settings65[extensionName].novelai_seed === "" || extension_settings65[extensionName].novelai_seed === "-1" ? generateRandomSeed() : Number(extension_settings65[extensionName].novelai_seed);
     const baseMode = extension_settings65[extensionName].novelaimode || "";
@@ -90705,7 +90588,7 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
       }
     }
     addLog(`[NovelAI Inpaint] \u8BF7\u6C42\u53C2\u6570\u5DF2\u6784\u5EFA\u5B8C\u6210`);
-    _inpaint_gen_params = buildGenParams("NovelAI \u5C40\u90E8\u91CD\u7ED8", {
+    const _inpaint_gen_params = buildGenParams("NovelAI \u5C40\u90E8\u91CD\u7ED8", {
       model: payload.model,
       promptReplaceId: extension_settings65[extensionName].prompt_replace_id,
       resolvedPrompt: inpaintPrompt,
@@ -90718,27 +90601,7 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
       scheduler: payload.parameters.noise_schedule,
       cfgScale: payload.parameters.scale
     });
-    if (!taskQueue.isTaskInQueue(taskId)) {
-      addLog("[NovelAI Inpaint] \u6B63\u5F0F\u5F00\u59CB\u524D\u4EFB\u52A1\u5DF2\u88AB\u53D6\u6D88");
-      throw new Error("\u4EFB\u52A1\u5DF2\u53D6\u6D88");
-    }
-    if (isSettingTrue3(extension_settings65[extensionName].enableCloudQueue)) {
-      const keyHash = await hashKey(access_token);
-      const userId = getUserId();
-      try {
-        addLog("[NovelAI Inpaint] [\u4E91\u7AEF\u961F\u5217] \u5F00\u59CB\u7B49\u5F85...");
-        const result = await waitForTurn(keyHash, userId, taskId, taskQueue, {
-          signal: abortController.signal
-        });
-        currentCloudQueueInfo = { keyHash, userId, taskId, lockToken: result.lockToken };
-        addLog("[NovelAI Inpaint] [\u4E91\u7AEF\u961F\u5217] \u5DF2\u83B7\u5F97\u9501\uFF0C\u7B49\u5F851\u79D2\u540E\u5F00\u59CB\u751F\u6210");
-        await sleep(1e3);
-      } catch (error) {
-        currentCloudQueueInfo = null;
-        throw error;
-      }
-    }
-    resetInpaintTimeout(NOVELAI_TIMEOUT_SECONDS);
+    await beforeUpload(access_token);
     if (extension_settings65[extensionName].novelaisite != "\u5B98\u7F51" && extension_settings65[extensionName].client == "jiuguan") {
       throw new Error("\u9152\u9986\u7AEF\u4E0D\u652F\u6301\u81EA\u5B9A\u4E49\u7AD9\u70B9\u7684\u5C40\u90E8\u91CD\u7ED8\uFF01");
     }
@@ -90747,11 +90610,10 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
     addLog("[NovelAI Inpaint] \u6B63\u5728\u53D1\u9001\u8BF7\u6C42\u5230 NovelAI API...");
     const response = await postNovelAIWithFallback({
       candidates,
-      rawOtherSite,
-      endpointPath: "/ai/generate-image",
+      post,
       headers: getDirectHeaders3("application/json", Authorization),
       body: JSON.stringify(payload),
-      signal: abortController.signal,
+      signal,
       logPrefix: "[NovelAI Inpaint]"
     });
     addLog("[NovelAI Inpaint] \u6B63\u5728\u89E3\u538B\u8FD4\u56DE\u7684 ZIP \u6587\u4EF6...");
@@ -90774,7 +90636,6 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
     let imageUrl = "data:image/png;base64," + imageBase64Result;
     addLog("[NovelAI Inpaint] \u56FE\u50CF\u5DF2\u6210\u529F\u83B7\u53D6\u5E76\u683C\u5F0F\u5316\u4E3A data URL");
     const inpaintDuration = ((Date.now() - inpaintStartTime) / 1e3).toFixed(1);
-    taskQueue.completeTask(taskId, true);
     if (!isPluginToastDisabled()) {
       toastr.success(`\u2705 NovelAI \u5C40\u90E8\u91CD\u7ED8\u5B8C\u6210\uFF0C\u8017\u65F6 ${inpaintDuration} \u79D2`);
     }
@@ -90788,42 +90649,23 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
       const otherSite = normalizeNovelAIOtherSiteUrl(extension_settings65[extensionName].novelaiOtherSite);
       evictNovelAIUrlCache(otherSite, "/ai/generate-image");
     }
-    isTaskAborted = error.name === "AbortError" || error.message === "\u4EFB\u52A1\u5DF2\u53D6\u6D88" || abortController.signal.aborted || error.message?.includes("\u8D85\u65F6");
-    if (isTaskAborted) {
-      addLog(`[NovelAI Inpaint] \u8BF7\u6C42\u5DF2\u88AB\u7528\u6237\u53D6\u6D88\u6216\u8D85\u65F6: ${error.message}`);
-    } else {
-      taskQueue.completeTask(taskId, false);
-    }
     throw error;
-  } finally {
-    clearTimeout(timeoutId);
-    activeAbortControllers.delete(taskId);
-    if (currentCloudQueueInfo) {
-      try {
-        if (isTaskAborted) {
-          await leaveQueue(currentCloudQueueInfo.keyHash, currentCloudQueueInfo.userId, currentCloudQueueInfo.taskId, currentCloudQueueInfo.lockToken);
-        } else {
-          await completeQueue(currentCloudQueueInfo.keyHash, currentCloudQueueInfo.userId, currentCloudQueueInfo.taskId, currentCloudQueueInfo.lockToken);
-        }
-      } catch (qErr) {
-        console.warn("[NovelAI Inpaint] \u91CA\u653E\u4E91\u7AEF\u9501\u5F02\u5E38:", qErr);
-      }
-      currentCloudQueueInfo = null;
-    }
-    if (lockAcquired) {
-      const interval = Math.max(0, parseInt(extension_settings65[extensionName]?.imageGenInterval, 10) || 0);
-      releaseSerialLock(taskId, interval);
-    }
-    delete window.novelaiInpaintImage;
-    delete window.novelaiInpaintMask;
-    delete window.novelaiInpaintPrompt;
-    delete window.novelaiInpaintNegativePrompt;
-    delete window.novelaiInpaintStrength;
-    delete window.novelaiInpaintWidth;
-    delete window.novelaiInpaintHeight;
   }
 }
+// A remounted button or a stream preview can send the same event twice.
+// One response is broadcast to all listeners for that request ID.
+const pendingNovelAIIds = new Set();
 async function novelaigenerate(requestData) {
+  const id = requestData.id;
+  if (id && pendingNovelAIIds.has(id)) return;
+  if (id) pendingNovelAIIds.add(id);
+  try {
+    await handleNovelAIRequest(requestData);
+  } finally {
+    pendingNovelAIIds.delete(id);
+  }
+}
+async function handleNovelAIRequest(requestData) {
   const { id, prompt: prompt2, width, height, change, negative_prompt: extraNegativePrompt } = requestData;
   addLog(`\u6536\u5230\u751F\u56FE\u8BF7\u6C42 (ID: ${id}) - Prompt: ${prompt2}${change ? ` - Change: ${change}` : ""}${extraNegativePrompt ? ` - NegativePrompt: ${extraNegativePrompt}` : ""}`);
   if (change && change.includes("{\u4FEE\u56FE}")) {
@@ -90997,32 +90839,16 @@ async function novelaigenerate(requestData) {
     }
   }
 }
+function cancelNovelAITasks({ taskId } = {}) {
+  if (taskId) activeAbortControllers.get(taskId)?.abort();
+  else for (const controller of activeAbortControllers.values()) controller.abort();
+}
 function initializeNovelAIListener() {
   eventSource31.on(EventType.GENERATE_IMAGE_REQUEST, novelaigenerate);
-  eventSource31.on("st_chatu8_cancel_novelai_task", ({ taskId } = {}) => {
-    if (taskId) {
-      const controller = activeAbortControllers.get(taskId);
-      if (controller) {
-        addLog(`\u6536\u5230\u53D6\u6D88\u8BF7\u6C42\uFF0C\u6B63\u5728\u4E2D\u65AD NovelAI \u4EFB\u52A1: ${taskId}`);
-        try {
-          controller.abort();
-        } catch (_) {
-        }
-      }
-    } else {
-      if (activeAbortControllers.size > 0) {
-        addLog(`\u6536\u5230\u5168\u5C40\u53D6\u6D88\u8BF7\u6C42\uFF0C\u6B63\u5728\u4E2D\u65AD\u6240\u6709 (${activeAbortControllers.size} \u4E2A) \u6D3B\u8DC3\u7684 NovelAI \u4EFB\u52A1...`);
-        for (const [, ctrl] of activeAbortControllers) {
-          try {
-            ctrl.abort();
-          } catch (_) {
-          }
-        }
-      }
-    }
-  });
   addLog("NovelAI \u751F\u56FE\u4E8B\u4EF6\u76D1\u542C\u5668\u5DF2\u521D\u59CB\u5316\u3002");
 }
+// Keep cancellation available even after switching backends with jobs in flight.
+eventSource31.on("st_chatu8_cancel_novelai_task", cancelNovelAITasks);
 async function replaceWithnovelai() {
   if (isPluginEnabled() && extension_settings65[extensionName].mode == "novelai") {
     if (!window.initializeNovelAIListener) {
@@ -94825,10 +94651,10 @@ function handleCancelTask(taskId) {
   if (task.prompt) {
     stopGenerating(task.prompt);
   }
-  cancelSerialLock(taskId);
+  if (task.type !== TaskType.NOVELAI) cancelSerialLock(taskId);
   const wasRunning = taskQueue.cancelTask(taskId);
   if (task.type === TaskType.AUTO_CLICK) {
-    window.zidongdianji = false;
+    stopAutoClickBatch();
     console.log("[TaskManager] \u5DF2\u505C\u6B62\u81EA\u52A8\u70B9\u51FB\u4EFB\u52A1");
   } else if (task.type === TaskType.LLM) {
     eventSource32.emit("st_chatu8_cancel_llm_task", { taskId });
@@ -94864,6 +94690,10 @@ function handleCancelTask(taskId) {
   toastr.info("\u4EFB\u52A1\u5DF2\u53D6\u6D88");
 }
 function handleCancelAll() {
+  cancelAllEpoch++;
+  stopAutoClickBatch();
+  pregenStopped = true;
+  pregenManager.clear();
   const runningTasks = Array.from(taskQueue.tasks.values()).filter((t) => t.status === TaskStatus.RUNNING);
   taskQueue.cancelAllQueued();
   for (const task of runningTasks) {
@@ -94880,7 +94710,7 @@ function handleCancelAll() {
   }
   clearAllGenerating();
   clearInFlightRequests();
-  resetSerialLock();
+  if (!activeAbortControllers.has(serialLock.activeTaskId)) resetSerialLock();
   try {
     const docs = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => f.contentDocument).filter(Boolean)];
     docs.forEach((doc) => {
@@ -94919,7 +94749,38 @@ function updateStats(tasks) {
     statsEl.style.display = "none";
   }
 }
+function guardPauseReason(reason) {
+  if (reason === "proxy") return "酒馆后端异常，无法确认上游状态";
+  if (reason === "rate") return "收到 HTTP 429 限流";
+  return "连续 3 次生图失败";
+}
+let novelaiGuardTimer;
+function renderNovelAIGuard() {
+  clearTimeout(novelaiGuardTimer);
+  const output = document.getElementById("ch-nai-guard-status");
+  const resume = document.getElementById("ch-nai-guard-resume");
+  if (!output || !resume) return;
+  const { reason, remaining, sent, failed, shared } = novelaiGuard.status();
+  const seconds = Math.ceil(remaining / 1000);
+  const label = reason ? guardPauseReason(reason) + "，已暂停" : seconds ? "冷却中" : "就绪";
+  const notes = [label, `本页已发 ${sent} 次请求，失败 ${failed} 个任务`];
+  if (seconds) notes.push(`剩余 ${seconds} 秒`);
+  if (reason) notes.push("恢复只继续待发任务，不重试失败图片");
+  if (!shared) notes.push("跨标签页保护不可用，请只在一个页面生成");
+  output.textContent = notes.join(" · ");
+  resume.parentElement.hidden = !reason;
+  resume.disabled = seconds > 0;
+  if (seconds) novelaiGuardTimer = setTimeout(renderNovelAIGuard, Math.min(1000, remaining));
+}
+window.addEventListener("storage", event => {
+  if (event.key === GUARD_KEY) renderNovelAIGuard();
+});
 function initTaskManager(settingsModal) {
+  settingsModal.find("#ch-nai-guard-resume").on("click", () => {
+    if (novelaiGuard.resume()) addLog("[NovelAI] 已手动恢复队列");
+    renderNovelAIGuard();
+  });
+  renderNovelAIGuard();
   taskQueue.subscribe((tasks) => {
     renderTaskList(tasks);
     updateStats(tasks);
@@ -94929,6 +94790,7 @@ function initTaskManager(settingsModal) {
   console.log("[TaskManager] \u521D\u59CB\u5316\u5B8C\u6210");
 }
 function updateTaskManagerView() {
+  renderNovelAIGuard();
   const tasks = taskQueue.getAllTasks();
   renderTaskList(tasks);
   updateStats(tasks);
@@ -100128,12 +99990,10 @@ function showVibeGeneratorDialog() {
       if (settings3.novelaisite && settings3.novelaisite !== "\u5B98\u7F51" && settings3.client === "jiuguan") {
         throw new Error("\u9152\u9986\u7AEF\u4E0D\u652F\u6301\u81EA\u5B9A\u4E49\u7AD9\u70B9\u7684 Vibe \u7F16\u7801\uFF01");
       }
-      const { candidates, rawOtherSite } = getNovelAICandidateUrls("/ai/encode-vibe");
+      const { candidates } = getNovelAICandidateUrls("/ai/encode-vibe");
       console.log(`[Vibe] \u7F16\u7801\u8BF7\u6C42\u5019\u9009 URLs:`, candidates);
       const response = await postNovelAIWithFallback({
         candidates,
-        rawOtherSite,
-        endpointPath: "/ai/encode-vibe",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${apiKey}`
@@ -117023,10 +116883,10 @@ var SettingsHelpText = {
     short: "\u8FDE\u7EED\u751F\u56FE\u4E4B\u95F4\u7684\u6700\u5C0F\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9632\u6B62\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41",
     long: `### \u751F\u56FE\u95F4\u9694\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09
 
-\u4E24\u6B21\u751F\u56FE\u8BF7\u6C42\u4E4B\u95F4\u7684**\u6700\u5C0F\u95F4\u9694**\u3002
+NovelAI 每次生成结束后都会冷却，包括队列暂时为空时。新安装默认 2000 毫秒。
 
 - \u8BBE\u4E3A \`0\` \u4E0D\u9650\u5236
-- \u63A8\u8350 \`2000\`\uFF082 \u79D2\uFF09\u4EE5\u907F\u514D\u88AB API \u9650\u6D41
+- 遇到 429 或连续三次失败会暂停，请在「日志 → 任务管理」检查并恢复
 - \u5982\u679C\u6709\u9891\u7387\u9700\u6C42\uFF0C\u8C03\u5927\u6B64\u503C`
   },
   imageAlignment: "\u804A\u5929\u6846\u5185\u56FE\u7247\u7684\u5BF9\u9F50\u65B9\u5F0F\uFF1A\u9760\u5DE6 / \u5C45\u4E2D / \u9760\u53F3",
@@ -119107,6 +118967,8 @@ async function initUI({ check_update: check_update2 }) {
   settingsModal.find("#zidongdianji").on("change", function() {
     const isEnabled = $(this).prop("checked");
     settings2.zidongdianji = isEnabled.toString();
+    if (isEnabled) autoClickStopped = false;
+    else stopAutoClickBatch();
     saveSettingsDebounced73();
     if (isEnabled) {
       let hasPregenTurnedOff = false;
@@ -119130,6 +118992,7 @@ async function initUI({ check_update: check_update2 }) {
   settingsModal.find("#zidongdianji2").on("change", function() {
     const isEnabled = $(this).prop("checked");
     settings2.zidongdianji2 = isEnabled.toString();
+    if (isEnabled) autoClickStopped = false;
     saveSettingsDebounced73();
     if (isEnabled) {
       let hasPregenTurnedOff = false;
@@ -119616,33 +119479,19 @@ function generateStableId3(str) {
 }
 var pregenDispatched = /* @__PURE__ */ new Set();
 var currentSessionEpoch = 0;
-var activeTaskCleanups = /* @__PURE__ */ new Set();
 async function dispatchPregenTask(normPrompt) {
   const taskEpoch = currentSessionEpoch;
-  let cleanup = null;
-  const onTaskFinish = () => {
-    if (cleanup) {
-      cleanup();
-      activeTaskCleanups.delete(cleanup);
-      cleanup = null;
-    }
-    if (taskEpoch !== currentSessionEpoch) {
-      addLog(`[Pregen] \u4EFB\u52A1\u6240\u5C5E\u4F1A\u8BDD\u5DF2\u8FC7\u671F (epoch: ${taskEpoch} vs ${currentSessionEpoch})\uFF0C\u5FFD\u7565\u4EFB\u52A1\u7ED3\u675F\u56DE\u8C03`);
-      return;
-    }
-  };
+  let cleanup;
   try {
     const [imageUrl] = await getItemImg(normPrompt);
     if (taskEpoch !== currentSessionEpoch) return;
     if (imageUrl) {
       registerAutoClickHandled(normPrompt);
       addLog(`[Pregen] \u672C\u5730/\u8FDC\u7AEF\u5DF2\u5B58\u5728\u8BE5\u56FE\u7247\uFF0C\u8DF3\u8FC7\u9884\u751F\u6210: ${normPrompt}`);
-      onTaskFinish();
       return;
     }
     if (isGenerating(normPrompt)) {
       addLog(`[Pregen] \u56FE\u50CF\u6B63\u5728\u751F\u6210\u4E2D\uFF0C\u8DF3\u8FC7\u91CD\u590D\u6D3E\u53D1: ${normPrompt}`);
-      onTaskFinish();
       return;
     }
     const requestId = generateStableId3(normPrompt);
@@ -119656,7 +119505,7 @@ async function dispatchPregenTask(normPrompt) {
       isCompleted = true;
       const { success, error, prompt: responsePrompt } = responseData;
       addLog(`[Pregen] \u6536\u5230\u751F\u6210\u54CD\u5E94 (ID: ${requestId}, \u72B6\u6001: ${success ? "\u6210\u529F" : "\u5931\u8D25"}${error ? ", \u9519\u8BEF: " + error : ""})`);
-      onTaskFinish();
+      cleanup();
     };
     cleanup = () => {
       if (timeoutTimer) {
@@ -119666,12 +119515,11 @@ async function dispatchPregenTask(normPrompt) {
       eventSource46.removeListener(EventType.GENERATE_IMAGE_RESPONSE, imageResponseHandler);
       stopGenerating(normPrompt);
     };
-    activeTaskCleanups.add(cleanup);
     timeoutTimer = setTimeout(() => {
-      if (isCompleted) return;
+      if (isCompleted || pendingNovelAIIds.has(requestId)) return;
       isCompleted = true;
       addLog(`[Pregen] \u4EFB\u52A1\u8D85\u65F6\u672A\u54CD\u5E94 (ID: ${requestId})\uFF0C\u5DF2\u81EA\u52A8\u89E3\u9664\u72B6\u6001`);
-      onTaskFinish();
+      cleanup();
     }, 18e4);
     eventSource46.on(EventType.GENERATE_IMAGE_RESPONSE, imageResponseHandler);
     let finalWidth = null;
@@ -119692,7 +119540,7 @@ async function dispatchPregenTask(normPrompt) {
     addLog(`[Pregen] \u5DF2\u5E76\u53D1\u6D3E\u53D1\u751F\u56FE\u8BF7\u6C42 (ID: ${requestId}): ${normPrompt}`);
   } catch (err) {
     console.error(`[Pregen] \u6D3E\u53D1\u9884\u751F\u6210\u4EFB\u52A1\u5F02\u5E38: ${normPrompt}`, err);
-    onTaskFinish();
+    cleanup?.();
   }
 }
 function schedulePregenTask(normPrompt) {
@@ -119711,16 +119559,8 @@ function add(prompts) {
 function clear() {
   currentSessionEpoch++;
   pregenDispatched.clear();
-  for (const cleanup of activeTaskCleanups) {
-    try {
-      cleanup();
-    } catch (e) {
-      console.error("[Pregen] \u6E05\u7406\u5728\u9014\u4EFB\u52A1\u5931\u8D25:", e);
-    }
-  }
-  activeTaskCleanups.clear();
-  clearAllGenerating();
-  addLog(`[Pregen] \u9884\u751F\u6210\u72B6\u6001\u5DF2\u5B8C\u5168\u91CD\u7F6E (epoch: ${currentSessionEpoch})\uFF0C\u9632\u91CD\u8868\u5DF2\u6E05\u7A7A\u3002`);
+  // Only invalidate pending stream scans. Sent requests keep their response
+  // handler and duplicate protection until completion or explicit cancellation.
 }
 var pregenManager = {
   add,
@@ -119761,6 +119601,8 @@ function parsePrompts(text) {
 }
 var genStartedEvent = event_types7.GENERATION_STARTED || "generation_started";
 eventSource47.on(genStartedEvent, () => {
+  autoClickStopped = false;
+  pregenStopped = false;
   if (String(extension_settings118[extensionName]?.enablePregen) !== "true") return;
   pregenManager.clear();
 });
@@ -119780,7 +119622,7 @@ if (event_types7.CHAT_CHANGED) {
   });
 }
 eventSource47.on(event_types7.STREAM_TOKEN_RECEIVED, (text) => {
-  if (String(extension_settings118[extensionName]?.enablePregen) !== "true" || !text) return;
+  if (pregenStopped || String(extension_settings118[extensionName]?.enablePregen) !== "true" || !text) return;
   const prompts = parsePrompts(text);
   if (prompts.length > 0) {
     pregenManager.add(prompts);
