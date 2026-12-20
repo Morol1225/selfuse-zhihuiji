@@ -26,7 +26,7 @@ export function delayWithSignal(ms, signal) {
   });
 }
 
-export function createNovelAIGuard({ interval, onChange = () => {}, onPause = () => {},
+export function createNovelAIGuard({ interval, log, onChange = () => {}, onPause = () => {},
   locks = globalThis.navigator?.locks, fetchImpl = (...args) => fetch(...args),
   now = Date.now, wait = delayWithSignal, storage = () => globalThis.localStorage }) {
   let state = { until: 0, streak: 0, reason: "" };
@@ -71,11 +71,12 @@ export function createNovelAIGuard({ interval, onChange = () => {}, onPause = ()
 
   // Caller holds the page's FIFO lock. Take the origin lock before reading
   // the deadline, and keep both until the response body has been consumed.
-  async function run(signal, work) {
+  async function run(signal, work, requestId) {
     async function execute() {
       await ready(signal);
       signal.throwIfAborted();
       let attempts = 0, success = false, limitedUntil = null, opaqueProxyError = false;
+      const label = requestId ? `[NovelAI][${requestId}]` : "[NovelAI]";
       async function post(url, options) {
         // Only explicit route / format rejections may lead to another POST.
         if (attempts) {
@@ -86,7 +87,22 @@ export function createNovelAIGuard({ interval, onChange = () => {}, onPause = ()
         attempts++;
         sent++;
         onChange();
-        const response = await fetchImpl(url, { ...options, signal, redirect: "error" });
+        let progressTimer;
+        const startedAt = now();
+        if (log) {
+          log(`${label} 发起第 ${attempts} 次生图 POST，本页累计 ${sent} 次，等待响应。`);
+          progressTimer = setInterval(() => {
+            if (signal.aborted) return;
+            const seconds = Math.floor((now() - startedAt) / 1000);
+            log(`${label} 第 ${attempts} 次请求已等待 ${seconds} 秒，仍在等待同一响应。`);
+          }, 30000);
+        }
+        let response;
+        try {
+          response = await fetchImpl(url, { ...options, signal, redirect: "error" });
+        } finally {
+          clearInterval(progressTimer);
+        }
         if (response.status === 429) {
           limitedUntil = now() + retryAfterMs(response.headers.get("Retry-After"), now());
         } else if (url === "/api/novelai/generate-image" && response.status >= 500) {
@@ -110,6 +126,8 @@ export function createNovelAIGuard({ interval, onChange = () => {}, onPause = ()
           const reason = opaqueProxyError ? "proxy" : limitedUntil !== null ? "rate" : streak >= 3 ? "errors" : "";
           save({ reason, streak, until: Math.max(cooldown(), limitedUntil || 0) });
           if (reason) onPause(reason);
+          const outcome = success ? "成功" : cancelled ? "已取消" : "失败";
+          log?.(`${label} 任务${outcome}，本次生图共发起 ${attempts} 次 POST。`);
         }
       }
     }
@@ -123,7 +141,7 @@ export function createNovelAIGuard({ interval, onChange = () => {}, onPause = ()
 export async function submitNovelAI({ candidates, post = fetch, signal, headers, body,
   preciseReferenceUpload, log = () => {} }) {
   for (const [index, url] of candidates.entries()) {
-    log(`尝试请求端点: ${url}`);
+    log(`候选端点: ${url}`);
     let response;
     try {
       response = await post(url, { method: "POST", headers, body, signal });

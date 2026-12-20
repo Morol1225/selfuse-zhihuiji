@@ -9858,6 +9858,9 @@ function addLog(message) {
   schedulePersist();
 }
 function clearLog() {
+  // Keep a pending NovelAI request and its outcome in the same log session
+  // during background regex checks and batch dispatch. Manual clearAllLogs is separate.
+  if (activeAbortControllers?.size) return;
   const oldLog = extension_settings3[extensionName].log || "";
   const hasContent = oldLog.trim() !== "";
   const state3 = _logInitialized ? ensureLogStateContainer() : null;
@@ -55089,61 +55092,11 @@ async function _dataUrlToBlob(dataUrl) {
 function setShowImagePreview(fn) {
   _showImagePreview = fn;
 }
-function _chatu8RespDedupEnabled() {
-  if (_chatu8RespDedupEnabledCache === null) {
-    try {
-      const cfg = typeof window !== "undefined" ? window.__chatu8perf : null;
-      _chatu8RespDedupEnabledCache = !cfg || cfg.listenerDedup !== false;
-    } catch (e) {
-      _chatu8RespDedupEnabledCache = true;
-    }
-  }
-  return _chatu8RespDedupEnabledCache;
-}
-function trackImageResponseHandler(requestId, handler) {
-  if (!requestId || !_chatu8RespDedupEnabled()) {
-    eventSource26.on(EventType.GENERATE_IMAGE_RESPONSE, handler);
-    return;
-  }
-  const key = String(requestId);
-  const previous = _chatu8PendingImageRespHandlers.get(key);
-  if (previous && previous !== handler) {
-    try {
-      eventSource26.removeListener(EventType.GENERATE_IMAGE_RESPONSE, previous);
-    } catch (_) {
-    }
-  }
-  _chatu8PendingImageRespHandlers.set(key, handler);
-  if (!_chatu8RespDedupBound) {
-    _chatu8RespDedupBound = true;
-    try {
-      if (typeof window !== "undefined") {
-        window.addEventListener("pagehide", () => {
-          _chatu8PendingImageRespHandlers.forEach((h) => {
-            try {
-              eventSource26.removeListener(EventType.GENERATE_IMAGE_RESPONSE, h);
-            } catch (_) {
-            }
-          });
-          _chatu8PendingImageRespHandlers.clear();
-        }, { once: true });
-      }
-    } catch (_) {
-    }
-  }
-  eventSource26.on(EventType.GENERATE_IMAGE_RESPONSE, handler);
-}
-function untrackImageResponseHandler(requestId, handler) {
-  if (requestId && _chatu8RespDedupEnabled()) {
-    const key = String(requestId);
-    if (_chatu8PendingImageRespHandlers.get(key) === handler) {
-      _chatu8PendingImageRespHandlers.delete(key);
-    }
-  }
-  try {
+function clearImageResponseHandlers() {
+  for (const handler of _chatu8PendingImageRespHandlers.values()) {
     eventSource26.removeListener(EventType.GENERATE_IMAGE_RESPONSE, handler);
-  } catch (_) {
   }
+  _chatu8PendingImageRespHandlers.clear();
 }
 function createAndShowImage(container, imageUrl, alt, button, change, isVideo = false, originalUrl = "", video = "", activeMode = "") {
   const doc = container.ownerDocument;
@@ -55993,7 +55946,80 @@ function createAndShowImage(container, imageUrl, alt, button, change, isVideo = 
     container.replaceChildren(div);
   }
 }
-var _showImagePreview, _chatu8PendingImageRespHandlers, _chatu8RespDedupBound, _chatu8RespDedupEnabledCache, triggerGeneration;
+// Re-rendered buttons share the original handler, which looks up live spans on response.
+function watchImageResponse(button, link, requestId, isVideoMode) {
+  if (!button.hasAttribute("data-loading")) {
+    button.setAttribute("data-loading", "true");
+    button.dataset.loadingStartedAt = String(Date.now());
+    button.textContent = isVideoMode ? "视频生成中..." : "加载中...";
+  }
+  if (_chatu8PendingImageRespHandlers.has(requestId)) return;
+  const imageResponseHandler = (responseData) => {
+    if (responseData.id !== requestId) return;
+    _chatu8PendingImageRespHandlers.delete(requestId);
+    eventSource26.removeListener(EventType.GENERATE_IMAGE_RESPONSE, imageResponseHandler);
+    try {
+      const { success, imageData, error, prompt: prompt2, change: change2, isVideo, originalUrl, video: video2, activeMode: activeMode2 } = responseData;
+      if (prompt2) stopGenerating(prompt2);
+      else stopGenerating(link);
+      const docs2 = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => f.contentDocument).filter(Boolean)];
+      if (!success) {
+        addLog(`\u56FE\u50CF\u751F\u6210\u5931\u8D25 (ID: ${requestId}): ${error}`);
+        toastr.error(`\u751F\u6210\u5931\u8D25: ${error || "\u672A\u77E5\u9519\u8BEF"}`);
+      }
+      let totalMatchedSpans = 0;
+      docs2.forEach((doc) => {
+        const spans = doc.querySelectorAll(`span[data-request-id="${requestId}"]`);
+        if (success && spans.length > 0) {
+          totalMatchedSpans += spans.length;
+          addLog(`${isVideo ? "\u89C6\u9891" : "\u56FE\u50CF"}\u751F\u6210\u6210\u529F (ID: ${requestId}), targeting ${spans.length} element(s).`);
+          spans.forEach((span) => {
+            const associatedButton = span.previousElementSibling;
+            const finalVideo = video2 || (associatedButton ? associatedButton.dataset.video : "");
+            const finalActiveMode = activeMode2 || (associatedButton ? associatedButton.dataset.activeMode : "");
+            if (associatedButton && associatedButton.matches(`button[data-request-id="${requestId}"]`)) {
+              createAndShowImage(span, imageData, "Generated Image", associatedButton, change2, isVideo, originalUrl || "", finalVideo, finalActiveMode);
+            } else {
+              createAndShowImage(span, imageData, "Generated Image", null, change2, isVideo, originalUrl || "", finalVideo, finalActiveMode);
+            }
+          });
+        }
+      });
+      if (success && totalMatchedSpans === 0) {
+        setTimeout(() => {
+          Promise.resolve().then(() => (init_chatProcessor(), chatProcessor_exports)).then(({ processMesTextElements: processMesTextElements2, processIframes: processIframes2 }) => {
+            processMesTextElements2();
+            processIframes2();
+          }).catch(() => {
+          });
+        }, 80);
+      }
+    } catch (err) {
+      console.error("[generation] imageResponseHandler \u5904\u7406\u5F02\u5E38:", err);
+    } finally {
+      stopGenerating(link);
+      const docs2 = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => f.contentDocument).filter(Boolean)];
+      docs2.forEach((doc) => {
+        const buttons = doc.querySelectorAll(`button[data-request-id="${requestId}"]`);
+        buttons.forEach((b) => {
+          b.removeAttribute("data-loading");
+          delete b.dataset.loadingStartedAt;
+          if (responseData && responseData.success && extension_settings55[extensionName].dbclike == "true") {
+            b.style.setProperty("display", "none", "important");
+          } else {
+            b.disabled = false;
+            const bMode = b.dataset.activeMode || (responseData && responseData.isVideo ? "video" : "image");
+            b.textContent = bMode === "video" ? "\u751F\u6210\u89C6\u9891" : "\u751F\u6210\u56FE\u7247";
+          }
+        });
+      });
+    }
+  };
+  _chatu8PendingImageRespHandlers.set(requestId, imageResponseHandler);
+  eventSource26.on(EventType.GENERATE_IMAGE_RESPONSE, imageResponseHandler);
+}
+
+var _showImagePreview, _chatu8PendingImageRespHandlers, triggerGeneration;
 var init_generation = __esm({
   "utils/iframe/generation.js"() {
     init_config();
@@ -56004,17 +56030,20 @@ var init_generation = __esm({
     init_database();
     _showImagePreview = null;
     _chatu8PendingImageRespHandlers = /* @__PURE__ */ new Map();
-    _chatu8RespDedupBound = false;
-    _chatu8RespDedupEnabledCache = null;
+    window.addEventListener("pagehide", event => {
+      if (!event.persisted) clearImageResponseHandlers();
+    });
     triggerGeneration = (button, isMountExisting = false, batchEpoch = null) => {
       const cancelEpoch = cancelAllEpoch;
       if (!isMountExisting && button.hasAttribute("data-loading")) {
-        addLog(`\u6309\u94AE\u5DF2\u5728\u52A0\u8F7D\u4E2D\uFF0C\u8DF3\u8FC7\u91CD\u590D\u70B9\u51FB: ${button.dataset.link?.substring(0, 50)}`);
+        addLog(`按钮已在加载中，已忽略重复点击 (ID: ${button.dataset.requestId})`);
         return;
       }
       const rawLink = button.dataset.link || "";
       const link = normalizePromptTag(rawLink);
       button.dataset.link = link;
+      // A stale mount must never turn into a new generation, even on a cache miss.
+      if (isMountExisting && !isGenerating(link)) return;
       const change = button.dataset.change;
       const video = button.dataset.video;
       const activeMode = button.dataset.activeMode || (video && !change ? "video" : "image");
@@ -56024,23 +56053,19 @@ var init_generation = __esm({
       const isAssetManifest = /asset_manifest\s*:/i.test(link || "") || /asset_manifest\s*:/i.test(video || "") || /asset_manifest\s*:/i.test(change || "");
       const currentTargetText = ((isVideoMode || isAssetManifest ? video || button.dataset.videoPrompt || (/asset_manifest\s*:/i.test(link) ? link : "") : change || link) || "").trim();
       if (/^\s*asset_manifest\s*:/im.test(currentTargetText) || /asset_manifest\s*:\s*\{/i.test(currentTargetText)) {
+        if (isMountExisting || isGenerating(link)) {
+          // Asset video tasks already update all matching spans on completion.
+          if (!button.hasAttribute("data-loading")) {
+            button.setAttribute("data-loading", "true");
+            button.dataset.loadingStartedAt = String(Date.now());
+            button.textContent = "视频生成中...";
+          }
+          return;
+        }
         const channel = extension_settings55[extensionName]?.videoChannel || "runninghub";
         const isRh = channel === "runninghub";
         const isComfy = channel === "comfyui";
         if (isRh || isComfy) {
-          const alreadyGenerating = isGenerating(link);
-          if (alreadyGenerating) {
-            addLog(`[VideoGen] \u89C6\u9891\u751F\u6210\u8BF7\u6C42\u5DF2\u5728\u8FDB\u884C\u4E2D\uFF0C\u7B49\u5F85\u54CD\u5E94: ${link}`);
-            button.setAttribute("data-loading", "true");
-            button.dataset.loadingStartedAt = String(Date.now());
-            button.textContent = "\u89C6\u9891\u751F\u6210\u4E2D...";
-            const videoResponseHandler = (responseData) => {
-              if (responseData.id !== requestId) return;
-              untrackImageResponseHandler(requestId, videoResponseHandler);
-            };
-            trackImageResponseHandler(requestId, videoResponseHandler);
-            return;
-          }
           button.setAttribute("data-loading", "true");
           button.dataset.loadingStartedAt = String(Date.now());
           button.textContent = "\u89C6\u9891\u751F\u6210\u4E2D...";
@@ -56159,136 +56184,67 @@ var init_generation = __esm({
           return;
         }
       }
+      if (isMountExisting || isGenerating(link)) {
+        watchImageResponse(button, link, requestId, isVideoMode);
+        return;
+      }
       const startGenerationProcess = () => {
         if (cancelEpoch !== cancelAllEpoch || (batchEpoch !== null && batchEpoch !== autoClickEpoch)) return;
-        console.log("Triggering generation for button:", button);
-        const alreadyGenerating = isGenerating(link);
-        if (alreadyGenerating) {
-          addLog(`\u56FE\u50CF\u751F\u6210\u8BF7\u6C42\u5DF2\u5728\u8FDB\u884C\u4E2D\uFF0C\u7B49\u5F85\u54CD\u5E94: ${link}`);
-          button.setAttribute("data-loading", "true");
-          button.textContent = isVideoMode ? "\u89C6\u9891\u751F\u6210\u4E2D..." : "\u52A0\u8F7D\u4E2D...";
-        }
-        const imageResponseHandler = (responseData) => {
-          if (responseData.id !== requestId) return;
-          console.log("Image response:", responseData);
-          try {
-            untrackImageResponseHandler(requestId, imageResponseHandler);
-            addLog(`\u56FE\u50CF\u54CD\u5E94\u76D1\u542C\u5668\u5DF2\u9500\u6BC1 (ID: ${requestId})`);
-            const { success, imageData, error, prompt: prompt2, change: change2, isVideo, originalUrl, video: video2, activeMode: activeMode2 } = responseData;
-            if (prompt2) stopGenerating(prompt2);
-            else stopGenerating(link);
-            const docs2 = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => f.contentDocument).filter(Boolean)];
-            if (!success) {
-              addLog(`\u56FE\u50CF\u751F\u6210\u5931\u8D25 (ID: ${requestId}): ${error}`);
-              toastr.error(`\u751F\u6210\u5931\u8D25: ${error || "\u672A\u77E5\u9519\u8BEF"}`);
+        watchImageResponse(button, link, requestId, isVideoMode);
+        // Another click or pre-generation may have started during the cache lookup.
+        if (isGenerating(link)) return;
+        startGenerating(link);
+        const buttonChange = isVideoMode ? video || button.dataset.videoPrompt || (/asset_manifest\s*:/i.test(link) ? link : "") : change || link;
+        let requestPrompt = link;
+        let requestChange = buttonChange;
+        let finalWidth = button.dataset.width || null;
+        let finalHeight = button.dataset.height || null;
+        const useNovelaiSize = extension_settings55[extensionName].mode === "novelai" && !isVideoMode;
+        let isSizeExplicitlySet = !!button.dataset.width;
+        const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]|$)/i;
+        // NovelAI resolves prompt sizes once in generateNovelAIImage, after explicit choices.
+        if (!useNovelaiSize && requestChange) {
+          const changeMatch = requestChange.match(sizeRegex);
+          if (changeMatch) {
+            if (String(extension_settings55[extensionName].aiAutonomousResolution) !== "false") {
+              finalWidth = changeMatch[1];
+              finalHeight = changeMatch[2];
             }
-            let totalMatchedSpans = 0;
-            docs2.forEach((doc) => {
-              const spans = doc.querySelectorAll(`span[data-request-id="${requestId}"]`);
-              if (success && spans.length > 0) {
-                totalMatchedSpans += spans.length;
-                addLog(`${isVideo ? "\u89C6\u9891" : "\u56FE\u50CF"}\u751F\u6210\u6210\u529F (ID: ${requestId}), targeting ${spans.length} element(s).`);
-                spans.forEach((span) => {
-                  const associatedButton = span.previousElementSibling;
-                  const finalVideo = video2 || (associatedButton ? associatedButton.dataset.video : "");
-                  const finalActiveMode = activeMode2 || (associatedButton ? associatedButton.dataset.activeMode : "");
-                  if (associatedButton && associatedButton.matches(`button[data-request-id="${requestId}"]`)) {
-                    createAndShowImage(span, imageData, "Generated Image", associatedButton, change2, isVideo, originalUrl || "", finalVideo, finalActiveMode);
-                  } else {
-                    createAndShowImage(span, imageData, "Generated Image", null, change2, isVideo, originalUrl || "", finalVideo, finalActiveMode);
-                  }
-                });
-              }
-            });
-            if (success && totalMatchedSpans === 0) {
-              setTimeout(() => {
-                Promise.resolve().then(() => (init_chatProcessor(), chatProcessor_exports)).then(({ processMesTextElements: processMesTextElements2, processIframes: processIframes2 }) => {
-                  processMesTextElements2();
-                  processIframes2();
-                }).catch(() => {
-                });
-              }, 80);
-            }
-          } catch (err) {
-            console.error("[generation] imageResponseHandler \u5904\u7406\u5F02\u5E38:", err);
-          } finally {
-            stopGenerating(link);
-            const docs2 = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => f.contentDocument).filter(Boolean)];
-            docs2.forEach((doc) => {
-              const buttons = doc.querySelectorAll(`button[data-request-id="${requestId}"]`);
-              buttons.forEach((b) => {
-                b.removeAttribute("data-loading");
-                delete b.dataset.loadingStartedAt;
-                if (responseData && responseData.success && extension_settings55[extensionName].dbclike == "true") {
-                  b.style.setProperty("display", "none", "important");
-                } else {
-                  b.disabled = false;
-                  const bMode = b.dataset.activeMode || (responseData && responseData.isVideo ? "video" : "image");
-                  b.textContent = bMode === "video" ? "\u751F\u6210\u89C6\u9891" : "\u751F\u6210\u56FE\u7247";
-                }
-              });
-            });
+            isSizeExplicitlySet = true;
           }
+        }
+        const linkMatch = requestPrompt.match(sizeRegex);
+        if (!useNovelaiSize && linkMatch) {
+          if (!isSizeExplicitlySet) {
+            if (String(extension_settings55[extensionName].aiAutonomousResolution) !== "false") {
+              finalWidth = linkMatch[1];
+              finalHeight = linkMatch[2];
+            }
+          }
+        }
+        const requestData = {
+          id: requestId,
+          prompt: requestPrompt,
+          width: finalWidth,
+          height: finalHeight,
+          activeMode,
+          isVideo: isVideoMode
         };
-        trackImageResponseHandler(requestId, imageResponseHandler);
-        addLog(`\u56FE\u50CF\u54CD\u5E94\u76D1\u542C\u5668\u5DF2\u521B\u5EFA (ID: ${requestId})`);
-        if (!alreadyGenerating) {
-          button.setAttribute("data-loading", "true");
-          button.dataset.loadingStartedAt = String(Date.now());
-          button.textContent = isVideoMode ? "\u89C6\u9891\u751F\u6210\u4E2D..." : "\u52A0\u8F7D\u4E2D...";
-          startGenerating(link);
-          const buttonChange = isVideoMode ? video || button.dataset.videoPrompt || (/asset_manifest\s*:/i.test(link) ? link : "") : change || link;
-          let requestPrompt = link;
-          let requestChange = buttonChange;
-          let finalWidth = button.dataset.width || null;
-          let finalHeight = button.dataset.height || null;
-          const useNovelaiSize = extension_settings55[extensionName].mode === "novelai" && !isVideoMode;
-          let isSizeExplicitlySet = !!button.dataset.width;
-          const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]|$)/i;
-          // NovelAI resolves prompt sizes once in generateNovelAIImage, after explicit choices.
-          if (!useNovelaiSize && requestChange) {
-            const changeMatch = requestChange.match(sizeRegex);
-            if (changeMatch) {
-              if (String(extension_settings55[extensionName].aiAutonomousResolution) !== "false") {
-                finalWidth = changeMatch[1];
-                finalHeight = changeMatch[2];
-              }
-              isSizeExplicitlySet = true;
-            }
+        if (requestChange) {
+          requestData.change = requestChange;
+          if (requestChange.includes("{\u4FEE\u56FE}")) {
+            requestData.retouchPrompt = button.dataset.retouchPrompt || "";
+            requestData.retouchImage = button.dataset.retouchImage || "";
+            button.dataset.change = button.dataset.change?.replaceAll("{\u4FEE\u56FE}", "");
           }
-          const linkMatch = requestPrompt.match(sizeRegex);
-          if (!useNovelaiSize && linkMatch) {
-            if (!isSizeExplicitlySet) {
-              if (String(extension_settings55[extensionName].aiAutonomousResolution) !== "false") {
-                finalWidth = linkMatch[1];
-                finalHeight = linkMatch[2];
-              }
-            }
+          if (requestChange.includes("{\u89C6\u9891}")) {
+            requestData.videoPrompt = button.dataset.videoPrompt || "";
+            requestData.videoImage = button.dataset.videoImage || "";
+            button.dataset.change = button.dataset.change?.replaceAll("{\u89C6\u9891}", "");
           }
-          const requestData = {
-            id: requestId,
-            prompt: requestPrompt,
-            width: finalWidth,
-            height: finalHeight,
-            activeMode,
-            isVideo: isVideoMode
-          };
-          if (requestChange) {
-            requestData.change = requestChange;
-            if (requestChange.includes("{\u4FEE\u56FE}")) {
-              requestData.retouchPrompt = button.dataset.retouchPrompt || "";
-              requestData.retouchImage = button.dataset.retouchImage || "";
-              button.dataset.change = button.dataset.change?.replaceAll("{\u4FEE\u56FE}", "");
-            }
-            if (requestChange.includes("{\u89C6\u9891}")) {
-              requestData.videoPrompt = button.dataset.videoPrompt || "";
-              requestData.videoImage = button.dataset.videoImage || "";
-              button.dataset.change = button.dataset.change?.replaceAll("{\u89C6\u9891}", "");
-            }
-          }
-          eventSource26.emit(EventType.GENERATE_IMAGE_REQUEST, requestData);
-          addLog(`\u53D1\u51FA${isVideoMode ? "\u89C6\u9891" : "\u56FE\u50CF"}\u751F\u6210\u8BF7\u6C42 (ID: ${requestData.id})`);
         }
+        eventSource26.emit(EventType.GENERATE_IMAGE_REQUEST, requestData);
+        addLog(`已提交${isVideoMode ? "视频" : "图像"}任务到本地队列 (ID: ${requestData.id})`);
       };
       const docs = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => f.contentDocument).filter(Boolean)];
       let imageExistsInDom = false;
@@ -56705,7 +56661,6 @@ async function createButtonAtPosition(insertPosition, tag, nodeInfos, doc, rootE
       button.style.setProperty("display", "none", "important");
     }
   } else if (isGenerating(link)) {
-    console.log("[iframe] \u56FE\u50CF\u6B63\u5728\u751F\u6210\u4E2D\uFF0C\u6302\u8F7D\u76D1\u542C\u72B6\u6001:", button);
     triggerGeneration(button, true);
   } else if (shouldAutoClickBatch) {
   }
@@ -56794,6 +56749,10 @@ async function tryMountImageFromDB(button, span, settings3, imageAlt = "Generate
   }
   const link = button.dataset.link;
   if (!link) return false;
+  if (isGenerating(link)) {
+    triggerGeneration(button, true);
+    return false;
+  }
   try {
     const [imageUrl, change, , isVideo, originalUrl, video, activeMode] = await getItemImg(link);
     if (change) {
@@ -57145,8 +57104,7 @@ async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image"
           button.style.setProperty("display", "none", "important");
         }
       } else if (isGenerating(link)) {
-        console.log("[iframe] \u56FE\u50CF\u6B63\u5728\u751F\u6210\u4E2D\uFF0C\u6302\u8F7D\u76D1\u542C\u72B6\u6001:", button);
-        triggerGeneration(button, true);
+            triggerGeneration(button, true);
       } else if (shouldAutoClickBatch) {
         buttonsToAutoClick.unshift(button);
       }
@@ -89044,6 +89002,7 @@ function buildPreciseReferenceUpload(payload, authorization, transport) {
 var activeAbortControllers = /* @__PURE__ */ new Map();
 const novelaiGuard = createNovelAIGuard({
   interval: () => extension_settings65[extensionName]?.imageGenInterval,
+  log: addLog,
   onChange: renderNovelAIGuard,
   onPause(reason) {
     const msg = guardPauseReason(reason) +
@@ -89055,7 +89014,7 @@ const novelaiGuard = createNovelAIGuard({
 
 // Keep the FIFO lock through cancellation and cloud cleanup. Waiting for a
 // previous job, another tab or manual recovery never uses the upload timeout.
-async function runNovelAITask(task, generate) {
+async function runNovelAITask({ requestId, ...task }, generate) {
   const taskId = taskQueue.addTask({ ...task, type: TaskType.NOVELAI });
   const controller = new AbortController();
   const { signal } = controller;
@@ -89088,7 +89047,7 @@ async function runNovelAITask(task, generate) {
       taskQueue.updateStatus(taskId, TaskStatus.RUNNING);
       resetTimeout();
       return generate({ signal, post, beforeUpload });
-    });
+    }, requestId || taskId);
     if (taskQueue.isTaskInQueue(taskId)) taskQueue.completeTask(taskId, true);
     return result;
   } catch (error) {
@@ -89795,7 +89754,7 @@ function uint8ArrayToBase642(uint8Array) {
 async function generateNovelAIImage(options) {
   clearLog();
   const link = options.prompt || "";
-  return runNovelAITask({ name: link.length > 30 ? link.slice(0, 30) + "..." : link, prompt: link },
+  return runNovelAITask({ requestId: options.id, name: link.length > 30 ? link.slice(0, 30) + "..." : link, prompt: link },
     ctx => generateNovelAIImageLocked(options, ctx));
 }
 async function generateNovelAIImageLocked({ prompt: link, width: Xwidth, height: Xheight, change, extraNegativePrompt }, { signal, post, beforeUpload }) {
@@ -90435,7 +90394,7 @@ async function generateNovelAIImageLocked({ prompt: link, width: Xwidth, height:
     throw error;
   }
 }
-async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xheight, change }) {
+async function generateNovelAIInpaint({ id, prompt: link, width: Xwidth, height: Xheight, change }) {
   clearLog();
   const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]*$)/i;
   if (typeof link === "string") {
@@ -90480,7 +90439,7 @@ async function generateNovelAIInpaint({ prompt: link, width: Xwidth, height: Xhe
     input[suffix] = window[key];
     delete window[key];
   }
-  return runNovelAITask({ name: "局部重绘: " + input.Prompt.slice(0, 20), prompt: input.Prompt },
+  return runNovelAITask({ requestId: id, name: "局部重绘: " + input.Prompt.slice(0, 20), prompt: input.Prompt },
     ctx => generateNovelAIInpaintLocked(input, Xwidth, Xheight, change, ctx));
 }
 async function generateNovelAIInpaintLocked(input, Xwidth, Xheight, change, { signal, post, beforeUpload }) {
@@ -90720,7 +90679,7 @@ async function handleNovelAIRequest(requestData) {
   }
   if (change && change.includes("{NovelAI\u5C40\u90E8\u91CD\u7ED8}")) {
     try {
-      const { image: imageUrl, change: returnedChange, genParams } = await generateNovelAIInpaint({ prompt: prompt2, width, height, change });
+      const { image: imageUrl, change: returnedChange, genParams } = await generateNovelAIInpaint({ id, prompt: prompt2, width, height, change });
       const cleanedChange = returnedChange.replaceAll("{NovelAI\u5C40\u90E8\u91CD\u7ED8}", "");
       try {
         if (extension_settings65[extensionName].cache != "0") {
@@ -90781,7 +90740,7 @@ async function handleNovelAIRequest(requestData) {
     return;
   }
   try {
-    const { image: imageUrl, change: returnedChange, genParams } = await generateNovelAIImage({ prompt: prompt2, width, height, change, extraNegativePrompt });
+    const { image: imageUrl, change: returnedChange, genParams } = await generateNovelAIImage({ id, prompt: prompt2, width, height, change, extraNegativePrompt });
     try {
       if (extension_settings65[extensionName].cache != "0") {
         await setItemImg(prompt2, imageUrl, {

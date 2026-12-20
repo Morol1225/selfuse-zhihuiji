@@ -146,3 +146,37 @@ test("cancelling during fallback cooldown prevents a second upload", async () =>
   assert.equal(calls.length, 1);
   assert.equal(guard.status().failed, 0);
 });
+
+test("waiting reports the same POST every 30 seconds and stops after completion", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1000000 });
+  const logs = [];
+  const started = Promise.withResolvers();
+  const network = Promise.withResolvers();
+  const { guard } = fixture({
+    log: line => logs.push(line), now: Date.now,
+    fetchImpl: () => { started.resolve(); return network.promise; }
+  });
+  const done = guard.run(new AbortController().signal, post => post(candidates[0], {}), "image-1");
+  await started.promise;
+  for (let i = 0; i < 4; i++) t.mock.timers.tick(30000);
+  assert.equal(guard.status().sent, 1);
+  assert.equal(logs.length, 5);
+  assert.match(logs[4], /image-1.*120 秒.*同一响应/);
+  network.resolve(ok());
+  await done;
+  t.mock.timers.tick(30000);
+  assert.equal(logs.length, 6);
+  assert.match(logs[5], /image-1.*成功.*1 次 POST/);
+});
+
+test("logs count fallback POSTs per task and never repeat a prompt on network failure", async () => {
+  const logs = [];
+  const { run, responses } = fixture({ log: line => logs.push(line) });
+  responses.push(new Response("", { status: 404 }), ok(), new Error("offline"));
+  await run();
+  await assert.rejects(run({ body: "private prompt" }));
+  assert.match(logs[2], /成功.*2 次 POST/);
+  assert.match(logs[3], /第 1 次.*本页累计 3 次/);
+  assert.match(logs[4], /失败.*1 次 POST/);
+  assert.doesNotMatch(logs.join(" "), /private prompt/);
+});
