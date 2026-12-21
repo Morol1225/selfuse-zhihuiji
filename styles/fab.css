@@ -287,7 +287,7 @@
     display: none;
 }
 
-#st-chatu8-precise-ref-shortcut .st-chatu8-precise-ref-bar {
+#st-chatu8-precise-ref-shortcut :is(.st-chatu8-precise-ref-bar, .ch-egg-bar) {
     --st-chatu8-precise-ref-icon-color: var(--st-chatu8-icon-foreground, #fff);
     display: grid !important;
     grid-template-columns: 44px 34px;
@@ -306,8 +306,8 @@
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
 }
 
-#st-chatu8-precise-ref-shortcut .st-chatu8-precise-ref-bar::before,
-#st-chatu8-precise-ref-shortcut .st-chatu8-precise-ref-bar::after {
+#st-chatu8-precise-ref-shortcut :is(.st-chatu8-precise-ref-bar, .ch-egg-bar)::before,
+#st-chatu8-precise-ref-shortcut :is(.st-chatu8-precise-ref-bar, .ch-egg-bar)::after {
     display: none;
 }
 
@@ -322,7 +322,7 @@
     outline-offset: -3px;
 }
 
-#st-chatu8-precise-ref-shortcut .st-chatu8-precise-ref-bar button {
+#st-chatu8-precise-ref-shortcut :is(.st-chatu8-precise-ref-bar, .ch-egg-bar) button {
     position: relative;
     display: grid;
     place-items: center;
@@ -330,7 +330,7 @@
     touch-action: manipulation;
 }
 
-#st-chatu8-precise-ref-shortcut .st-chatu8-precise-ref-bar button:hover,
+#st-chatu8-precise-ref-shortcut :is(.st-chatu8-precise-ref-bar, .ch-egg-bar) button:hover,
 #st-chatu8-precise-ref-shortcut .st-chatu8-precise-ref-picker[aria-expanded="true"] {
     background: rgba(127, 127, 127, 0.18);
     background: color-mix(in srgb, currentColor 13%, transparent);
@@ -449,8 +449,69 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-    #st-chatu8-precise-ref-shortcut .st-chatu8-precise-ref-bar {
+    #st-chatu8-precise-ref-shortcut :is(.st-chatu8-precise-ref-bar, .ch-egg-bar) {
         animation: none;
         transition: none;
     }
+}
+
+/* Keep both themed rows anchored to the same draggable bubble. */
+#st-chatu8-precise-ref-shortcut:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: max-content;
+}
+
+#st-chatu8-precise-ref-shortcut :is(.st-chatu8-precise-ref-bar, .ch-egg-bar)[hidden] {
+    display: none !important;
+}
+
+#st-chatu8-precise-ref-shortcut .ch-egg-dice {
+    font-size: 19px;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+
+#st-chatu8-precise-ref-shortcut .ch-egg-lock {
+    font-size: 14px;
+}
+
+.ch-egg-lock::before {
+    content: "";
+    position: absolute;
+    inset: 12px auto 12px 0;
+    border-left: 1px solid currentColor;
+    opacity: .28;
+}
+
+.ch-egg-lock:not([aria-pressed="true"]) i {
+    opacity: .72;
+}
+
+#st-chatu8-precise-ref-shortcut .ch-egg-lock[aria-pressed="true"] {
+    background: color-mix(in srgb, currentColor 21%, transparent);
+}
+
+#st-chatu8-precise-ref-shortcut .ch-egg-bar[aria-busy="true"] button {
+    cursor: wait;
+    opacity: .55;
+}
+
+.ch-egg-details {
+    width: min(290px, calc(100vw - 16px));
+    text-align: start;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.ch-egg-list section {
+    padding: 8px;
+    border-top: 1px solid var(--st-chatu8-border-color, #bbb);
+}
+
+.ch-egg-list p {
+    margin: 4px 0 0;
+    opacity: .85;
 }

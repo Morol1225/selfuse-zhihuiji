@@ -1,7 +1,7 @@
 # SillyTavern 文生图 (st-chatu8)
 
 **作者:** 从前跟你一样
-**版本:** 3.2.4.14
+**版本:** 3.2.4.15
 
 这是一个为 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 设计的第三方扩展，它将强大的文生图功能无缝集成到您的聊天体验中。通过简单的标记，您可以在对话中直接调用 Stable Diffusion、NovelAI 或 ComfyUI，将文字描述变为生动的图像。
 
@@ -9,6 +9,7 @@
 
 ## ✨ 功能
 
+- **同人图鉴彩蛋快捷键**：开启悬浮气泡和[同人图鉴](https://github.com/oju706/fanwork-atlas-script)后，点骰子抽取，长按查看详情，点锁保持当前彩蛋。
 - **多后端支持**:
     - **Stable Diffusion**: 通过 A1111/Forge WebUI API 连接。
     - **NovelAI**: 支持官方及第三方 NovelAI API。

@@ -1,3 +1,4 @@
+import { initAtlasEggs } from "./atlas-eggs.js";
 import { createNovelAIGuard, delayWithSignal, GUARD_KEY, submitNovelAI } from "./novelai-guard.js";
 import { allowPromptSize, applySize, estimateAnlas, populateSizes, quoteText, refreshSizeQuote } from "./novelai-resolution.js";
 import { bindSceneImages, chooseScenes, markedSceneBody, readSceneTotal, sceneInsertPosition, sceneInstructions } from "./scene-selection.js";
@@ -14353,7 +14354,7 @@ function applyGenerateButtonStyle(styleName, isDark = true) {
     document.head.appendChild(styleEl);
   }
   let css = "";
-  const btnSelector = ":is(.st-chatu8-image-button, .st-chatu8-precise-ref-bar)";
+  const btnSelector = ":is(.st-chatu8-image-button, .st-chatu8-precise-ref-bar, .ch-egg-bar)";
   const keyframes = `
         @keyframes st-chatu8-pulse {
             0% { box-shadow: 0 0 0 0 rgba(0, 255, 255, 0.4); }
@@ -17017,7 +17018,10 @@ function initFabPreciseReference(fab) {
   const bar = shortcut.querySelector(".st-chatu8-precise-ref-bar");
   const toggle = shortcut.querySelector(".st-chatu8-precise-ref-toggle");
   const picker = shortcut.querySelector(".st-chatu8-precise-ref-picker");
-  const popover = shortcut.querySelector(".st-chatu8-precise-ref-popover");
+  const popover = shortcut.querySelector("#st-chatu8-precise-ref-popover");
+  const eggBar = shortcut.querySelector(".ch-egg-bar");
+  const draw = shortcut.querySelector(".ch-egg-dice");
+  const details = shortcut.querySelector(".ch-egg-details");
   const groupList = shortcut.querySelector(".st-chatu8-precise-ref-groups");
   const getSettings = () => extension_settings8[extensionName];
   const gap = 8;
@@ -17028,8 +17032,8 @@ function initFabPreciseReference(fab) {
   function positionShortcut() {
     if (shortcut.hidden) return;
     const rect = fab.getBoundingClientRect();
-    const width = bar.offsetWidth;
-    const height = bar.offsetHeight;
+    const width = shortcut.offsetWidth;
+    const height = shortcut.offsetHeight;
     const viewportWidth = document.documentElement.clientWidth;
     const viewportHeight = window.innerHeight;
     const roomRight = viewportWidth - rect.right - gap - edge;
@@ -17049,13 +17053,14 @@ function initFabPreciseReference(fab) {
     top = clampToViewport(top, height, viewportHeight);
     shortcut.style.left = `${left}px`;
     shortcut.style.top = `${top}px`;
-    if (!popover.hidden) {
+    for (const panel of [popover, details]) {
+      if (!panel || panel.hidden) continue;
       const above = top - edge - gap;
       const below = viewportHeight - top - height - edge - gap;
-      const openAbove = below < Math.min(popover.scrollHeight, 280) && above > below;
-      popover.dataset.side = openAbove ? "above" : "below";
-      popover.style.maxHeight = `${Math.min(280, Math.max(0, openAbove ? above : below))}px`;
-      popover.style.left = `${clampToViewport(left, popover.offsetWidth, viewportWidth) - left}px`;
+      const openAbove = below < Math.min(panel.scrollHeight, 280) && above > below;
+      panel.dataset.side = openAbove ? "above" : "below";
+      panel.style.maxHeight = `${Math.min(280, Math.max(0, openAbove ? above : below))}px`;
+      panel.style.left = `${clampToViewport(left, panel.offsetWidth, viewportWidth) - left}px`;
     }
   }
   function schedulePosition() {
@@ -17071,9 +17076,19 @@ function initFabPreciseReference(fab) {
     picker.setAttribute("aria-expanded", "false");
     if (restoreFocus) picker.focus({ preventScroll: true });
   }
+  function showEggPanel(open) {
+    if (!details || !draw || details.hidden === !open) return;
+    if (open) closeGroups();
+    details.hidden = !open;
+    draw.setAttribute("aria-expanded", String(open));
+    if (open) positionShortcut();
+  }
   function refresh() {
     const settings3 = getSettings();
-    shortcut.hidden = !canUseFabPreciseReference(settings3) || fab.style.display === "none";
+    bar.hidden = !canUseFabPreciseReference(settings3);
+    shortcut.hidden = (bar.hidden && (!eggBar || eggBar.hidden)) || fab.style.display === "none";
+    if (bar.hidden) closeGroups();
+    if (shortcut.hidden || eggBar?.hidden) showEggPanel(false);
     if (shortcut.hidden) {
       closeGroups();
       return;
@@ -17089,9 +17104,11 @@ function initFabPreciseReference(fab) {
     const settings3 = getSettings();
     if (!canUseFabPreciseReference(settings3)) return;
     closeGroups();
+    showEggPanel(false);
     setPreciseReferenceEnabled(!isSettingTrue3(settings3.nai5PreciseCharRef));
   });
   picker.addEventListener("click", () => {
+    showEggPanel(false);
     if (!popover.hidden) {
       closeGroups();
       return;
@@ -17124,24 +17141,41 @@ function initFabPreciseReference(fab) {
     selected?.scrollIntoView({ block: "nearest" });
   });
   document.addEventListener("pointerdown", (event) => {
-    if (!shortcut.contains(event.target)) closeGroups();
+    if (!shortcut.contains(event.target)) {
+      closeGroups();
+      showEggPanel(false);
+    }
   });
   shortcut.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !popover.hidden) {
+    if (event.key === "Escape" && details?.hidden === false) {
+      event.stopPropagation();
+      showEggPanel(false);
+      draw.focus({ preventScroll: true });
+    } else if (event.key === "Escape" && !popover.hidden) {
       event.stopPropagation();
       closeGroups(true);
     }
   });
   shortcut.addEventListener("focusout", (event) => {
-    if (!shortcut.contains(event.relatedTarget)) closeGroups();
+    if (!shortcut.contains(event.relatedTarget)) {
+      closeGroups();
+      showEggPanel(false);
+    }
   });
   new MutationObserver(schedulePosition).observe(fab, { attributes: true, attributeFilter: ["style"] });
   if (typeof ResizeObserver === "function") {
     const resizeObserver = new ResizeObserver(schedulePosition);
     resizeObserver.observe(fab);
-    resizeObserver.observe(bar);
+    resizeObserver.observe(shortcut);
   }
   window.addEventListener("resize", schedulePosition);
+  if (eggBar && draw && details) initAtlasEggs(shortcut, {
+    refresh, showPanel: showEggPanel, getWorldBookConfig, getWorldEntries,
+    notify: (kind, message) => toastr[kind](message, undefined, {
+      escapeHtml: true,
+      ...(kind === "success" ? { timeOut: 1600, hideDuration: 150 } : {})
+    })
+  });
   return refresh;
 }
 function ensureFabCenterInViewport() {

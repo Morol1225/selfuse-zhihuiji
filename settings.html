@@ -430,6 +430,19 @@
             <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
         </button>
     </div>
+    <div class="ch-egg-bar" role="group" aria-label="同人图鉴彩蛋" hidden>
+        <button type="button" class="ch-egg-dice" aria-label="抽取彩蛋，长按或按向下键查看详情"
+            aria-expanded="false" aria-controls="ch-egg-details">
+            <i class="fa-solid fa-dice" aria-hidden="true"></i>
+        </button>
+        <button type="button" class="ch-egg-lock" aria-label="锁定当前彩蛋" aria-pressed="mixed">
+            <i class="fa-solid fa-lock-open" aria-hidden="true"></i>
+        </button>
+    </div>
+    <div id="ch-egg-details" class="st-chatu8-precise-ref-popover ch-egg-details" role="region" aria-label="当前彩蛋" hidden tabindex="0">
+        <div class="st-chatu8-precise-ref-heading"></div>
+        <div class="ch-egg-list"></div>
+    </div>
     <div id="st-chatu8-precise-ref-popover" class="st-chatu8-precise-ref-popover" role="group" aria-label="精准角色组" hidden>
         <div class="st-chatu8-precise-ref-heading">
             <strong>精准角色组</strong>
