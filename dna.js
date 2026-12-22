@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.0';
+const DNA_VERSION = '3.1.1';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -335,11 +335,7 @@ function loadSettings() {
         if (!books.length && typeof v.book === 'string' && v.book.trim()) books = [v.book.trim()];
         let focus = (typeof v.focus === 'string') ? v.focus : '';
         if (books.indexOf(focus) < 0) focus = '';
-        out.sendSel[k] = {
-            books,
-            focus,
-            entries: Array.isArray(v.entries) ? v.entries.filter((x) => typeof x === 'string' && x.trim()) : []
-        };
+        out.sendSel[k] = withSendEntries({ ...v, books, focus }, fixedSendEntries(v));
     }
     /* v2.9.30：档案字段「ip」改名「同人标签」。
        旧档案里的 ip 值搬过去（「同人标签」已经有值就不覆盖），旧键删掉；
@@ -8395,6 +8391,23 @@ let sendEntriesCache = [];
 
 /* 老版本是全局一份（S.sendBook / S.sendEntries）。第一次用到这一页时迁进当前分库，
    只迁一次；迁完就清空那两个字段，以后完全按 sendSel 走。 */
+// 图鉴 6.8.3+ 同步白名单时把 entries 改写为 always，并删除 entries。
+// 兼容已保存的数据和本次会话中的直接改写。filter 是条件触发，不能当作常驻发送。
+function fixedSendEntries(sel) {
+    const list = Array.isArray(sel.always) ? sel.always : sel.entries;
+    return Array.isArray(list) ? [...new Set(list.filter(x => typeof x === 'string' && x.trim()))] : [];
+}
+
+function withSendEntries(sel, entries) {
+    const next = { ...sel };
+    delete next.book;
+    if (Array.isArray(sel.always) || Array.isArray(sel.filter) || sel.live) {
+        next.always = entries;
+        delete next.entries;
+    } else next.entries = entries;
+    return next;
+}
+
 let sendLegacyMigrated = false;
 function migrateSendSelOnce() {
     if (sendLegacyMigrated) return;
@@ -8407,11 +8420,10 @@ function migrateSendSelOnce() {
     const cur = (S.sendSel[k] && typeof S.sendSel[k] === 'object') ? S.sendSel[k] : { books: [], focus: '', entries: [] };
     const books = Array.isArray(cur.books) ? cur.books.slice() : (cur.book ? [cur.book] : []);
     if (!books.length && legacyBook) books.push(legacyBook);
-    S.sendSel[k] = {
-        books,
-        focus: (typeof cur.focus === 'string' && books.indexOf(cur.focus) >= 0) ? cur.focus : '',
-        entries: (Array.isArray(cur.entries) && cur.entries.length) ? cur.entries : legacyEntries.slice()
-    };
+    const entries = fixedSendEntries(cur);
+    const focus = books.includes(cur.focus) ? cur.focus : '';
+    S.sendSel[k] = withSendEntries({ ...cur, books, focus },
+        entries.length || Array.isArray(cur.always) ? entries : legacyEntries.slice());
     S.sendEntries = [];
     S.sendBook = '';
     saveSettings(true);
@@ -8430,7 +8442,7 @@ function sendSelOf(key) {
            老数据进来就当成「只选了那一本」，勾选原样留着 */
         let books = Array.isArray(cur.books) ? cur.books.filter((x) => typeof x === 'string' && x) : [];
         if (!books.length && typeof cur.book === 'string' && cur.book) books = [cur.book];
-        let entries = Array.isArray(cur.entries) ? cur.entries : [];
+        let entries = fixedSendEntries(cur);
         if (S.sendSource !== 'chatu8') {
             books = books.filter(book => book !== ATLAS_RELAY_BOOK);
             entries = entries.filter(key => !String(key).startsWith(ATLAS_RELAY_BOOK + '::'));
@@ -8453,11 +8465,14 @@ function saveSendSel(patch) {
     let focus = (typeof p.focus === 'string') ? p.focus : cur.focus;
     if (books.indexOf(focus) < 0) focus = '';
     if (!S.sendSel || typeof S.sendSel !== 'object') S.sendSel = {};
-    S.sendSel[k] = {
-        books,
-        focus,
-        entries: Array.isArray(p.entries) ? p.entries : cur.entries
-    };
+    const stored = S.sendSel[k] || {};
+    const entries = Array.isArray(p.entries) ? p.entries : cur.entries;
+    // 编辑建档勾选时保留图鉴自己维护的中转书和条目，只在读取时隔离。
+    const relay = S.sendSource !== 'chatu8' && stored.books?.includes(ATLAS_RELAY_BOOK);
+    const hidden = relay ? fixedSendEntries(stored).filter(key => key.startsWith(ATLAS_RELAY_BOOK + '::')) : [];
+    S.sendSel[k] = withSendEntries({
+        ...stored, books: relay ? [...new Set([...books, ATLAS_RELAY_BOOK])] : books, focus
+    }, [...new Set([...entries, ...hidden])]);
     saveSettings(true);
 }
 

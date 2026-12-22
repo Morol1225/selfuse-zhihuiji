@@ -18,7 +18,7 @@ function fixture(saved = {}) {
     };
     return runInNewContext(source + '\n({S,ctx:getContext(),settings:extension_settings, tplFields, tplDetailFields, ' +
         'buildContent,buildRecordPrompt,buildSendBlock,parseProfileList,normalizeProfile,hasFanworkSource,' +
-        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,sendSelOf,stWorldEntries,photoPromptFor})', env);
+        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
 }
 
 test('original-only defaults and existing presets preserve card locks and import names', async () => {
@@ -125,4 +125,35 @@ test('retired identity fields in a custom template stay on disk but do not go to
     assert.equal(d.tplFields().join(), '姓名,眼色,昵称');
     assert.equal(d.S.dnaTemplates.custom.fields.length, 5);
     assert.doesNotMatch(d.buildContent({ 姓名: '云岚', 同人标签: 'hidden', IP: 'hidden' }), /hidden/);
+});
+
+test('Atlas 6.8.4 remapping, editing, reload and explicit clear preserve the correct per-chat selection', () => {
+    const relay = '【同人图鉴_动态绿灯】', k = 'A.png::one';
+    const d = fixture({ sendSel: { [k]: { books: ['Alpha', 'Bravo'], entries: ['Alpha::1', 'Bravo::2'] } } });
+    const before = d.sendSelOf().entries.join();
+    const modern = { books: ['Alpha', 'Bravo', relay], focus: 'Bravo', always: ['Alpha::1', 'Bravo::2', relay + '::3'],
+        filter: ['Bravo::4'], live: { Alpha: true } };
+    d.S.sendSel[k] = modern;
+    assert.equal(d.sendSelOf().entries.join(), before);
+    const rows = [...modern.always, ...modern.filter].map(key => ({ key, title: key, content: key }));
+    assert.match(d.sendWorldDataText(rows), /Alpha::1.*\n.*\n\n.*Bravo::2/);
+    assert.doesNotMatch(d.sendWorldDataText(rows), /动态绿灯|Bravo::4/);
+    d.saveSendSel({ entries: ['Alpha::1'] });
+    const loaded = fixture(JSON.parse(JSON.stringify(d.S)));
+    assert.equal(loaded.sendSelOf().entries.join(), 'Alpha::1');
+    assert.equal(loaded.S.sendSel[k].always.join(), 'Alpha::1,' + relay + '::3');
+    assert.equal(loaded.S.sendSel[k].filter.join(), 'Bravo::4');
+    assert.equal(loaded.S.sendSel[k].live.Alpha, true);
+    loaded.saveSendSel({ entries: [] });
+    assert.equal(loaded.sendSelOf().entries.length, 0);
+    loaded.ctx.chatId = 'two';
+    loaded.saveSendSel({ books: ['Other'], entries: ['Other::5'] });
+    assert.equal(loaded.sendSelOf().entries.join(), 'Other::5');
+    assert.equal(loaded.sendSelOf(k).entries.length, 0);
+});
+
+test('an empty always list takes precedence over obsolete entries on startup', () => {
+    const d = fixture({ sendSel: { 'A.png::one': { books: ['Alpha'], entries: ['Alpha::1'], always: [], filter: ['Alpha::2'] } } });
+    assert.equal(d.sendSelOf().entries.length, 0);
+    assert.ok(!('entries' in d.S.sendSel['A.png::one']));
 });

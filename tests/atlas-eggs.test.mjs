@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { drawAtlasEggs, eggDetails, readEggLock, toggleAtlasLock } from "../atlas-eggs.js";
+import { drawAtlasEggs, eggChanceText, eggDetails, readEggLock, toggleAtlasLock } from "../atlas-eggs.js";
 
 const book = "【同人图鉴_动态绿灯】";
 
@@ -20,6 +20,7 @@ function fixture() {
     }
   };
   const api = {
+    getCfg: () => ({ enabled: true, contentChance: 100 }),
     async rollBatch(count) {
       assert.equal(count, undefined); // Atlas owns the count and weights
       calls.push("draw");
@@ -33,7 +34,7 @@ function fixture() {
     getWorldBookConfig() { calls.push("config"); return config; },
     getWorldEntries: async () => [{ key: ["__同人图鉴_生图彩蛋__"], uid: 2, content: "Rain\nSun" }]
   };
-  return { api, calls, config, draw: () => drawAtlasEggs(api, modal, options, () => true) };
+  return { api, modal, calls, config, draw: (current = () => true) => drawAtlasEggs(api, modal, options, current) };
 }
 
 test("one draw preserves the full Atlas bundle and syncs after initializing the whitelist", async () => {
@@ -91,5 +92,103 @@ test("the Atlas 6.6.1 capture handler does not mistake shortcut clicks for image
   assert.equal(buttons.length, 2);
   for (const button of buttons) {
     assert.doesNotMatch(button, /(draw|gen|redraw|regen|paint|img|生图|重画|画图|插图|刷新)/i);
+  }
+});
+
+test("manual rolls stop at first nonempty bundle, with exactly one relay scan", async () => {
+  const { api, calls, draw } = fixture();
+  const items = api.getActiveBundle();
+  let attempts = 0;
+  api.rollBatch = async count => {
+    assert.equal(count, undefined);
+    return ++attempts === 5 ? items : [];
+  };
+  api.getActiveBundle = () => attempts === 5 ? items : [];
+  assert.equal(await draw(), items);
+  assert.equal(attempts, 5);
+  assert.deepEqual(calls, ["config", "sync"]);
+});
+
+test("five empty draws keep the relay untouched and never replay a partial history", async () => {
+  const { api, draw, calls } = fixture();
+  const items = api.getActiveBundle();
+  let attempts = 0;
+  api.getCfg = () => ({ enabled: true, contentChance: 30, onlyNew: true });
+  api.getActiveBundle = () => attempts ? [] : items;
+  api.rollBatch = async () => { attempts++; return []; };
+  await assert.rejects(draw(), /5 次未抽到.*未覆盖.*概率.*仅抽新增/);
+  assert.equal(attempts, 5);
+  assert.deepEqual(calls, ["config"]);
+});
+
+test("disabled probabilities or outfit sources do not clear the active selection", async () => {
+  const { api, draw, calls } = fixture();
+  const cfg = { enabled: true, contentChance: 0, outfitChance: 0, personaChance: 0 };
+  api.getCfg = () => cfg;
+  await assert.rejects(draw(), /均为 0%/);
+  Object.assign(cfg, { outfitChance: 60, useCodexOutfits: false, useAtlasOutfits: false });
+  await assert.rejects(draw(), /服装来源/);
+  assert.deepEqual(calls, ["config", "config"]);
+  assert.equal(eggChanceText(cfg), "主题 0% · 服装 60% · 人设 0%");
+});
+
+test("chat switches and API errors stop immediately, without another roll or sync", async () => {
+  const { api, draw, calls } = fixture();
+  let attempts = 0;
+  api.rollBatch = async () => { attempts++; return []; };
+  await assert.rejects(draw(() => !attempts), /切换/);
+  api.rollBatch = async () => { attempts++; throw new Error("IndexedDB"); };
+  await assert.rejects(draw(), /IndexedDB/);
+  assert.equal(attempts, 2);
+  assert.ok(!calls.includes("sync"));
+});
+
+test("only an exact single-egg snapshot may be reused after five misses", async () => {
+  for (const mode of ["same", "different", "multiple", "changed count"]) {
+    const { api, modal, draw, calls } = fixture();
+    const [first, second] = api.getActiveBundle();
+    let active = mode === "multiple" ? [first, second] : [first];
+    const last = { id: first.id, snapshot: first, payload: api.buildPayload(first) };
+    if (mode === "different") last.snapshot = { ...first, title: "Different outfit" };
+    let reuse = 0, attempts = 0;
+    api.getHistory = () => [last];
+    api.getActiveBundle = () => active;
+    api.rollBatch = async () => { attempts++; return active = []; };
+    const query = modal.querySelector;
+    const tab = { classList: { contains: () => true } };
+    modal.querySelector = selector => {
+      switch (selector) {
+        case '.fg-tab[data-tab="eggs"]':
+        case ".fg-tab.active": return tab;
+        case "#fg_egg_history_toggle":
+        case "#fg_egg_history_panel": return {};
+        case '[data-egg-bundle-cnt="1"].is-picked': return mode === "changed count" ? null : {};
+        case '.fg-egg-hist-reuse[data-hidx="0"]':
+          return { click() { reuse++; active = [last.snapshot]; } };
+        default: return query(selector);
+      }
+    };
+    await assert.rejects(draw(), mode === "same" ? /已复用/ : /未覆盖/);
+    assert.equal(reuse, mode === "same" ? 1 : 0);
+    assert.equal(attempts, 5);
+    assert.deepEqual(calls, ["config"]);
+  }
+});
+
+test("empty pool and disabled weights have different diagnostics", async () => {
+  for (const missing of [true, false]) {
+    const { api, modal, draw } = fixture();
+    api.rollBatch = async () => [];
+    api.getActiveBundle = () => [];
+    const query = modal.querySelector;
+    const tab = { classList: { contains: () => true } };
+    modal.querySelector = selector => {
+      if (selector.startsWith(".fg-tab")) return tab;
+      if (selector === "#fg_egg_history_toggle") return {};
+      if (selector === ".fg-egg-dist-card") return missing ? null : { querySelector: () => null };
+      if (selector.includes("data-goto-cloud-center")) return {};
+      return query(selector);
+    };
+    await assert.rejects(draw(), missing ? /云端资源中心/ : /权重与分类管理/);
   }
 });

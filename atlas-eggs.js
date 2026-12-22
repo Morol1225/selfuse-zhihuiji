@@ -55,14 +55,99 @@ export async function toggleAtlasLock(modal, stillCurrent) {
   }
 }
 
+const MAX_DRAWS = 5;
+
+function eggChances(cfg) {
+  const clamp = value => Math.min(100, Math.max(0, Number(value) || 0));
+  return [clamp(cfg.contentChance ?? 100), clamp(cfg.outfitChance), clamp(cfg.personaChance)];
+}
+
+export function eggChanceText(cfg) {
+  const [content, outfit, persona] = eggChances(cfg);
+  return `主题 ${content}% · 服装 ${outfit}% · 人设 ${persona}%` + (cfg.onlyNew ? " · 仅抽新增" : "");
+}
+
+// Atlas 6.8.4 clears its active bundle on an empty roll. Its history can
+// restore one snapshot only. Never replace a multi-egg bundle with its head.
+async function reuseLastEgg(api, modal, before, stillCurrent) {
+  if (before.length !== 1) return false;
+  const last = api.getHistory()[0];
+  const payload = api.buildPayload(before[0]).trim();
+  if (!last?.snapshot || last.payload !== payload || String(last.id) !== String(before[0].id)
+      || api.buildPayload(last.snapshot).trim() !== payload) return false;
+  const toggle = () => modal.querySelector("#fg_egg_history_toggle");
+  const openedHere = !modal.querySelector("#fg_egg_history_panel");
+  if (openedHere) toggle()?.click();
+  try {
+    const button = await waitFor(() => !stillCurrent() || modal.querySelector('.fg-egg-hist-reuse[data-hidx="0"]'), 1500);
+    if (!button || !stillCurrent() || api.getHistory()[0] !== last || api.getActiveBundle().length
+        || !api.getCfg().enabled || !modal.querySelector('[data-egg-bundle-cnt="1"].is-picked')) return false;
+    button.click();
+    const current = api.getActiveBundle();
+    return current.length === 1 && api.buildPayload(current[0]).trim() === payload;
+  } finally {
+    if (openedHere && stillCurrent() && modal.querySelector("#fg_egg_history_panel")) toggle()?.click();
+  }
+}
+
+async function emptyDrawMessage(api, modal, before, stillCurrent) {
+  const cfg = api.getCfg();
+  const chances = eggChances(cfg);
+  let hint = chances.includes(100)
+    ? "请检查参与抽取的素材包、分类权重和屏蔽项"
+    : "可能是本轮概率未命中，建议把主题内容调至 100% 并检查参与抽取的素材";
+  let restored = false;
+  // The public API has no pool counts. Read Atlas's own distribution on
+  // failure only, without accessing its database or modifying its weights.
+  const tab = modal.querySelector('.fg-tab[data-tab="eggs"]');
+  const previous = modal.querySelector(".fg-tab.active");
+  if (tab && previous) {
+    const active = () => stillCurrent() && tab.classList.contains("active");
+    if (tab !== previous) tab.click();
+    try {
+      await waitFor(() => !active() || modal.querySelector("#fg_egg_history_toggle"), 2000);
+      if (active()) {
+        const dist = modal.querySelector(".fg-egg-dist-card");
+        if (dist && !dist.querySelector(".fg-egg-dist-seg")) hint = "图鉴彩蛋包没有参与抽取的条目，请检查「权重与分类管理」";
+        else if (!dist && modal.querySelector("#fg_pane_eggs [data-goto-cloud-center]")) hint = "本地彩蛋包不可用，请在图鉴「云端资源中心」同步";
+        restored = await reuseLastEgg(api, modal, before, active);
+      }
+    } finally {
+      if (tab !== previous && previous.isConnected && active()) previous.click();
+    }
+  }
+  if (!stillCurrent()) return "图鉴或聊天已切换，已停止抽取";
+  const result = restored ? "，已复用上次彩蛋" : before.length && !api.getActiveBundle().length ? "，未覆盖原世界书，图鉴待命彩蛋已清空" : "";
+  return `连续 ${MAX_DRAWS} 次未抽到彩蛋${result}。${hint}${cfg.onlyNew ? "，可尝试关闭「仅抽新增」" : ""}。`;
+}
+
+async function rollWithRetries(api, modal, stillCurrent) {
+  const before = api.getActiveBundle();
+  for (let i = 0; i < MAX_DRAWS; i++) {
+    if (!stillCurrent()) throw new Error("图鉴或聊天已切换，已停止抽取");
+    const cfg = api.getCfg();
+    if (!cfg.enabled) throw new Error("请先在同人图鉴的彩蛋页开启「彩蛋注入」");
+    const [content, outfit, persona] = eggChances(cfg);
+    if (!content && !persona && !outfit) throw new Error("三项抽取概率均为 0%，请在图鉴彩蛋页开启至少一项");
+    if (!content && !persona && cfg.useCodexOutfits === false && cfg.useAtlasOutfits === false) {
+      throw new Error("当前只抽服装，但两个服装来源均已关闭，请在图鉴彩蛋页启用服装来源");
+    }
+    const drawn = await api.rollBatch(undefined, "智绘姬悬浮抽取");
+    if (!stillCurrent()) throw new Error("图鉴或聊天已切换，已停止抽取");
+    if (!Array.isArray(drawn)) throw new Error("图鉴抽取接口返回异常，请检查图鉴版本");
+    if (drawn.length) return drawn;
+    if (api.getActiveBundle().length) throw new Error("未抽到新彩蛋，图鉴已有待命彩蛋，已停止补抽");
+  }
+  throw new Error(await emptyDrawMessage(api, modal, before, stillCurrent));
+}
+
 export async function drawAtlasEggs(api, modal, { getWorldBookConfig, getWorldEntries }, stillCurrent) {
   const scan = modal.querySelector("#fg_quick_scan");
   if (!scan || scan.disabled) throw new Error("图鉴扫描暂不可用，请稍后再试");
   // Initialize the same selections used by the Send Data page before Atlas writes its whitelist.
   const config = getWorldBookConfig();
-  const drawn = await api.rollBatch(undefined, "智绘姬悬浮抽取");
-  if (!stillCurrent()) throw new Error("同人图鉴已切换，请重新检查彩蛋");
-  if (!drawn?.length) throw new Error("未抽到彩蛋，请检查图鉴素材包和抽取权重");
+  const drawn = await rollWithRetries(api, modal, stillCurrent);
+  if (scan.disabled || !api.getCfg().enabled) throw new Error("已抽取，图鉴扫描或彩蛋注入已关闭，未同步");
   scan.click();
   modal.querySelector('.fg-tab.active[data-tab="eggs"]')?.click();
   const expected = drawn.map(item => api.buildPayload(item).split("\n").slice(2).join("\n").trim());
@@ -106,6 +191,8 @@ export function initAtlasEggs(shortcut, options) {
     const cfg = api.getCfg();
     status.textContent = !cfg.enabled ? "注入已关闭" : locked ? "已锁定" : cfg.autoRotateOnImage ? "自动换新" : "手动换新";
     details.querySelector(".st-chatu8-precise-ref-heading").replaceChildren(title, status);
+    const chances = document.createElement("section");
+    chances.textContent = eggChanceText(cfg);
     const cards = list.map(egg => {
       const card = document.createElement("section");
       const name = document.createElement("strong");
@@ -118,7 +205,7 @@ export function initAtlasEggs(shortcut, options) {
       }
       return card;
     });
-    details.querySelector(".ch-egg-list").replaceChildren(...cards);
+    details.querySelector(".ch-egg-list").replaceChildren(chances, ...cards);
   }
 
   function update() {
@@ -172,7 +259,8 @@ export function initAtlasEggs(shortcut, options) {
   async function act(isDraw) {
     if (busy || !api) return;
     const target = api;
-    const stillCurrent = () => getApi() === target && api === target && modal?.isConnected;
+    const chat = options.getChatKey?.();
+    const stillCurrent = () => getApi() === target && api === target && modal?.isConnected && options.getChatKey?.() === chat;
     showPanel(false);
     busy = true;
     bar.setAttribute("aria-busy", "true");

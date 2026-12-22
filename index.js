@@ -17171,6 +17171,10 @@ function initFabPreciseReference(fab) {
   window.addEventListener("resize", schedulePosition);
   if (eggBar && draw && details) initAtlasEggs(shortcut, {
     refresh, showPanel: showEggPanel, getWorldBookConfig, getWorldEntries,
+    getChatKey: () => {
+      const ctx = getContext();
+      return JSON.stringify([ctx.groupId, ctx.characterId, ctx.chatId || ctx.getCurrentChatId?.()]);
+    },
     notify: (kind, message) => toastr[kind](message, undefined, {
       escapeHtml: true,
       ...(kind === "success" ? { timeOut: 1600, hideDuration: 150 } : {})
