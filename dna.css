@@ -1544,7 +1544,7 @@
     display: none !important;
 }
 
-/* 同人资料库 / 世界书生成这种「标题 + 一排按钮」的头部：收起时只留标题和折叠箭头，
+/* 世界书生成这种「标题 + 一排按钮」的头部：收起时只留标题和折叠箭头，
    导入 / 导出 / 新增 / 恢复内置这些按钮一起藏起来，展开再用 */
 #st-chatu8-settings #dna-tab .dna-fold.dna-folded > .dna-fold-head .dna-sec-actions > *:not(.dna-fold-btn) {
     display: none !important;
@@ -1653,53 +1653,6 @@
 }
 .dna-mobile .dna-item-alias { font-size: 0.66rem; margin-left: 4px; }
 
-/* ---------- 同人资料库 / 按世界书生成：条目列表 ---------- */
-#st-chatu8-settings #dna-tab .dna-lib-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 7px 10px;
-    margin-bottom: 5px;
-    border-radius: 6px;
-    border: 1px solid transparent;
-    background: var(--st-chatu8-bg-tertiary, rgba(128, 128, 128, 0.12));
-    transition: border-color 0.16s;
-}
-#st-chatu8-settings #dna-tab .dna-lib-row.is-on {
-    border-color: var(--dna-ok-line, rgba(80, 200, 120, 0.45));
-}
-#st-chatu8-settings #dna-tab .dna-lib-check {
-    flex: none;
-    padding-top: 2px;
-    line-height: 1;
-}
-#st-chatu8-settings #dna-tab .dna-lib-main {
-    flex: 1 1 auto;
-    min-width: 0;
-}
-#st-chatu8-settings #dna-tab .dna-lib-name {
-    font-size: 0.86rem;
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-#st-chatu8-settings #dna-tab .dna-lib-meta {
-    font-size: 0.72rem;
-    color: var(--SmartThemeQuoteColor, #9aa4b2);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-#st-chatu8-settings #dna-tab .dna-lib-row .dna-mini {
-    flex: none;
-}
-#st-chatu8-settings #dna-tab .dna-lib-row + .dna-empty {
-    margin-top: 4px;
-}
-.dna-mobile .dna-lib-name { font-size: 0.8rem; }
-.dna-mobile .dna-lib-meta { font-size: 0.68rem; }
-
 /* ---------- 从世界书添加条目：弹窗里的挑选列表 ---------- */
 .st-chatu8-edit-backdrop .dna-wb-pick-list {
     max-height: 46vh;
@@ -1749,7 +1702,7 @@
 
 
 /* ==========================================================================
-   条目样式重构（档案库人物 / 同人资料库 / 上下文预设 / 世界书条目）
+   条目样式重构（档案库人物 / 上下文预设 / 世界书条目）
    统一成智绘姬本体那种「一张张卡片」：细边框 + 浅底 + 圆角；
    勾选 / 选中状态用主色描边 + 主色淡底 + 左侧竖条；
    手机上一行放不下时，名字独占一行、操作按钮落到第二行，
@@ -1854,58 +1807,6 @@
     line-height: 1;
 }
 
-/* ---------- 同人资料库 / 世界书：条目 ---------- */
-#st-chatu8-settings #dna-tab .dna-lib-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 9px;
-    padding: 9px 11px;
-    margin-bottom: 0;
-    border-radius: 10px;
-    border: 1px solid var(--st-chatu8-border-color, rgba(128, 128, 128, 0.28));
-    background: var(--st-chatu8-bg-secondary, rgba(128, 128, 128, 0.1));
-    transition: border-color 0.16s, background 0.16s, box-shadow 0.16s;
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-row:hover {
-    border-color: var(--dna-accent-line);
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-row.is-on {
-    border-color: var(--dna-accent);
-    background: var(--dna-accent-soft);
-    box-shadow: inset 3px 0 0 var(--dna-accent);
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-check input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
-    margin: 0;
-    cursor: pointer;
-    accent-color: var(--dna-accent);
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-name {
-    font-size: 0.9rem;
-    font-weight: 600;
-    line-height: 1.35;
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-meta {
-    font-size: 0.72rem;
-    line-height: 1.35;
-    color: var(--st-chatu8-text-secondary, #9aa4b2);
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-row > .dna-mini {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 34px;
-    height: 26px;
-    line-height: 1;
-}
-
 /* ---------- 上下文预设 / 世界书条目（同一种行结构） ---------- */
 /* 这里保持块布局：改成 flex 列的话，配合上面的 max-height 会把条目压扁 */
 #st-chatu8-settings #dna-tab .dna-entries {
@@ -1992,33 +1893,6 @@
     padding: 0 10px;
 }
 
-#st-chatu8-settings #dna-tab.dna-mobile .dna-lib-row {
-    flex-wrap: wrap;
-    row-gap: 6px;
-}
-
-#st-chatu8-settings #dna-tab.dna-mobile .dna-lib-main {
-    flex: 1 1 calc(100% - 34px);
-}
-
-#st-chatu8-settings #dna-tab.dna-mobile .dna-lib-name {
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
-    word-break: break-word;
-    font-size: 0.9rem;
-}
-
-#st-chatu8-settings #dna-tab.dna-mobile .dna-lib-meta {
-    white-space: normal;
-}
-
-#st-chatu8-settings #dna-tab.dna-mobile .dna-lib-row > .dna-mini {
-    margin-left: auto;
-    height: 30px;
-    min-width: 44px;
-}
-
 #st-chatu8-settings #dna-tab.dna-mobile .dna-entry {
     padding: 9px 10px;
     gap: 8px;
@@ -2040,7 +1914,7 @@
    细边框 + 浅底 + 10px 圆角卡片，hover 主色描边，
    勾选/选中 = 主色描边 + 主色淡底 + 左侧竖条；
    列表滚动容器里的子项一律不收缩，条目永远不会被压扁叠在一起。
-   覆盖范围：档案库人物 / 同人资料库 / 世界书条目 / 上下文预设 /
+   覆盖范围：档案库人物 / 世界书条目 / 上下文预设 /
              列表小标题条 / 世界书挑选弹窗 / 详情字段 / 信息行 / 日志行 / 空态
    ========================================================================== */
 
@@ -2369,14 +2243,6 @@
 #st-chatu8-settings #dna-tab .dna-entry-item.is-on {
     border-color: var(--dna-ok-line, rgba(80, 200, 120, 0.45));
     box-shadow: inset 3px 0 0 var(--dna-ok-line, rgba(80, 200, 120, 0.55));
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-row {
-    transition: border-color 0.16s, box-shadow 0.16s, background-color 0.16s;
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-row:hover {
-    border-color: var(--st-chatu8-accent-secondary, rgba(128, 128, 128, 0.6));
 }
 
 /* ==========================================================================
@@ -3152,88 +3018,6 @@ dialog.dna-modal-mask::backdrop {
     flex: 0 0 auto;
 }
 
-/* ==========================================================================
-   电脑版（#dna-tab.dna-desktop）：同人资料库 / 世界书生成 的排版
-   手机上这里是一条竖直窄栏，桌面上大半宽度都白放着。电脑版改成：
-     · 搜索 与 分类 并排两列
-     · 条目列表铺成多列（auto-fill 自适应：面板一窄就自己退回单列，
-       所以不需要再拿写死的媒体查询卡宽度）
-     · 面板限宽居中，宽屏上一行别拉得太开
-   全部只在 .dna-desktop 下生效，手机版一个像素都不动。
-   ========================================================================== */
-#st-chatu8-settings #dna-tab .dna-lib-filters {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 10px;
-    align-items: start;
-}
-
-#st-chatu8-settings #dna-tab .dna-lib-filters > .st-chatu8-field {
-    margin-bottom: 0;
-}
-
-#st-chatu8-settings #dna-tab.dna-desktop .dna-lib-filters {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-}
-
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"],
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] {
-    width: 100%;
-    max-width: 1180px;
-    margin-left: auto;
-    margin-right: auto;
-}
-
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-list,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
-    align-content: start;
-    align-items: start;
-    gap: 8px;
-    max-height: 560px;
-}
-
-/* 「读取中…」/「没有匹配的条目」这类空态横跨整行，别缩在一列里 */
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-list > .dna-empty,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-list > .dna-empty {
-    grid-column: 1 / -1;
-}
-
-/* 多列之后每条不需要自己的底边距，间距交给 grid 的 gap */
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-lib-row,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-lib-row {
-    margin: 0;
-}
-
-/* 长名字 / 长预览在窄列里允许折行，但别把格子撑爆 */
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-lib-name,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-lib-name {
-    overflow-wrap: anywhere;
-}
-
-
-/* ---------------------------- 分类下拉翻页条 ---------------------------- */
-/* 分类近万个，下拉每页 1000 个。这条独占一行（100% 宽 + 上边虚线），
-   不和上面的下拉 / 分类操作按钮挤在同一条线上 */
-#st-chatu8-settings #dna-tab .dna-ippager {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 5px;
-    width: 100%;
-    margin-top: 10px;
-    padding: 10px 0 0;
-    border-top: 1px dashed var(--st-chatu8-border-color, rgba(128, 128, 128, .3));
-}
-#st-chatu8-settings #dna-tab .dna-ippager .dna-page-info {
-    margin-left: 6px;
-    font-size: .76rem;
-    opacity: .7;
-    white-space: nowrap;
-}
-
 /* 2026-12-02 Codex：接入角色 DNA 3.0 的楼层按钮、版本状态和署名。 */
 /* 消息栏「档案生成」按钮 */
 .dna-mes-btn {
@@ -3292,17 +3076,6 @@ dialog.dna-modal-mask::backdrop {
 #st-chatu8-settings #dna-tab .dna-item-name-row .dna-copy-to-local{flex:0 0 auto;margin-left:auto;display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;font-size:.74rem;line-height:1;cursor:pointer;border-radius:6px;border:1px solid var(--st-chatu8-accent-primary,#4a90e2);color:var(--st-chatu8-accent-primary,#4a90e2);background:transparent}
 #st-chatu8-settings #dna-tab .dna-item-name-row .dna-copy-to-local:hover{background:var(--st-chatu8-accent-primary,#4a90e2);border-color:var(--st-chatu8-accent-primary,#4a90e2);color:var(--st-chatu8-text-highlight,#fff)}
 #st-chatu8-settings #dna-tab .dna-item-name-row .dna-copy-to-local i{font-size:.72rem}
-/* 同人库三个栏位：分类（角色）/ 作品 / 服装 */
-#st-chatu8-settings #dna-tab .dna-view-tabs{display:flex;gap:6px;margin:0 0 8px}
-#st-chatu8-settings #dna-tab .dna-view-tab{flex:1 1 0;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 8px;border:1px solid var(--st-chatu8-border-color,rgba(128,128,128,.3));border-radius:8px;background:transparent;color:inherit;font-size:.85rem;line-height:1;cursor:pointer;transition:border-color .16s,background-color .16s,color .16s}
-#st-chatu8-settings #dna-tab .dna-view-tab:hover{border-color:var(--st-chatu8-accent-secondary,rgba(128,128,128,.6))}
-#st-chatu8-settings #dna-tab .dna-view-tab.active{border-color:var(--st-chatu8-accent-primary,#4a90e2);color:var(--st-chatu8-accent-primary,#4a90e2);background:rgba(74,144,226,.12)}
-#st-chatu8-settings #dna-tab .dna-view-tab i{font-size:.8rem}
-/* 资料库下载进度条 */
-#st-chatu8-settings #dna-tab .dna-ranobe-progress{margin:0 0 8px}
-#st-chatu8-settings #dna-tab .dna-progress-bar{height:6px;border-radius:999px;background:var(--st-chatu8-border-color,rgba(128,128,128,.25));overflow:hidden}
-#st-chatu8-settings #dna-tab .dna-progress-bar>i{display:block;height:100%;border-radius:999px;background:var(--st-chatu8-accent-primary,#4a90e2);transition:width .25s}
-#st-chatu8-settings #dna-tab .dna-progress-text{margin-top:4px;font-size:.78rem;opacity:.75;word-break:break-all}
 /* 发送数据的勾选行：32px 一行，自绘方框 + 选中左侧色条 + 胶囊标签，
    跟档案库别处的圆角卡片风格一致，但比通用条目行矮一半 */
 #st-chatu8-settings #dna-tab .dna-entries[data-dna="sendBookList"],
@@ -3432,54 +3205,3 @@ dialog.dna-modal-mask::backdrop {
     justify-content:center;
     font-size:.8rem
 }
-/* 路径导航（分类 ▸ 作品 ▸ 角色） */
-#st-chatu8-settings #dna-tab .dna-lib-crumb{
-    display:flex;
-    align-items:center;
-    gap:7px;
-    flex-wrap:wrap;
-    margin:0 0 10px;
-    min-height:26px;
-    font-size:.8rem
-}
-#st-chatu8-settings #dna-tab .dna-lib-crumb:empty{display:none}
-#st-chatu8-settings #dna-tab .dna-crumb-back{
-    display:inline-flex;
-    align-items:center;
-    gap:5px;
-    border:0;
-    padding:5px 11px;
-    border-radius:999px;
-    background:rgba(74,144,226,.16);
-    color:inherit;
-    font-size:.78rem;
-    cursor:pointer;
-    transition:background-color .14s
-}
-#st-chatu8-settings #dna-tab .dna-crumb-back:hover{background:rgba(74,144,226,.3)}
-#st-chatu8-settings #dna-tab .dna-crumb-back i{font-size:.7rem}
-#st-chatu8-settings #dna-tab .dna-crumb-cur{
-    display:inline-flex;
-    align-items:baseline;
-    gap:6px;
-    min-width:0;
-    overflow:hidden;
-    text-overflow:ellipsis;
-    white-space:nowrap;
-    font-weight:600
-}
-#st-chatu8-settings #dna-tab .dna-crumb-n{
-    font-size:.72rem;
-    font-weight:400;
-    opacity:.55
-}
-#st-chatu8-settings #dna-tab .dna-crumb-sep{opacity:.3;font-size:.8rem}
-/* 主返回按钮（角色页回作品列表）：实心，绝对不会看漏 */
-#st-chatu8-settings #dna-tab .dna-crumb-back-main{
-    background:rgba(74,144,226,.92);
-    color:#fff;
-    font-weight:600;
-    padding:6px 14px;
-    box-shadow:0 1px 7px rgba(74,144,226,.4)
-}
-#st-chatu8-settings #dna-tab .dna-crumb-back-main:hover{background:rgba(74,144,226,1)}

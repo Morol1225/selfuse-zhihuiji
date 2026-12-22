@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.0.8';
+const DNA_VERSION = '3.1.0';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -82,10 +82,8 @@ const DEFAULTS = {
     globalOffCards: {},
     defaultPresetLib: '',
     defaultPresetGen: '',
-    defaultPresetRanobe: '',
     stProxyLib: false,
     stProxyGen: false,
-    stProxyRanobe: false,
     followMode: 'chat',        // 档案按什么分库：global=全局共用一份 / card=跟随角色卡（同卡各存档共用） / chat=跟随角色卡存档（每个存档一份）
     updateExisting: true,      // AI自动更新档案库：同名角色按当前剧情更新
     libStream: true,           // 档案库流式输出：开着能实时看到 AI 写的字；关掉就等整段回来（只影响档案库）
@@ -169,25 +167,13 @@ const DEFAULTS = {
     genTxtChunk: 3000,         // 分段生成tokens上限：一条请求最多吃多少 token；0 = 不分段
     genTxtPart: 0,             // 0 = 全部段依次生成；1..N = 只生成第 N 段
     records: {},               // 内置存储：{ 卡片key: { card, entries: { 角色名: 档案 } } }
-    /* 同人资料库：内置库是插件里的一份静态文件（1130 条，不塞进 settings），
-       这里只存「用户改了什么」——编辑覆盖 / 新增 / 删除 / 勾选 / 额外要求。 */
-    ranobe: null,              // 结构见 loadSettings 里的 normLib
-    ranobeBuiltinSrc: 'remote',  // 内置库来源：'remote' = 从远程资料库下载，'custom' = 用户导入的那份（存 IndexedDB）
-    wbLib: null,               // 按世界书生成：同样一套（数据源是当前角色卡世界书）
-    presetsRanobe: {},         // 同人库 / 世界书页签共用的上下文预设库
-    ranobePresetName: '',      // 当前选中的同人预设名
-    ranobePresetEnabled: false,// 用预设组装（否则用内置 batchPrompt）
-    ranobePresetMergeSystem: false,
-    seedRanobePreset: '',      // 内置同人预设装过没有
-    seedRanobePresetVer: '',
-    llmProfileRanobe: '',      // 同人库用哪份 LLM 配置（空 = 跟着手动生成）
     ipTagMigrated: false,      // 档案字段「ip」改名「同人标签」的旧数据迁移只做一次
     fusionDnaRemoteVersion: '', // 本融合版仓库发布的档案库版本
 };
 
 /* 这几块默认收起（第一次进来看到的是收起状态）；没列在这里的块默认展开。
    状态本身存在 S.folds 里，退出再进来照旧——「上次是展开，下次还是展开」。 */
-const FOLD_DEFAULT_FOLDED = { libAI: true, genAI: true, ranobeAI: true, archBan: false };
+const FOLD_DEFAULT_FOLDED = { libAI: true, genAI: true, archBan: false };
 
 /* 旧版本里插件自己存过一份 API 配置，现在统一用智绘姬那份，这些键直接丢掉 */
 const LEGACY_KEYS = ['worldbookName', 'useChatu8LLM', 'apiFormat', 'apiUrl', 'apiKey', 'model', 'modelCache', 'temperature', 'maxTokens'];
@@ -258,6 +244,10 @@ function loadSettings() {
     const saved = (extension_settings && extension_settings[MODULE]) || {};
     const out = {};
     for (const k in DEFAULTS) out[k] = (saved[k] === undefined || saved[k] === null) ? DEFAULTS[k] : saved[k];
+    // 兼容回退：只保留旧用户已有的资料库设置，不创建、加载或修改旧库。
+    for (const key of Object.keys(saved)) {
+        if (/ranobe/i.test(key) || key === 'wbLib') out[key] = saved[key];
+    }
     /* 老版本遗留字段，直接丢掉 */
     for (const k of LEGACY_KEYS) delete out[k];
     if (!out.records || typeof out.records !== 'object' || Array.isArray(out.records)) out.records = {};
@@ -350,44 +340,6 @@ function loadSettings() {
             focus,
             entries: Array.isArray(v.entries) ? v.entries.filter((x) => typeof x === 'string' && x.trim()) : []
         };
-    }
-    /* 同人资料库 / 按世界书生成：两套结构一样的用户层（内置本体是插件里的静态文件） */
-    const normLib = (v, withVer) => {
-        const o = (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
-        const strs = (x) => (Array.isArray(x) ? x.filter((y) => typeof y === 'string' && y) : []);
-        const rec = {
-            edits: (o.edits && typeof o.edits === 'object' && !Array.isArray(o.edits)) ? Object.assign({}, o.edits) : {},
-            added: (Array.isArray(o.added) ? o.added : []).filter((x) => x && typeof x === 'object').map((x) => Object.assign({}, x)),
-            deleted: strs(o.deleted),
-            sel: strs(o.sel),
-            req: typeof o.req === 'string' ? o.req : '',
-            q: typeof o.q === 'string' ? o.q : '',
-            /* 下面这几个是界面状态。以前白名单里没有它们，一刷新「作品 / 服装」栏位、
-               选中的分类、翻到第几页就全退回默认了（分类筛选看着像没生效）。 */
-            ip: typeof o.ip === 'string' ? o.ip : '',
-            ipPage: (parseInt(o.ipPage, 10) >= 1) ? parseInt(o.ipPage, 10) : 1,
-            page: (parseInt(o.page, 10) >= 1) ? parseInt(o.page, 10) : 1,
-            view: (o.view === 'work' || o.view === 'outfit') ? o.view : 'cat',
-            ipAlt: typeof o.ipAlt === 'string' ? o.ipAlt : '',
-            cameFrom: (o.cameFrom === 'work' || o.cameFrom === 'outfit') ? o.cameFrom : '',
-            ipName: (o.ipName && typeof o.ipName === 'object' && !Array.isArray(o.ipName)) ? Object.assign({}, o.ipName) : {},
-            wiped: o.wiped === true
-        };
-        if (withVer) rec.v = typeof o.v === 'string' ? o.v : '';
-        return rec;
-    };
-    out.ranobe = normLib(out.ranobe, true);
-    out.wbLib = normLib(out.wbLib, false);
-    /* 内置库来源只认这两个值；老版本没这个字段，一律回落到插件自带 */
-    /* 来源：'remote' = 从远程资料库下载（默认），'custom' = 用户自己导入的那份。
-   老版本存的是 'zip'（插件自带的压缩包，已删），进来一律当 remote。 */
-    if (out.ranobeBuiltinSrc !== 'custom') out.ranobeBuiltinSrc = 'remote';
-    if (!out.presetsRanobe || typeof out.presetsRanobe !== 'object' || Array.isArray(out.presetsRanobe)) out.presetsRanobe = {};
-    for (const k of ['ranobePresetName', 'seedRanobePreset', 'seedRanobePresetVer', 'llmProfileRanobe']) {
-        if (typeof out[k] !== 'string') out[k] = '';
-    }
-    for (const k of ['ranobePresetEnabled', 'ranobePresetMergeSystem']) {
-        if (typeof out[k] !== 'boolean') out[k] = false;
     }
     /* v2.9.30：档案字段「ip」改名「同人标签」。
        旧档案里的 ip 值搬过去（「同人标签」已经有值就不覆盖），旧键删掉；
@@ -891,7 +843,7 @@ function saveProfile(profile, floor) {
 }
 
 /* ------------------------------ 更新留档（角色 DNA 历史存档） ------------------------------ */
-/* 一个角色每被更新一次（自动记录 / 手动生成 / 同人库生成，三条路都汇到 saveRecord），
+/* 一个角色每被更新一次（自动记录 / 手动生成，两条路都汇到 saveRecord），
    就把「更新前的那一版」压进这条档案自己的 _hist 里，只留最近 3 份，随时能回档。
    存在档案身上（而不是另开一张表），改名 / 复制档案 / 导出导入都跟着走。 */
 const HIST_MAX = 3;
@@ -1008,14 +960,6 @@ function saveRecord(profile, floor) {
         rec[k] = profile[k] || '';
         /* 别称只增不减：老档案里记下的小名，AI 这轮没提到也不能丢 */
         if (old && k === ALIAS_FIELD) rec[k] = aliasMerge(old[k], rec[k]);
-        /* 同人标签同理，属于外部数据：AI 这轮没给（空值或「无」这类占位写法）
-           就保留老值，绝不清空；想清空请手动编辑。 */
-        if (old && k === RANOBE_TAG_FIELD) {
-            const tagNow = String(rec[k] || '').trim();
-            if (!tagNow || RANOBE_TAG_PLACEHOLDER.test(tagNow)) {
-                rec[k] = String(old[k] == null ? '' : old[k]);
-            }
-        }
         /* 这个字段被锁住 → 一律照抄老值。老值是空的就保持空：
            以前要求"老值非空"才锁，结果是空字段锁了照样能被 AI 填进去 */
         if (old && fieldLocked(sameName || name, k, old)) rec[k] = String(old[k] == null ? '' : old[k]);
@@ -1566,13 +1510,12 @@ function restoreChatu8RegexUI(scene) {
    两样都从那边原样读，这里不再自己写一份。 */
 /* 档案字段：与「重要角色表」的列一一对应（row_id 是表格行号，不进档案内容）。
    这个数组同时决定写入顺序、复制顺序和详情里的展示顺序。 */
-const DNA_FIELDS = ['姓名', '别称', '同人标签', '物种', '性别/年龄', '外貌特征', '当前衣着/装扮', '核心DNA', '服装DNA', '本名', '外貌串', '服装串'];
+const DNA_FIELDS = ['姓名', '别称', '物种', '性别/年龄', '外貌特征', '当前衣着/装扮', '核心DNA', '服装DNA', '本名', '外貌串', '服装串'];
 
 const FIELD_RULES = [
-    "只输出这 12 个字段：姓名 / 别称 / 同人标签 / 物种 / 性别/年龄 / 外貌特征 / 当前衣着/装扮 / 核心DNA / 服装DNA / 本名 / 外貌串 / 服装串，",
+    "只输出这 11 个字段：姓名 / 别称 / 物种 / 性别/年龄 / 外貌特征 / 当前衣着/装扮 / 核心DNA / 服装DNA / 本名 / 外貌串 / 服装串，",
     "一个都不许少，也不许自己增加别的字段（不要性格、身份、关系、能力、好感度这类）。",
     "允许留空的是「别称」：正文没提到小名外号就写空字符串，但这个键必须存在。",
-    "「同人标签」也必须有值：判断得出出处就写「作品tag, 角色tag」，原创角色或判不出来的整栏写「无」，不许留空。",
     "",
     "【姓名】正文里的具体名字，原样照抄，不要改写成代称。",
     "多形态：同一角色的不同形态各占一条档案，姓名写成「原名·形态名」，并在末尾标注 [当前] / [非当前] / [永久封印]。",
@@ -1583,18 +1526,6 @@ const FIELD_RULES = [
     "只写正文里真的这么称呼过的；没提到就写空字符串。别称不是姓名，也不代替姓名。",
     "这是追加栏：资料里给了上次档案、上次的别称已经写了，就原样带上，把新发现的补在后面，不许丢老的、不许改写老的。",
     "正文里用别称称呼人，也算这个角色出场。",
-    "",
-    "【同人标签】生图用的英文标签，固定两段：「作品tag, 角色tag」，英文逗号加一个空格分隔，作品在前。",
-    "两段都用 danbooru 风格的英文 tag：全小写、空格写成下划线、作品名里的冒号原样保留。",
-    "  正确：honkai:_star_rail, kafka_(honkai:_star_rail)；genshin_impact, ganyu_(genshin_impact)",
-    "  错误：崩坏：星穹铁道, 卡芙卡（写了中文）；kafka（漏了作品 tag）；Kafka (Honkai Star Rail)（大写带空格）",
-    "· 角色 tag 一律写成「角色名_(作品tag)」，作品 tag 部分与第一段逐字一致。",
-    "· 这一栏必须是纯英文 ASCII：出现任何中文字符都算错，必须把作品名换成英文 tag。",
-    "· 不知道官方 tag 时，用作品名的英文全小写、空格写成下划线自己拼一个（例：arknights、honkai:_star_rail），同一部作品整批保持逐字一致。",
-    "· 判断不出出处、原创角色、这个世界观里的本地角色：整栏只写「无」，不许留空、不许自己编一个不存在的 tag。",
-    "· 上次档案里这一栏还是中文作品名（旧版遗留）的，必须改写成英文标签，不许继续沿用中文。",
-    "· 只写这两个 tag，不写中文作品名、不写作者、不写章节、不写第几部。",
-    "· 这是生图标签，不是身份职业，也不是物种。",
     "",
     "【物种】必填，不许留空、不许写「未知」「其他」。写物种名，必要时用括号补品种或分支：人类、精灵、矮人、狼人、吸血鬼、魔物娘、亚人（兽耳族）、马（温血马）、犬（边境牧羊犬）、树人、史莱姆、龙形。",
     "混血 / 半兽 / 化形按当前出场形态写主物种，括号里补分支：人类（狼人血统）、马（化形人形）。",
@@ -1668,14 +1599,17 @@ const FIELD_RULES = [
     "旧档案缺这两串时，按现有核心DNA、服装DNA一次性拼装补齐后锁定。"
 ];
 
+const ORIGINAL_ONLY = '【建档范围】只收录原创角色及其形态。跳过明确来自已有作品的同人角色，不能仅凭重名判定。没有符合条件的角色时输出空数组 []。不生成作品或角色来源标签。';
+
 function batchPrompt(text, pack) {
     const origins = (pack && pack.origins) || [];
     const olds = (pack && pack.olds) || [];
     const lines = [];
-    lines.push('你是人物档案生成器。下面给你一段剧情正文，请把正文里出现过的人物整理成固定格式的档案。');
+    lines.push(ORIGINAL_ONLY);
+    lines.push('你是原创角色档案生成器。下面给你一段剧情正文，请把正文里出现过的人物整理成固定格式的档案。');
     lines.push('');
     lines.push('【谁要收录】');
-    lines.push('· 正文里出现了具体名字、或者有专指称谓的人物都要收录，一个都不要漏。');
+    lines.push('· 原创角色中，正文出现具体名字、或者有专指称谓的都要收录，一个都不要漏。');
     lines.push('· 没有名字的泛称不要收录：士兵、守卫、侍女、人群、路人甲、众人、老板、酒保、摊贩之类。');
     lines.push('· 只是被顺口提一句、并没有真正出场的人物不要收录。');
     lines.push('');
@@ -1753,19 +1687,18 @@ const PRESET_TOKENS = [
 
 /* 收录规则 / 输出格式的内置副本：预设里用 {{收录规则}} {{输出格式}} 引用时填这个 */
 const COLLECT_RULES = [
-    '· 正文里出现具体名字的人物，全部收录，一个都不许漏。',
+    '· 正文里出现具体名字的原创角色，全部收录，一个都不许漏。',
     '· 只有专指称谓、但明确指向某个具体人物的，也收录，姓名写那个称谓。',
     '· 泛称、群体（士兵、守卫、侍女、人群、路人甲、众人、老板、酒保、摊贩）一律不收录。',
     '· 只被顺口提一句、并没有真正出场的人物不收录。',
     '· 正文里用别称（小名、外号）称呼人，也算这个角色出场。',
     '· 发现别称就写进「别称」栏，多个用「、」隔开；上次档案里已有的别称要原样带上，只许追加不许删改。',
-    '· 判断得出角色出自哪部作品，就把「作品tag, 角色tag」写进「同人标签」栏；原创角色或判不出来的整栏写「无」，不许留空。'
 ].join('\n');
 
 const JSON_TEMPLATE = [
     '[',
-    '  {"姓名":"甲","别称":"明明、明哥","同人标签":"无","物种":"人类","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","本名":"甲","外貌串":"这是生图的外貌提示词：girl, …","服装串":"这是生图的服装提示词：…"},',
-    '  {"姓名":"乙","别称":"…","同人标签":"genshin_impact, ganyu_(genshin_impact)","物种":"精灵","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","本名":"乙","外貌串":"这是生图的外貌提示词：boy, …","服装串":"这是生图的服装提示词：…"}',
+    '  {"姓名":"甲","别称":"明明、明哥","物种":"人类","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","本名":"甲","外貌串":"这是生图的外貌提示词：girl, …","服装串":"这是生图的服装提示词：…"},',
+    '  {"姓名":"乙","别称":"…","物种":"精灵","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","本名":"乙","外貌串":"这是生图的外貌提示词：boy, …","服装串":"这是生图的服装提示词：…"}',
     ']'
 ].join('\n');
 
@@ -1773,7 +1706,7 @@ const JSON_TEMPLATE = [
 /* v2.9.15 起：模板只管「这份档案有哪些字段」——决定落盘顺序、详情展示顺序、buildContent 输出什么。
    「每个字段怎么写 / JSON 长什么样」这类提示词不再存在模板里，统一由上下文预设提供；
    所以改了模板字段之后，必须同步改对应的上下文预设，否则模型输出对不上字段。
-   内置默认模板就是那套十二段（姓名 + 别称 + 同人标签 + 物种 + 8 个，改不了、删不掉）；导入/自建的模板存在 S.dnaTemplates 里按名切换。
+   内置默认模板就是那套十一段（姓名 + 别称 + 物种 + 8 个，改不了、删不掉）；导入/自建的模板存在 S.dnaTemplates 里按名切换。
    导出的 JSON 就是「可以改完再导回来」的样子：{ name, fields:[…] }。 */
 function normalizeTemplate(raw, fallbackName) {
     const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
@@ -1859,13 +1792,18 @@ function tplIsDefault() {
     return !(cur && (S.dnaTemplates || {})[cur]);
 }
 
+// 保留旧档案和用户模板的原始数据，停用旧身份字段的显示、生成和发送。
+function isActiveDnaField(key) {
+    return Boolean(key) && !/^(?:同人标签|ip)$/i.test(String(key).trim());
+}
+
 function tplFields() {
     const f = activeTemplate().fields;
-    const arr = Array.isArray(f) ? f.filter(Boolean) : [];
+    const arr = Array.isArray(f) ? f.filter(isActiveDnaField) : [];
     return arr.length ? arr : DNA_FIELDS;
 }
 
-/* 模板字段是不是就是内置那十个（连顺序一起比）。
+/* 模板字段是不是就是内置字段（连顺序一起比）。
    是的话所有规范逐字走内置那套，一个字都不变；不是才按模板重新生成。 */
 function tplIsDefaultFields() {
     const f = tplFields();
@@ -1874,7 +1812,7 @@ function tplIsDefaultFields() {
     return true;
 }
 
-/* 自建模板里多出来的字段（内置那十个之外的） */
+/* 自建模板里多出来的字段（内置字段之外的） */
 function tplExtraFields() {
     const out = [];
     for (const k of tplFields()) {
@@ -1906,7 +1844,7 @@ function genericFieldRule(k) {
 }
 
 /* 字段规范 / 输出格式：跟着当前模板的字段走。
-   默认那十二个字段 → 逐字用内置那套（跟以前完全一样）；
+   默认那十一个字段 → 逐字用内置那套（跟以前完全一样）；
    换成自建模板 → 内置字段沿用原有说明，新加的字段补一条通用规范。 */
 function tplRules() {
     if (tplIsDefaultFields()) return FIELD_RULES.join('\n');
@@ -1934,7 +1872,7 @@ function tplFormat() {
     return '[\n  ' + demo('甲') + ',\n  ' + demo('乙') + '\n]';
 }
 
-/* 预设里那份字段表是写死的（内置预设写的就是固定十二个字段，含同人标签），
+/* 预设里那份字段表是写死的（内置预设写的就是固定十一个字段），
    自建模板加了字段以后必须补一段把它掰回来，否则模型按预设那句「不许增加字段」直接不输出。 */
 function tplFieldSpecBlock() {
     const extra = tplExtraFields();
@@ -1955,7 +1893,7 @@ function tplFieldSpecBlock() {
 /* 详情用：模板字段在前，档案里多出来的旧字段跟在后（换模板后旧档案也不会「丢」内容） */
 function tplDetailFields(rec) {
     const out = tplFields().filter((k) => k !== '姓名');
-    const push = (k) => { if (k && k !== '姓名' && k.charAt(0) !== '_' && out.indexOf(k) < 0) out.push(k); };
+    const push = (k) => { if (isActiveDnaField(k) && k !== '姓名' && k.charAt(0) !== '_' && out.indexOf(k) < 0) out.push(k); };
     DNA_FIELDS.forEach(push);
     Object.keys(rec || {}).forEach(push);
     return out;
@@ -2020,7 +1958,6 @@ function applyPresetVariables(text, scope) {
 /* 上下文预设分两套：lib = 档案库/自动记录，gen = 手动生成。两套互不影响。 */
 function presetBag(scope) {
     if (scope === 'gen') return S.presetsGen || {};
-    if (scope === 'ranobe') return S.presetsRanobe || {};
     return S.presets || {};
 }
 
@@ -2030,7 +1967,7 @@ function presetNames(scope) {
 
 /* 自动生成（lib）的上下文预设：选择跟着角色卡走，机制跟档案模板一模一样；
    另外能上一把锁 —— 锁住的卡固定用这份预设，换卡、导入新预设都不会被顺手切走。
-   手动生成 / 同人库那两套还是全局一份，不受影响。 */
+   手动生成仍是全局一份，不受影响。 */
 function libPresetNameOfCard() {
     const map = S.presetNameByCard;
     const bag = S.presets || {};
@@ -2083,7 +2020,7 @@ function toggleLibPresetLock() {
 function activePresetName(scope) {
     const names = presetNames(scope);
     const cur = scope === 'gen' ? S.genPresetName
-        : (scope === 'ranobe' ? S.ranobePresetName : libPresetNameOfCard());
+        : libPresetNameOfCard();
     if (cur && presetBag(scope)[cur]) return cur;
     /* 没选中 / 选的那份被删了 → 落到用户指定的默认预设，最后才是列表里第一个 */
     const def = defaultPresetOf(scope);
@@ -2094,7 +2031,6 @@ function activePresetName(scope) {
 /* 用户指定的「默认预设」（三个 scope 各一份）。预设被删了就当没设。 */
 function defaultPresetKey(scope) {
     if (scope === 'gen') return 'defaultPresetGen';
-    if (scope === 'ranobe') return 'defaultPresetRanobe';
     return 'defaultPresetLib';
 }
 
@@ -2126,13 +2062,12 @@ function presetEntries(name, scope) {
 
 function presetEnabledOf(scope) {
     if (scope === 'gen') return !!S.genPresetEnabled;
-    if (scope === 'ranobe') return !!S.ranobePresetEnabled;
     return !!S.presetEnabled;
 }
 
 function presetMergeOf(scope) {
     const v = scope === 'gen' ? S.genPresetMergeSystem
-        : (scope === 'ranobe' ? S.ranobePresetMergeSystem : S.presetMergeSystem);
+        : S.presetMergeSystem;
     return v !== false;
 }
 
@@ -2298,13 +2233,17 @@ function assemblePresetMessages(text, pack, scope) {
         tail.push(wbText);
     }
     /* 自建模板多出来的字段：预设里没引用 {{字段规范}} 就补一段字段清单，
-       否则内置预设那句「固定十二个字段、禁止增加」会把新字段压掉，
+       否则内置预设那句「固定十一个字段、禁止增加」会把新字段压掉，
        模型永远不输出它，档案里一直空着，发送数据里自然也没有。 */
     if (!used.has('{{字段规范}}')) {
         const spec = tplFieldSpecBlock();
         if (spec) tail.push(spec);
     }
     if (tail.length) msgs.push({ role: 'user', content: tail.join('\n\n') });
+    // 旧版及用户导入的预设也遵守原创范围，不改动保存的条目。
+    if (!msgs.some(m => m.role === 'system' && m.content.includes(ORIGINAL_ONLY))) {
+        msgs.unshift({ role: 'system', content: ORIGINAL_ONLY });
+    }
     const merged = mergeSameRole(msgs);
     return presetMergeOf(scope) ? systemFirst(merged) : merged;
 }
@@ -2377,7 +2316,7 @@ function pickPresetsFromFile(data) {
 }
 
 /* 导入时顺手登记到智绘姬「LLM」页签的上下文预设列表，那边也能直接选到 */
-/* 独立版只读智绘姬：三套上下文预设完全由档案库自己维护，
+/* 独立版只读智绘姬：两套上下文预设完全由档案库自己维护，
    不再往智绘姬的 test_context_profiles 里同步登记（那会污染它的测试区）。
    要拿到智绘姬那边用，走「导出」按钮导 JSON 再手动导入。 */
 function mirrorToChatu8(names, scope) {
@@ -2510,7 +2449,7 @@ function onPresetSave(scope) {
 function removePreset(scope) {
     const n = activePresetName(scope);
     if (!n) { toast('还没有导入预设'); return; }
-    if (!confirm('删除预设「' + n + '」？' + ((scope === 'gen' || scope === 'ranobe') ? '' : '\n（智绘姬「LLM」页签里那份不会被删）'))) return;
+    if (!confirm('删除预设「' + n + '」？' + ((scope === 'gen') ? '' : '\n（智绘姬「LLM」页签里那份不会被删）'))) return;
     delete presetBag(scope)[n];
     updatePresetReferences(scope, n, '');
     if (!presetNames(scope).length) S[presetKey(scope, 'Enabled')] = false;
@@ -2536,25 +2475,29 @@ const LEGACY_PRESET_NAMES = [
 /* 手动生成那份：读世界书条目 / 角色管理设定，不读剧情正文 */
 const DEFAULT_GEN_PRESET_FILE = 'presets/st_chatu8_gen_worldbook_chars_v3.json';   // 纯 ASCII 文件名，避免解压后中文名取不到
 const DEFAULT_GEN_PRESET_NAME = '昆仑DNA建档版 · 世界书角色';
-/* 同人资料库 / 按世界书生成：这两页共用一份上下文预设（内置一份同人版） */
-const DEFAULT_RANOBE_PRESET_FILE = 'presets/st_chatu8_ranobe_fanfic_v1.json';
-const DEFAULT_RANOBE_PRESET_NAME = '昆仑DNA同人档案记录版';
-/* 内置同人库：以前是插件自带的 data/ranobe_categories.zip（10 MB / 9332 个分类 json），
-   点「重载内置库」要整包解压，又慢又占内存。现在改成按清单从远程资料库分片下载：
-   manifest.json → meta（作品表 / 服装分类）→ 角色分片 → 服装分片，只解 gzip、不解 zip。
-   地址与加载见 loadRanobeFromRemote()。 */
-let RANOBE_WORKS = {};   // 作品 tag → 中文作品名（语料文件的 works 表，分类显示直接用这个）
-
 /* 内置预设的版本号：动了 presets/ 里那两个文件的内容，就把这里一起改掉。
    老用户下次进来自动重装内置预设（自己导入 / 新建的预设一律不动）。
    以前只看「装过没有」，所以插件升级后规则改了，用户库里那份永远不会变——这就是「改了没生效」。 */
-const BUILTIN_PRESET_VER = 'v2.9.31'; // The manual and fanwork presets are unchanged.
-const STORY_PRESET_VERSION = 'v3.2.4';
+const BUILTIN_PRESET_VER = 'v3.1.0';
+const STORY_PRESET_VERSION = 'v3.1.0';
 
 function freePresetName(bag, base) {
     let name = base;
     for (let i = 2; Object.hasOwn(bag, name); i++) name = base + ' ' + i;
     return name;
+}
+
+// 仅就地升级 3.0.8 随包发布的原版预设。改过内容或开关的预设保留原名和选择。
+// 长度与滚动校验值基于 normalizePresetEntries，忽略安装时间和自动补的启动条目。
+function isStockPreset308(preset, scope) {
+    if (preset?.source !== '内置默认预设' || !Array.isArray(preset.entries)) return false;
+    let entries = preset.entries;
+    if (entries.at(-1)?.id === 'dna_start' && entries.at(-1).content === START_TRIGGER) entries = entries.slice(0, -1);
+    const text = JSON.stringify(normalizePresetEntries(entries));
+    let sum = 0;
+    for (let i = 0; i < text.length; i++) sum = (Math.imul(sum, 31) + text.charCodeAt(i)) >>> 0;
+    return scope === 'gen' ? text.length === 54667 && sum === 2924044966
+        : text.length === 52242 && sum === 821647751;
 }
 
 function installStoryPreset(found) {
@@ -2574,8 +2517,9 @@ function installStoryPreset(found) {
     const targetName = presets => {
         const installed = Object.keys(presets).find(name => {
             const preset = presets[name];
-            return preset.source === '内置默认预设' && (name === DEFAULT_PRESET_NAME || preset.storyVersion === STORY_PRESET_VERSION)
-                && sameEntries(preset, currentSignature);
+            if (!preset || (name !== DEFAULT_PRESET_NAME && !preset.storyVersion)) return false;
+            return isStockPreset308(preset, 'lib') ||
+                (preset.source === '内置默认预设' && sameEntries(preset, currentSignature));
         });
         if (installed) return installed;
         return Object.hasOwn(presets, DEFAULT_PRESET_NAME)
@@ -2588,14 +2532,14 @@ function installStoryPreset(found) {
         if (locked && inherited && !Object.hasOwn(S.presetNameByCard, key)) S.presetNameByCard[key] = inherited;
     }
     bag[target] = { entries, importedAt: Date.now(), source: '内置默认预设', storyVersion: STORY_PRESET_VERSION };
-    for (const scope of ['lib', 'gen', 'ranobe']) {
+    for (const scope of ['lib', 'gen']) {
         const presets = presetBag(scope);
         for (const oldName of LEGACY_PRESET_NAMES) {
             const previous = presets[oldName];
             if (previous && previous.source !== '内置默认预设') continue;
             if (!previous && scope !== 'lib') continue;
             let replacement = target;
-            if (previous && !sameEntries(previous, original) && !sameEntries(previous, currentSignature)) {
+            if (previous && !isStockPreset308(previous, 'lib') && !sameEntries(previous, original) && !sameEntries(previous, currentSignature)) {
                 replacement = freePresetName(presets, oldName + '（个人副本）');
                 presets[replacement] = { ...previous, source: '个人副本' };
             } else if (scope !== 'lib') {
@@ -2670,12 +2614,15 @@ async function ensureDefaultGenPreset(force) {
         const found = pickPresetsFromFile(data);
         const names = Object.keys(found);
         if (!names.length) { log('内置手动生成预设里没找到条目', 'error'); return false; }
-        for (const n of names) {
-            S.presetsGen[n] = { entries: found[n], importedAt: Date.now(), source: '内置默认预设' };
-        }
-        /* 装这一次顺手切成当前用的那份，之后你手动选什么就是什么 */
-        S.genPresetName = (S.genPresetName && S.presetsGen[S.genPresetName]) ? S.genPresetName : names[0];
-        S.genPresetEnabled = true;
+        const bag = S.presetsGen;
+        const wasEmpty = !Object.keys(bag).length;
+        const name = names[0];
+        const installed = Object.keys(bag).find(k => isStockPreset308(bag[k], 'gen')
+            || (bag[k]?.source === '内置默认预设' && JSON.stringify(bag[k].entries) === JSON.stringify(found[name])));
+        const target = installed || (Object.hasOwn(bag, name) ? freePresetName(bag, name + '（内置）') : name);
+        bag[target] = { entries: found[name], importedAt: Date.now(), source: '内置默认预设' };
+        if (!S.genPresetName || !bag[S.genPresetName]) S.genPresetName = target;
+        if (wasEmpty) S.genPresetEnabled = true;
         S.seedGenPreset = DEFAULT_GEN_PRESET_FILE;
         S.seedGenPresetVer = BUILTIN_PRESET_VER;
         saveSettings(true);
@@ -2687,884 +2634,19 @@ async function ensureDefaultGenPreset(force) {
     }
 }
 
-/* 用户点「更新内置」时走这里：把那份内置预设强制刷成插件里的最新版本。
-   只管内置那一份，自己导入 / 新建的预设一概不动。 */
-/* 内置同人预设：装过一次就不再动，内置改版（BUILTIN_PRESET_VER 变了）自动重装 */
-async function ensureDefaultRanobePreset(force) {
-    if (!force && S.seedRanobePreset === DEFAULT_RANOBE_PRESET_FILE && S.seedRanobePresetVer === BUILTIN_PRESET_VER) return false;
-    try {
-        const url = new URL(DEFAULT_RANOBE_PRESET_FILE, import.meta.url).toString();
-        const res = await fetch(url, { cache: 'no-cache' });
-        if (!res.ok) { log('内置同人预设读取失败：HTTP ' + res.status, 'error'); return false; }
-        const data = await res.json();
-        const found = pickPresetsFromFile(data);
-        const names = Object.keys(found);
-        if (!names.length) { log('内置同人预设里没找到条目', 'error'); return false; }
-        for (const n of names) {
-            S.presetsRanobe[n] = { entries: found[n], importedAt: Date.now(), source: '内置默认预设' };
-        }
-        S.ranobePresetName = (S.ranobePresetName && S.presetsRanobe[S.ranobePresetName]) ? S.ranobePresetName : names[0];
-        S.ranobePresetEnabled = true;
-        S.seedRanobePreset = DEFAULT_RANOBE_PRESET_FILE;
-        S.seedRanobePresetVer = BUILTIN_PRESET_VER;
-        patchPresetStart();
-        saveSettings(true);
-        log('已装好同人库预设「' + names[0] + '」（' + found[names[0]].length + ' 条）');
-        return true;
-    } catch (e) {
-        log('装同人库预设失败：' + (e && e.message ? e.message : e), 'error');
-        return false;
-    }
-}
-
-/* ------------------------------ 同人资料库 / 按世界书：数据层 ------------------------------ */
-/* 一条条目统一成 { k, n, a, c, w, t, p, d, x }：
-   k 唯一键、n 名字、a 别名数组、c 全名标识、w 作品、t 角色tag、p 生图前缀、d 默认服装、x 完整记录文本。 */
-function normLibEntry(raw, fallbackK) {
-    const o = (raw && typeof raw === 'object') ? raw : {};
-    const str = (v) => (v == null ? '' : String(v));
-    const arr = Array.isArray(o.a)
-        ? o.a.map(str).map((x) => x.trim()).filter(Boolean)
-        : str(o.a).split(/[、,，]/).map((x) => x.trim()).filter(Boolean);
-    return {
-        k: str(o.k || fallbackK),
-        n: str(o.n || o.name || o['姓名']).trim(),
-        a: arr,
-        c: str(o.c),
-        w: str(o.w),
-        t: str(o.t),
-        p: str(o.p),
-        d: str(o.d),
-        x: str(o.x)
-    };
-}
-
-
-/* 同人库里的作品（IP）在数据里是英文 slug（senran_kagura），这里配上中文名。
-   表里没有的作品（用户自己导入的库）就把 slug 的下划线换成空格照原样显示。 */
-const IP_CN = {
-    'senran_kagura': '闪乱神乐',
-    'fate_grand_order': 'Fate/Grand Order',
-    'blue_archive': '蔚蓝档案',
-    'zenless_zone_zero': '绝区零',
-    'dragon_ball': '龙珠',
-    'league_of_legends': '英雄联盟',
-    'honkai_star_rail': '崩坏：星穹铁道',
-    'bleach': '死神',
-    'fire_emblem': '火焰纹章',
-    'fire_emblem_three_houses': '火焰纹章：风花雪月',
-    'komi_san_wa_komyushou_desu': '古见同学有交流障碍症',
-    'youkoso_jitsuryoku_shijou_shugi_no_kyoushitsu_e': '欢迎来到实力至上主义的教室',
-    'tensei_shitara_slime_datta_ken': '关于我转生变成史莱姆这档事',
-    'to_love_ru': '出包王女',
-    'overwatch': '守望先锋',
-    'kakegurui': '狂赌之渊',
-    'dungeon_meshi': '迷宫饭',
-    'mushoku_tensei': '无职转生',
-    'fate_kaleid_liner_prisma_illya': 'Fate/kaleid liner 魔法少女伊莉雅',
-    'toaru_kagaku_no_railgun': '某科学的超电磁炮',
-    'naruto_shippuuden': '火影忍者疾风传',
-    'make_heroine_ga_oo_sugiru': '败犬女主太多了',
-    'fullmetal_alchemist': '钢之炼金术师',
-    'infinite_stratos': 'IS〈无限斯特拉托斯〉',
-    'no_game_no_life': '游戏人生',
-    'yahari_ore_no_seishun_lovecome_wa_machigatteiru': '我的青春恋爱物语果然有问题',
-    'meitantei_conan': '名侦探柯南',
-    'ikkitousen': '一骑当千',
-    'cardcaptor_sakura': '魔卡少女樱',
-    'kami_nomi_zo_shiru_sekai': '只有神知道的世界',
-    'oshi_no_ko': '我推的孩子',
-    'bishoujo_senshi_sailor_moon': '美少女战士',
-    'lycoris_recoil': '莉可丽丝',
-    'fate_series': 'Fate 系列',
-    'keijo': '竞女',
-    'musaigen_no_phantom_world': '无彩限的怪灵世界',
-    'saenai_heroine_no_sodatekata': '路人女主的养成方法',
-    'sora_no_otoshimono': '天降之物',
-    'sono_bisque_doll_wa_koi_wo_suru': '更衣人偶坠入爱河',
-    'tokidoki_bosotto_roshia_go_de_dereru_tonari_no_alya_san': '邻座的艾莉同学',
-    'kuroinu': '黑兽',
-    'kaichou_wa_maid_sama': '会长是女仆大人',
-    'one_piece': '海贼王',
-    'bokutachi_wa_benkyou_ga_dekinai': '我们无法一起学习',
-    'kobayashi_san_chi_no_maidragon': '小林家的龙女仆',
-    'ssss_gridman': 'SSSS.GRIDMAN',
-    'kimetsu_no_yaiba': '鬼灭之刃',
-    'azur_lane': '碧蓝航线',
-    'bocchi_the_rock': '孤独摇滚',
-    'saiki_kusuo_no_sainan': '齐木楠雄的灾难',
-    'grand_blue': '碧蓝之海',
-    'crayon_shin-chan': '蜡笔小新',
-    'amagi_brilliant_park': '甘城光辉游乐园',
-    'chuunibyou_demo_koi_ga_shitai': '中二病也要谈恋爱',
-    'k_on': '轻音少女',
-    'kanojo_okarishimasu': '租借女友',
-    'sakura_sou_no_pet_na_kanojo': '樱花庄的宠物女孩',
-    'ore_no_imouto_ga_konna_ni_kawaii_wake_ga_nai': '我的妹妹哪有这么可爱',
-    'fate_extra': 'Fate/EXTRA',
-    'persona_5': '女神异闻录5',
-    'fairy_tail': '妖精的尾巴',
-    'genshin_impact': '原神',
-    're_zero_kara_hajimeru_isekai_seikatsu': 'Re:从零开始的异世界生活',
-    'jujutsu_kaisen': '咒术回战',
-    'shingeki_no_kyojin': '进击的巨人',
-    'chainsaw_man': '电锯人',
-    'code_geass': '叛逆的鲁路修',
-    'one_punch_man': '一拳超人',
-    'enen_no_shouboutai': '炎炎消防队',
-    'senpai_ga_uzai_kouhai_no_hanashi': '前辈有够烦',
-    'suzumiya_haruhi_no_yuuutsu': '凉宫春日的忧郁',
-    'princess_connect': '公主连结',
-    'dandadan': '胆大党',
-    'spy_x_family': '间谍过家家',
-    'love_plus': 'Love Plus',
-    'kaguya_sama_wa_kokurasetai': '辉夜大小姐想让我告白',
-    'the_legend_of_zelda': '塞尔达传说',
-    'nisekoi': '伪恋',
-    'hanamaru_youchien': '花丸幼稚园',
-    'ryuuou_no_oshigoto': '龙王的工作',
-    'doraemon': '哆啦A梦',
-    'cats_eye': '猫眼三姐妹',
-    'mobile_police_patlabor': '机动警察',
-    'taiho_shichau_zo': '逮捕令',
-    'city_hunter': '城市猎人',
-    'bubblegum_crisis': '泡泡糖危机',
-    'read_or_die': 'Read or Die',
-    'kekkai_sensen': '血界战线',
-    'black_lagoon': '黑礁',
-    'psycho_pass': 'PSYCHO-PASS',
-    'durarara': '无头骑士异闻录',
-    'boruto_naruto_next_generations': '博人传',
-    'naruto_series': '火影忍者系列',
-    'toaru_majutsu_no_index': '魔法禁书目录',
-    'eromanga_sensei': '情色漫画老师',
-    'gakuen_idolmaster': '学园偶像大师',
-    'toradora': '龙与虎',
-    'tokyo_ghoul': '东京喰种',
-    'final_fantasy_vii': '最终幻想VII',
-    'boku_wa_tomodachi_ga_sukunai': '我的朋友很少',
-    'gunsmith_cats': '枪神',
-    'darker_than_black': '黑之契约者',
-    'planetes': '星空清理者',
-    'canaan': 'CANAAN',
-    'michiko_to_hatchin': '道子与哈金',
-    'azumanga_daioh': '阿滋漫画大王',
-    'shokugeki_no_souma': '食戟之灵',
-    'nande_koko_ni_sensei_ga': '为什么老师会在这里',
-    'domestic_na_kanojo': '家有女友',
-    'fate_zero': 'Fate/Zero',
-    'koi_wa_ameagari_no_you_ni': '恋如雨止',
-    'highschool_of_the_dead': '学园默示录',
-    'fate_stay_night': 'Fate/stay night',
-    'bleach_zanpakutou_ibun_hen': '死神 斩魄刀异闻篇',
-    'ijiranaide_nagatoro_san': '不要欺负我，长瀞同学',
-    'mahou_shoujo_ni_akogarete': '憧憬成为魔法少女',
-    'touhou': '东方Project',
-    'majo_no_tabitabi': '魔女之旅',
-    'bang_dream': 'BanG Dream!',
-    'nonohara_yuka_no_himitsu_no_haishin': '野野原优香的秘密配信',
-    'oni_chichi': '鬼父',
-    'kantai_collection': '舰队Collection',
-    'sousou_no_frieren': '葬送的芙莉莲',
-    'umamusume': '赛马娘',
-    'kono_subarashii_sekai_ni_shukufuku_wo': '为美好的世界献上祝福',
-    'isekai_ojisan': '异世界舅舅',
-    'uzaki_chan_wa_asobitai': '宇崎学妹想要玩',
-    'atelier_ryza': '莱莎的炼金工房',
-    'xenoblade_chronicles_series': '异度神剑系列',
-    'hataraku_saibou': '工作细胞',
-    'monogatari_series': '物语系列',
-    'vtuber': 'VTuber（虚拟主播）',
-    'black_bullet': '漆黑的子弹',
-    'senren_banka': '千恋万花',
-    'machine_doll_wa_kizutsukanai': '机巧少女不会受伤',
-    'huyao_xiao_hongniang': '狐妖小红娘',
-    'hidan_no_aria': '绯弹的亚里亚',
-    'neon_genesis_evangelion': '新世纪福音战士',
-    'snowbreak': '尘白禁区',
-    'aether_gazer': '深空之眼',
-    'girls_frontline': '少女前线',
-    'project_sekai': '世界计划缤纷舞台',
-    'arknights': '明日方舟',
-    'wuthering_waves': '鸣潮',
-    'honkai_impact_3rd': '崩坏3',
-    'nikke': '胜利女神：妮姬',
-    'reverse_1999': '重返未来1999',
-    'path_to_nowhere': '无期迷途',
-    'girls_frontline_2': '少女前线2：追放',
-    'punishing_gray_raven': '战双帕弥什',
-    'infinity_nikki': '无限暖暖',
-    'love_and_deepspace': '恋与深空',
-    'tower_of_fantasy': '幻塔',
-    'arknights_endfield': '明日方舟：终末地',
-    'girls_frontline_neural_cloud': '少女前线：云图计划',
-    'honkai_gakuen': '崩坏学园2',
-    'pokemon': '宝可梦',
-    'hololive': 'hololive',
-    'idolmaster': '偶像大师',
-    'love_live': 'Love Live!',
-    'nijisanji': '彩虹社',
-    'mahou_shoujo_madoka_magica': '魔法少女小圆',
-    'girls_und_panzer': '少女与战车',
-    'precure': '光之美少女',
-    'danganronpa': '弹丸论破',
-    'jojo_no_kimyou_na_bouken': 'JOJO的奇妙冒险',
-    'boku_no_hero_academia': '我的英雄学院',
-    'final_fantasy': '最终幻想',
-    'gundam': '高达',
-    'kemono_friends': '兽娘动物园',
-    'granblue_fantasy': '碧蓝幻想',
-    'project_moon': '月亮计划',
-    'sonic': '刺猬索尼克',
-    'digimon': '数码宝贝',
-    'tales_of': '传说系列',
-    'dragon_quest': '勇者斗恶龙',
-    'sword_art_online': '刀剑神域',
-    'yu_gi_oh': '游戏王',
-    'street_fighter': '街头霸王',
-    'mario': '超级马里奥',
-    'utau': 'UTAU',
-    'nier': '尼尔',
-    'persona': '女神异闻录',
-    'tsukihime': '月姬',
-    'steins_gate': '命运石之门',
-    'hunter_x_hunter': '全职猎人',
-    'haikyuu': '排球少年',
-    'absolute_duo': '绝对可怜Children',
-    'amagami': '圣诞之吻',
-    'beck': 'BECK',
-    'blue_exorcist': '青之驱魔师',
-    'bokurano': '地球防卫少年',
-    'captain_tsubasa': '足球小将',
-    'clannad': 'CLANNAD',
-    'corpse_party': '尸体派对',
-    'date_a_live': '约会大作战',
-    'dead_or_alive': '死或生',
-    'dennou_coil': '电脑线圈',
-    'eureka_seven': '交响诗篇',
-    'full_metal_panic': '全金属狂潮',
-    'fushigi_yuugi': '不思议游戏',
-    'gakusen_toshi_asterisk': '学战都市Asterisk',
-    'gankutsuou': '岩窟王',
-    'gintama': '银魂',
-    'guilty_crown': '罪恶王冠',
-    'guilty_gear': '罪恶装备',
-    'gunslinger_girl': '神枪少女',
-    'haibane_renmei': '灰羽联盟',
-    'hidamari_sketch': '向阳素描',
-    'highschool_dxd': '恶魔高校D×D',
-    'higurashi': '寒蝉鸣泣之时',
-    'honey_and_clover': '蜂蜜与四叶草',
-    'hyouka': '冰菓',
-    'ichigo_mashimaro': '草莓棉花糖',
-    'inuyasha': '犬夜叉',
-    'kannagi': '神薙',
-    'kara_no_kyoukai': '空之境界',
-    'katekyo_hitman_reborn': '家庭教师HITMAN REBORN!',
-    'kino_no_tabi': '奇诺之旅',
-    'kokoro_connect': '心连·情结',
-    'lucky_star': '幸运星',
-    'macross': '超时空要塞',
-    'madan_no_ou_to_vanadis': '魔弹之王与战姬',
-    'magic_knight_rayearth': '魔法骑士',
-    'mahou_sensei_negima': '魔法老师',
-    'mahou_shoujo_lyrical_nanoha': '魔法少女奈叶',
-    'maison_ikkoku': '相聚一刻',
-    'melty_blood': 'Melty Blood',
-    'mirai_nikki': '未来日记',
-    'mushishi': '虫师',
-    'nazo_no_kanojo_x': '谜之女友X',
-    'noein': '到另一个你的身边',
-    'onmyoji': '阴阳师',
-    'rakudai_kishi_no_cavalry': '落第骑士英雄谭',
-    'ranma_half': '乱马1/2',
-    'rozen_maiden': '蔷薇少女',
-    'rurouni_kenshin': '浪客剑心',
-    'samurai_champloo': '混沌武士',
-    'school_days': 'School Days',
-    'seirei_tsukai_no_blade_dance': '精灵使的剑舞',
-    'sekirei': '鹦鹉女神',
-    'senki_zesshou_symphogear': '战姬绝唱',
-    'serial_experiments_lain': '玲音',
-    'shakugan_no_shana': '灼眼的夏娜',
-    'shaman_king': '通灵王',
-    'shin_sekai_yori': '来自新世界',
-    'shoujo_kakumei_utena': '少女革命',
-    'slayers': '秀逗魔导士',
-    'soul_eater': '噬魂师',
-    'soulcalibur': '灵魂能力',
-    'speed_grapher': '极速摄魔',
-    'strike_witches': '强袭魔女',
-    'tate_no_yuusha_no_nariagari': '盾之勇者成名录',
-    'tears_to_tiara': '提亚拉之泪',
-    'tekken': '铁拳',
-    'tengen_toppa_gurren_lagann': '天元突破红莲螺岩',
-    'to_heart': 'ToHeart',
-    'true_tears': '真实之泪',
-    'umineko': '海猫鸣泣之时',
-    'urusei_yatsura': '福星小子',
-    'utawarerumono': '传颂之物',
-    'white_album': '白色相簿',
-    'yosuga_no_sora': '缘之空',
-    'yotsubato': '四叶妹妹',
-    'yu_yu_hakusho': '幽游白书',
-    'yuru_camp': '摇曳露营',
-    'yuru_yuri': '摇曳百合',
-    'zero_no_tsukaima': '零之使魔',
-};
-
-/* 用户给这个分类改过的名字 */
-function ipLabelOver(k, scope) {
-    const bag = (scope === 'wb' ? (S.wbLib && S.wbLib.ipName) : (S.ranobe && S.ranobe.ipName)) || {};
-    const v = bag[k];
-    return String(v == null ? '' : v).trim();
-}
-
-/* 作品的中文显示名：用户改的名字 > 语料里的作品表 > 内置对照表 > 把 slug 的下划线换成空格 */
-function ipLabel(w, scope) {
-    const k = String(w == null ? '' : w).trim();
-    if (!k) return '未标注作品';
-    const over = ipLabelOver(k, scope);
-    if (over) return over;
-    if (RANOBE_WORKS[k]) return RANOBE_WORKS[k];
-    if (IP_CN[k]) return IP_CN[k];
-    if (IP_CN[k.toLowerCase()]) return IP_CN[k.toLowerCase()];
-    return k.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-/* 按显示名找已有分类的 slug（找不到返回空） */
-function ipSlugOfName(nm, scope) {
-    const want = String(nm == null ? '' : nm).trim();
-    if (!want) return '';
-    const bag = (scope === 'wb' ? (S.wbLib && S.wbLib.ipName) : (S.ranobe && S.ranobe.ipName)) || {};
-    for (const k of Object.keys(bag)) {
-        if (String(bag[k] == null ? '' : bag[k]).trim() === want) return k;
-    }
-    for (const k of Object.keys(IP_CN)) {
-        if (IP_CN[k] === want) return k;
-    }
-    return '';
-}
-
-/* 新建分类用的 slug */
-function ipNewSlug() {
-    return 'u:ip:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-}
-
-/* 这份库里有哪些作品，按条目数从多到少 */
-/* 分类统计缓存：库没换（同一个数组）+ 自定义分类名没改 → 直接用上次的结果。
-   10 万条统计加中文排序在手机上一次几百毫秒，每次渲染都跑就是「点一下卡一下」。 */
-const IP_CNT_CACHE = new WeakMap();
-
-function ipNameBag(scope) {
-    return (scope === 'wb' ? (S.wbLib && S.wbLib.ipName) : (S.ranobe && S.ranobe.ipName)) || {};
-}
-
-function ipCounts(all, scope) {
-    const arr = all || [];
-    let sig = '';
-    try { sig = JSON.stringify(ipNameBag(scope)); } catch (e) { sig = 'x' + Math.random(); }
-    let slot = IP_CNT_CACHE.get(arr);
-    if (slot && slot[scope] && slot[scope].sig === sig) return slot[scope].list;
-    const m = new Map();
-    for (const e of arr) {
-        const raw = e ? e.w : '';
-        const w = String(raw == null ? '' : raw).trim();
-        m.set(w, (m.get(w) || 0) + 1);
-    }
-    /* 自己建的分类，哪怕还没往里放条目，也要出现在列表里 */
-    const bag = ipNameBag(scope);
-    for (const k of Object.keys(bag)) {
-        if (!m.has(k)) m.set(k, 0);
-    }
-    const list = Array.from(m.entries()).sort((a, b) => b[1] - a[1] || ipLabel(a[0], scope).localeCompare(ipLabel(b[0], scope), 'zh'));
-    if (!slot) { slot = {}; IP_CNT_CACHE.set(arr, slot); }
-    slot[scope] = { sig, list };
-    return list;
-}
-
-/* 同步作品下拉的选项；选项没变就不重建，免得把正在点的那一下顶掉 */
-function fillIpSelect(sel, all, curIp, q, hitW, scope, tag) {
-    if (!sel) return '';
-    /* 下拉下面的分类翻页条 + 分页状态（tag 没传就退化成不分页） */
-    const pager = tag ? libEl(tag, 'IpPager') : null;
-    const st = tag ? libState(scope) : null;
-    const want = String(curIp == null ? '' : curIp);
-    /* 没有分类的条目（作品空着）不算分类，也不做「全部」这一项 */
-    const list = ipCounts(all, scope).filter((x) => !!String(x[0] || '').trim());
-    /* 搜索词对得上分类名（中文名或 slug 都算）时，下拉里只留这些分类 */
-    const qq = String(q == null ? '' : q).trim().toLowerCase();
-    const nameHit = qq
-        ? list.filter((x) => ipLabel(x[0], scope).toLowerCase().indexOf(qq) >= 0 || String(x[0]).toLowerCase().indexOf(qq) >= 0)
-        : list;
-    /* 分类名对不上时，退而用「这个分类下有条目命中搜索词」来筛：
-       搜人名（如「凯尔希」）也能定位到它所在的分类，并自动切过去 */
-    const shown = (qq && !nameHit.length && hitW && hitW.size)
-        ? list.filter((x) => hitW.has(x[0]))
-        : nameHit;
-    /* 选中的那个还在就保持；不在就落在第一个上（搜索时就是第一个对得上的分类） */
-    const eff = shown.some((x) => x[0] === want) ? want : (shown.length ? shown[0][0] : '');
-    /* 分类快一万个，一次全铺进 select，手机上光解析就要好几秒。
-       改成每页 IP_PAGE_SIZE 个 + 下拉下面的翻页条；搜索时命中数少，不分页直接全给。 */
-    const IP_PAGE_SIZE = 1000;
-    let opts = shown;
-    let page = 1;
-    let pages = 1;
-    if (!qq && shown.length > IP_PAGE_SIZE) {
-        pages = Math.ceil(shown.length / IP_PAGE_SIZE);
-        page = Math.min(pages, Math.max(1, parseInt((st && st.ipPage) || 1, 10) || 1));
-        opts = shown.slice((page - 1) * IP_PAGE_SIZE, page * IP_PAGE_SIZE);
-        /* 当前选中的那个要是落在别的页上，也留在这一页里，免得下拉显示成第一项 */
-        if (eff && !opts.some((x) => x[0] === eff)) {
-            const curb = shown.find((x) => x[0] === eff);
-            if (curb) opts = [curb].concat(opts);
-        }
-    }
-    /* 选项签名不含当前选中项：换分类时只改 value，不重建下拉 */
-    const sig = opts.map((x) => x[0] + ':' + x[1]).join(',') + '|' + page + '/' + pages + '/' + shown.length;
-    if (sel.getAttribute('data-sig') !== sig) {
-        sel.setAttribute('data-sig', sig);
-        sel.innerHTML = opts.length
-            ? opts.map((item) => '<option value="' + esc(item[0]) + '">' + esc(ipLabel(item[0], scope)) + '</option>').join('')
-            : '<option value="">（没有对得上的分类）</option>';
-    }
-    /* 下拉下面的分类翻页条 */
-    if (pager) pager.innerHTML = (pages > 1) ? ipPagerHtml(page, pages, shown.length) : '';
-    sel.value = eff;
-    /* 赋一个不存在的值会把 selectedIndex 打成 -1 —— 格子里就彻底空白了，
-       而且下次读 sel.value 还是空串、又会去赋那个不存在的值，一直空下去。
-       这里兜底：选不上就退回第一项。 */
-    if (sel.selectedIndex < 0) sel.selectedIndex = 0;
-    return String(sel.value || '');
-}
-
-function libState(scope) {
-    const bag = scope === 'wb' ? (S.wbLib || (S.wbLib = {})) : (S.ranobe || (S.ranobe = {}));
-    /* ip：按作品（IP）筛选，空字符串 = 全部作品 */
-    if (bag.edits == null || typeof bag.edits !== 'object') bag.edits = {};
-    if (!Array.isArray(bag.added)) bag.added = [];
-    if (!Array.isArray(bag.deleted)) bag.deleted = [];
-    if (!Array.isArray(bag.sel)) bag.sel = [];
-    if (typeof bag.req !== 'string') bag.req = '';
-    if (typeof bag.q !== 'string') bag.q = '';
-    if (typeof bag.ip !== 'string') bag.ip = '';
-    /* ipPage：分类下拉翻到第几页（1 起，每页 500 个分类） */
-    if (typeof bag.ipPage !== 'number' || !isFinite(bag.ipPage) || bag.ipPage < 1) bag.ipPage = 1;
-    /* page：列表翻到第几页（1 起）。改搜索词 / 换分类时会被重置回第 1 页 */
-    if (!(parseInt(bag.page, 10) >= 1)) bag.page = 1;
-    /* ipName：分类的自定义名字（内置分类改名 / 自己新建的分类都放这儿） */
-    if (bag.ipName == null || typeof bag.ipName !== 'object' || Array.isArray(bag.ipName)) bag.ipName = {};
-    /* wiped：整库被「清空全部」过（true = 内置本体一条都不进列表，只留自己新增的）。
-       不逐条记 deleted 是因为内置有 10 万条，光记删除就能把设置撑爆。 */
-    if (typeof bag.wiped !== 'boolean') bag.wiped = false;
-    return bag;
-}
-
-let RANOBE_BUILTIN = null;
-let RANOBE_LOADING = null;
-
-let RANOBE_OUTFITS = [];        // 服装：{ n, a, w, cat, wt, tag, detail, ids, d }
-let RANOBE_WORK_LIST = [];      // 作品：[{ tag, name, kind, cat, year, region, parent }]
-let RANOBE_META_VER = '';       // 资料库版本号（manifest.version）
-let RANOBE_PROGRESS = null;     // 下载进度：{ stage, done, total, text, err }
-
-/* 资料库基址：manifest 里所有 file 都是相对它的路径 */
-const RANOBE_REMOTE_BASE = 'https://raw.githubusercontent.com/oju706/fanwork-atlas/main/';
-const RANOBE_MANIFEST_URL = RANOBE_REMOTE_BASE + 'manifest.json';
-
-/* 拉一个 .json 或 .json.gz 并解析成对象。
-   gz 交给浏览器自带的 DecompressionStream 解，不引 JSZip，也不用先把整包摊成字符串。 */
-async function fetchJsonMaybeGz(url) {
-    const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error('下载失败：HTTP ' + res.status + '（' + url.split('/').pop() + '）');
-    const buf = await res.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    /* gzip 魔数 1f 8b */
-    if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-        if (typeof DecompressionStream === 'function') {
-            const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-            return JSON.parse(await new Response(stream).text());
-        }
-        throw new Error('这个浏览器不支持 DecompressionStream，解不了 .json.gz（换个新一点的 Chrome / WebView）');
-    }
-    return JSON.parse(new TextDecoder().decode(bytes));
-}
-
-/* 进度：写完顺手刷新面板上的进度条。面板没挂上就算了。 */
-function ranobeProgress(patch) {
-    RANOBE_PROGRESS = Object.assign({ stage: '', done: 0, total: 0, text: '', err: '' }, RANOBE_PROGRESS || {}, patch || {});
-    try { renderRanobeProgress(); } catch (e) { /* 页签还没挂上 */ }
-}
-
-/* 资料库的一条角色记录 → 插件内置库里用的条目结构。
-   记录是定长数组：[名字, 别名[], 作品中文名[], 描述, 0, 字数, 角色tag, 作品tag] */
-function ranobeCharFromRecord(r) {
-    if (!Array.isArray(r)) return null;
-    const name = String(r[0] == null ? '' : r[0]).trim();
-    if (!name) return null;
-    const alias = Array.isArray(r[1]) ? r[1].map((x) => String(x == null ? '' : x).trim()).filter(Boolean) : [];
-    const desc = String(r[3] == null ? '' : r[3]);
-    const ctag = String(r[6] == null ? '' : r[6]).trim();
-    const wtag = String(r[7] == null ? '' : r[7]).trim();
-    const uid = ctag || name;
-    return {
-        /* 同作品下不同角色 tag 不会撞；万一撞了 mergeLib 会去重 */
-        k: ctag ? (ctag + '::' + name) : (wtag ? (wtag + '::' + name) : name),
-        n: name,
-        a: alias,
-        c: 'C' + uid + '｜' + name + '｜' + ctag + '｜' + wtag,
-        w: wtag,
-        t: ctag,
-        p: [ctag, wtag].filter(Boolean).join(','),
-        d: 'none',
-        x: '[CHARACTER_LIBRARY_RECORD]\nUID=' + uid + '\nNAME=' + name
-            + '\nSOURCE=FANWORK_ATLAS\nCHARACTER_TAG=' + ctag + '\nWORK_TAG=' + wtag
-            + '\nPROMPT_PREFIX=' + name + (wtag ? (' | ' + wtag) : '')
-            + '\nDEFAULT_WARDROBE=none\n[/CHARACTER_LIBRARY_RECORD]'
-            + (desc ? ('\n' + desc) : '')
-    };
-}
-
-/* 资料库的一条服装记录 → { n, a, w, cat, wt, tag, detail, ids, d }
-   记录是定长数组：[名称, 关联[], 作品中文名[], 描述, 0, 作品tag, 分类, 作品中文名, 服装tag, 细节tag串, 分类id数组] */
-function ranobeOutfitFromRecord(r) {
-    if (!Array.isArray(r)) return null;
-    const name = String(r[0] == null ? '' : r[0]).trim();
-    if (!name) return null;
-    return {
-        n: name,
-        a: Array.isArray(r[1]) ? r[1].map((x) => String(x == null ? '' : x).trim()).filter(Boolean) : [],
-        w: String(r[5] == null ? '' : r[5]).trim(),
-        cat: String(r[6] == null ? '' : r[6]).trim(),
-        wt: String(r[7] == null ? '' : r[7]).trim(),
-        tag: String(r[8] == null ? '' : r[8]).trim(),
-        detail: String(r[9] == null ? '' : r[9]).trim(),
-        ids: Array.isArray(r[10]) ? r[10].map((x) => String(x == null ? '' : x)).filter(Boolean) : [],
-        d: String(r[3] == null ? '' : r[3])
-    };
-}
-
-/* 从资料库下载整份内置库。force 由调用方保证（这里总是真下）。
-   流程：manifest → meta（作品表 + 服装分类）→ 角色分片 → 服装分片，每一步都报进度。 */
-async function loadRanobeFromRemote() {
-    ranobeProgress({ stage: 'manifest', done: 0, total: 0, text: '正在读取资料库清单…', err: '' });
-    log('同人库：正在从资料库读取清单…');
-    const mf = await fetchJsonMaybeGz(RANOBE_MANIFEST_URL);
-    if (!mf || typeof mf !== 'object') throw new Error('资料库清单格式不对');
-
-    const charShards = Array.isArray(mf.charShards) ? mf.charShards : [];
-    const outfitShards = Array.isArray(mf.outfitShards) ? mf.outfitShards : [];
-    const metaFile = (mf.meta && mf.meta.file) ? String(mf.meta.file) : '';
-    const totalSteps = (metaFile ? 1 : 0) + charShards.length + outfitShards.length;
-    let step = 0;
-    ranobeProgress({
-        stage: 'manifest', done: 0, total: totalSteps,
-        text: '清单：' + (mf.count || 0) + ' 个角色 / ' + (mf.outfitsCount || 0) + ' 套服装，共 '
-            + (charShards.length + outfitShards.length) + ' 个分片（' + String(mf.version || '') + '）'
-    });
-
-    /* meta：作品表（8439 个）+ 服装分类树。作品中文名靠它，分类名才对得上 */
-    const works = {};
-    const workList = [];
-    if (metaFile) {
-        step++;
-        ranobeProgress({ stage: 'meta', done: step, text: '正在下载作品 / 服装目录（' + step + ' / ' + totalSteps + '）…' });
-        const meta = await fetchJsonMaybeGz(RANOBE_REMOTE_BASE + metaFile);
-        const wm = (meta && meta.workMeta && typeof meta.workMeta === 'object') ? meta.workMeta : {};
-        for (const tag of Object.keys(wm)) {
-            const v = wm[tag];
-            if (!Array.isArray(v)) continue;
-            const name = String(v[3] == null ? '' : v[3]).trim() || tag;
-            works[tag] = name;
-            workList.push({
-                tag,
-                name,
-                kind: String(v[0] == null ? '' : v[0]),
-                cat: String(v[1] == null ? '' : v[1]),
-                year: v[2] == null ? '' : v[2],
-                region: String(v[4] == null ? '' : v[4]),
-                parent: String(v[5] == null ? '' : v[5])
-            });
-        }
-        try { workList.sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh')); } catch (e) { /* 排序失败不影响 */ }
-        log('同人库：作品目录 ' + workList.length + ' 个作品');
-    }
-
-    /* 角色分片 */
-    const chars = [];
-    for (const sh of charShards) {
-        step++;
-        ranobeProgress({
-            stage: 'chars', done: step,
-            text: '正在下载角色分片 ' + (sh.id || '') + '（已收 ' + chars.length + ' / ' + (mf.count || '?') + ' 条）'
-        });
-        const part = await fetchJsonMaybeGz(RANOBE_REMOTE_BASE + String(sh.file || ''));
-        const recs = Array.isArray(part && part.records) ? part.records : [];
-        for (const r of recs) {
-            const e = ranobeCharFromRecord(r);
-            if (e) chars.push(e);
-        }
-        log('同人库：角色 ' + sh.id + ' 完成，累计 ' + chars.length + ' 条');
-    }
-    if (!chars.length) throw new Error('资料库里没读到角色记录');
-
-    /* 服装分片 */
-    const outfits = [];
-    for (const sh of outfitShards) {
-        step++;
-        ranobeProgress({
-            stage: 'outfits', done: step,
-            text: '正在下载服装分片 ' + (sh.id || '') + '（已收 ' + outfits.length + ' / ' + (mf.outfitsCount || '?') + ' 套）'
-        });
-        const part = await fetchJsonMaybeGz(RANOBE_REMOTE_BASE + String(sh.file || ''));
-        const recs = Array.isArray(part && part.outfits) ? part.outfits : [];
-        for (const r of recs) {
-            const o = ranobeOutfitFromRecord(r);
-            if (o) outfits.push(o);
-        }
-        log('同人库：服装 ' + sh.id + ' 完成，累计 ' + outfits.length + ' 套');
-    }
-
-    if (!mf.version || !workList.length || chars.length !== mf.count || outfits.length !== mf.outfitsCount) {
-        throw new Error('资料库清单与分片数量不符，请重新载入');
-    }
-    const st = libState('ranobe');
-    const refs = new Set([...st.sel, ...st.deleted, ...Object.keys(st.edits)]);
-    const previous = ranobeCachedSource === 'remote' ? RANOBE_BUILTIN : (refs.size ? await builtinStoreGetZip() : null);
-    const aliases = { ...previous?.aliases };
-    // 旧缓存使用数字 ID。只有能按新版角色标识精确找到的引用才迁移。
-    for (const row of (refs.size && previous?.chars) || []) {
-        if (refs.has(row.k) && row.t && row.n && row.k !== row.t + '::' + row.n) {
-            aliases[row.k] = row.t + '::' + row.n;
-        }
-    }
-    const library = { name: '同人资料库 ' + mf.version, ver: mf.version, works, chars, outfits, workList, aliases };
-    ranobeProgress({ stage: 'cache', text: '正在保存资料库…' });
-    await builtinStorePutZip(library);
-    ranobeProgress({ stage: 'done', text: '已缓存到本地' });
-    return library;
-}
-
-async function migrateAtlasReferences(data) {
-    const st = libState('ranobe');
-    const refs = [...st.sel, ...st.deleted, ...Object.keys(st.edits)];
-    if (!refs.length) return;
-    const keys = new Set(data.chars.map(row => row.k));
-    const personal = new Set(st.added.map(row => String(row.k)));
-    const aliases = data.aliases || {};
-    if (refs.some(key => !keys.has(key) && !personal.has(key))) {
-        // 两种来源共用勾选设置。单独导入的资料库仍然可以切换使用。
-        const custom = await builtinStoreGet();
-        for (const row of custom?.chars || []) personal.add(String(row.k));
-    }
-    const resolve = key => keys.has(key) || personal.has(key) ? key
-        : (Object.hasOwn(aliases, key) && keys.has(aliases[key]) ? aliases[key] : '');
-    const current = [...st.sel, ...st.deleted, ...Object.keys(st.edits)];
-    if (current.every(key => resolve(key) === key)) return;
-    const remap = arr => [...new Set(arr.map(resolve).filter(Boolean))];
-    st.sel = remap(st.sel);
-    st.deleted = remap(st.deleted);
-    const edits = {};
-    for (const [key, edit] of Object.entries(st.edits)) {
-        const target = resolve(key);
-        if (target && (target === key || !Object.hasOwn(st.edits, target))) edits[target] = { ...edit, k: target };
-    }
-    st.edits = edits;
-    saveSettings(true);
-}
-
-function useRanobeLibrary(data) {
-    RANOBE_WORKS = data.works || {};
-    RANOBE_WORK_LIST = data.workList || Object.entries(RANOBE_WORKS).map(([tag, name]) => ({ tag, name }));
-    RANOBE_OUTFITS = data.outfits || [];
-    RANOBE_META_VER = data.ver || '';
-    RANOBE_BUILTIN = { name: data.name, v: data.ver || data.exportedAt || '', chars: data.chars, aliases: data.aliases };
-    RANOBE_ALT_CAT_CACHE.sig = '';
-    return RANOBE_BUILTIN;
-}
-
-/* 进度条：下载时显示，下完就收起来。 */
-function renderRanobeProgress() {
-    const box = document.querySelector('#dna-tab [data-dna="ranobeProgress"]');
-    if (!box) return;
-    const p = RANOBE_PROGRESS;
-    if (!p || !p.text) { box.style.display = 'none'; box.innerHTML = ''; return; }
-    box.style.display = '';
-    const pct = (p.total > 0) ? Math.max(0, Math.min(100, Math.round((p.done / p.total) * 100))) : 0;
-    const done = p.stage === 'done' || p.stage === 'cache';
-    box.innerHTML = '<div class="dna-progress-bar"><i style="width:' + (done ? 100 : pct) + '%"></i></div>'
-        + '<div class="dna-progress-text">' + esc(p.text || '') + (p.total > 0 ? ('　' + (done ? p.total : p.done) + ' / ' + p.total) : '') + '</div>';
-}
-
-/* 哪些来源的本地缓存已经查过了（没有就别每次渲染都去翻一遍 IndexedDB） */
-let ranobeCachedSource = '';
-let ranobeRequestSource = '';
-let ranobeRequestForce = false;
-let triedAtlasUpgrade = false;
-
-async function loadRanobeBuiltin(force = false) {
-    const source = S.ranobeBuiltinSrc;
-    while (RANOBE_LOADING) {
-        if (ranobeRequestSource === source && (!force || ranobeRequestForce)) return RANOBE_LOADING;
-        await RANOBE_LOADING;
-        if (source !== S.ranobeBuiltinSrc) return null;
-    }
-    if (!force && ranobeCachedSource === source) return RANOBE_BUILTIN;
-    ranobeRequestSource = source;
-    ranobeRequestForce = force;
-    const request = (async () => {
-        try {
-            const data = source === 'remote' && force
-                ? await loadRanobeFromRemote()
-                : await (source === 'custom' ? builtinStoreGet() : builtinStoreGetZip());
-            if (source !== S.ranobeBuiltinSrc) return null;
-            if (!data?.chars?.length) {
-                RANOBE_BUILTIN = null;
-                RANOBE_WORKS = {};
-                RANOBE_WORK_LIST = [];
-                RANOBE_OUTFITS = [];
-                RANOBE_META_VER = '';
-            } else {
-                if (source === 'remote' && data.ver) await migrateAtlasReferences(data);
-                if (source !== S.ranobeBuiltinSrc) return null;
-                useRanobeLibrary(data);
-            }
-            ranobeCachedSource = source;
-            return RANOBE_BUILTIN;
-        } catch (err) {
-            log('同人资料库读取失败：' + (err.message || err), 'error');
-            ranobeProgress({ stage: 'error', text: '载入失败，可重新载入' });
-            return null;
-        }
-    })();
-    RANOBE_LOADING = request;
-    try { return await request; }
-    finally { if (RANOBE_LOADING === request) RANOBE_LOADING = null; }
-}
-
-async function openRanobeLibrary() {
-    await fillBuiltinSrcSelect('ranobe');
-    await loadRanobeBuiltin();
-    if (S.ranobeBuiltinSrc === 'remote' && !RANOBE_META_VER && !triedAtlasUpgrade) {
-        triedAtlasUpgrade = true;
-        await loadRanobeBuiltin(true);
-    }
-    await renderLib('ranobe');
-}
-
-/* 按世界书生成的数据源：当前角色卡绑定的主世界书（没绑定就用 gen 里选的那本） */
-let WB_LIB_CACHE = [];
-let WB_LIB_BOOK = '';
-
-async function loadWbLibSource(force) {
-    if (WB_LIB_CACHE.length && !force) return WB_LIB_CACHE;
-    try {
-        if (S.genSource === 'chatu8') {
-            WB_LIB_BOOK = '智绘姬世界书';
-            WB_LIB_CACHE = chatu8WorldEntries() || [];
-            return WB_LIB_CACHE;
-        }
-        const book = cardWorldBook() || S.genBook || '';
-        if (!book) { WB_LIB_CACHE = []; WB_LIB_BOOK = ''; return WB_LIB_CACHE; }
-        const names = await stWorldNames();
-        if (names.indexOf(book) < 0) { WB_LIB_CACHE = []; WB_LIB_BOOK = book + '（不在列表里）'; return WB_LIB_CACHE; }
-        WB_LIB_BOOK = book;
-        const list = await stWorldEntries(book);
-        WB_LIB_CACHE = (list || []).map((e) => ({
-            k: 'wb:' + e.key,
-            n: e.title,
-            a: [],
-            c: e.title,
-            w: book,
-            t: '',
-            p: '',
-            d: '',
-            x: e.content
-        }));
-        return WB_LIB_CACHE;
-    } catch (e) {
-        log('读当前角色卡世界书失败：' + (e && e.message ? e.message : e), 'error');
-        WB_LIB_CACHE = [];
-        return WB_LIB_CACHE;
-    }
-}
-
-/* 合并：内置本体 - 删掉的 + 改过的 + 自己加的 */
-function mergeLib(scope, base) {
-    const st = libState(scope);
-    const del = new Set(st.deleted || []);
-    const out = [];
-    const seen = new Set();
-    /* 整库被「清空全部」过：内置本体一条都不铺，只留下面自己新增的 */
-    for (const raw of (st.wiped ? [] : (base || []))) {
-        const e = normLibEntry(raw);
-        if (!e.k || del.has(e.k) || seen.has(e.k)) continue;
-        seen.add(e.k);
-        const ed = st.edits && st.edits[e.k];
-        out.push(ed ? normLibEntry(Object.assign({}, e, ed), e.k) : e);
-    }
-    for (const raw of (st.added || [])) {
-        const e = normLibEntry(raw);
-        if (!e.k) e.k = 'u:' + (e.n || '');
-        if (del.has(e.k) || seen.has(e.k)) continue;
-        seen.add(e.k);
-        out.push(e);
-    }
-    return out;
-}
-
-/* 合并结果缓存：用户层（删掉的 / 改过的 / 自己新增的）没变、内置本体也没换，就直接复用上次的结果。
-   以前每次渲染都拿 10 万条重新规范化合并一遍（桌面 ~100ms，手机 300ms+），换分类、翻页、打字都卡一下。 */
-const LIB_MERGED = { ranobe: null, wb: null };
-let LIB_BASE_SEQ = 0;
-const LIB_BASE_ID = new WeakMap();
-
-/* 内置本体（数组）的身份：换了库（解压 / 读缓存 / 导入 / 删除 / 重读世界书）就换一个号 */
-function libBaseId(base) {
-    if (!base) return 0;
-    let id = LIB_BASE_ID.get(base);
-    if (!id) { id = ++LIB_BASE_SEQ; LIB_BASE_ID.set(base, id); }
-    return id;
-}
-
-/* 用户层的指纹：这三样一变就得重新合并 */
-function libUserSig(scope) {
-    const st = libState(scope);
-    try {
-        return JSON.stringify([st.wiped === true, st.deleted || [], st.added || [], st.edits || {}]);
-    } catch (e) {
-        return 'x' + Math.random();   /* 存坏了就当每次都变，宁可慢也别显示旧数据 */
-    }
-}
-
-function mergeLibCached(scope, base) {
-    const sig = libBaseId(base) + '|' + (base ? base.length : 0) + '|' + libUserSig(scope);
-    const slot = LIB_MERGED[scope];
-    if (slot && slot.sig === sig) return slot.list;
-    const list = mergeLib(scope, base);
-    LIB_MERGED[scope] = { sig, list };
-    return list;
-}
-
-async function libAll(scope) {
-    if (scope === 'wb') return mergeLibCached('wb', await loadWbLibSource());
-    const b = await loadRanobeBuiltin();
-    return mergeLibCached('ranobe', b ? b.chars : []);
-}
-
 async function onPresetReseed(scope) {
     const isGen = scope === 'gen';
-    const isRanobe = scope === 'ranobe';
-    const name = isGen ? DEFAULT_GEN_PRESET_NAME : (isRanobe ? DEFAULT_RANOBE_PRESET_NAME : DEFAULT_PRESET_NAME);
+    const name = isGen ? DEFAULT_GEN_PRESET_NAME : DEFAULT_PRESET_NAME;
     const label = presetScopeLabel(scope);
-    const has = !!presetBag(scope)[name];
+    const has = presetBag(scope)[name]?.source === '内置默认预设';
     const ok = confirm('把' + label + '的内置预设「' + name + '」刷新成插件里的最新版本？' +
-        (has ? '\n\n你对这一份做过的改动会被覆盖（自己导入 / 新建的预设不受影响）。' : ''));
+        (has ? '\n\n改过的预设保留原名和选择，新版会另存一份。' : ''));
     if (!ok) return false;
-    if (isGen) { S.seedGenPreset = ''; S.seedGenPresetVer = ''; await ensureDefaultGenPreset(true); }
-    else if (isRanobe) { S.seedRanobePreset = ''; S.seedRanobePresetVer = ''; await ensureDefaultRanobePreset(true); }
-    else { S.seedPreset = ''; S.seedPresetVer = ''; await ensureDefaultPreset(true); }
-    saveSettings(true);
+    const installed = isGen ? await ensureDefaultGenPreset(true) : await ensureDefaultPreset(true);
+    if (!installed) {
+        toast('读取内置预设失败，已保留原有配置', 'error');
+        return false;
+    }
     renderPresetCard(scope);
     toast(label + '的内置预设已更新到最新版');
     return true;
@@ -3583,21 +2665,19 @@ function presetPlaceholderState(list) {
 function dkey(scope, base) {
     const up = (p) => p + base.charAt(0).toUpperCase() + base.slice(1);
     if (scope === 'gen') return up('gen');
-    if (scope === 'ranobe') return up('ranobe');
     return base;
 }
 
-/* 三套上下文预设各存各的：档案库（lib）/ 手动生成（gen）/ 同人库与按世界书（ranobe）。
+/* 自动与手动建档分别保存各自的上下文预设。
    kind：Enabled（总开关）/ MergeSystem（合并 system）/ Name（当前选中的预设名） */
 function presetKey(scope, kind) {
     if (scope === 'gen') return 'genPreset' + kind;
-    if (scope === 'ranobe') return 'ranobePreset' + kind;
     return 'preset' + kind;
 }
 
 /* 日志 / 提示里怎么称呼这一套预设 */
 function presetScopeLabel(scope) {
-    return scope === 'gen' ? '手动生成' : (scope === 'ranobe' ? '同人库' : '档案库');
+    return scope === 'gen' ? '手动生成' : '档案库';
 }
 
 /* 自动生成那块「当前预设」下拉旁边的锁：第一次渲染时插进去，之后只更新状态。
@@ -3964,25 +3044,6 @@ function dnaUnfitVisualViewport() {
    按钮本身的观感（底色 / 圆角 / 边框 / hover）不在这里管，直接用智绘姬本体已经加载的
    .st-chatu8-icon-btn / .st-chatu8-entry-* 那一套，和 LLM「上下文配置」的条目完全一致。 */
 let presetEntryStyleDone = false;
-/* 分类翻页条的样式单独注入一次：dna.css 会被浏览器缓存成旧版，
-   而且预设条目那段注入只在预设页签渲染时才跑，同人库页签吃不到。 */
-let ipPagerStyleDone = false;
-function ensureIpPagerStyle() {
-    if (ipPagerStyleDone) return;
-    ipPagerStyleDone = true;
-    try {
-        const st = document.createElement('style');
-        st.id = 'dna-ip-pager-style';
-        st.textContent = IP_PAGER_CSS;
-        document.head.appendChild(st);
-    } catch (e) { ipPagerStyleDone = false; }
-}
-const IP_PAGER_CSS = String.raw`
-#st-chatu8-settings #dna-tab .dna-lib-filters{align-items:start}
-/* 翻页条独占一行：100% 宽 + 上边一条虚线，和上面的下拉 / 分类操作彻底分开 */
-#st-chatu8-settings #dna-tab .dna-ippager{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:5px;width:100%;margin-top:10px;padding:10px 0 0;border-top:1px dashed var(--st-chatu8-border-color,rgba(128,128,128,.3))}
-#st-chatu8-settings #dna-tab .dna-ippager .dna-page-info{margin-left:6px;font-size:.76rem;opacity:.7;white-space:nowrap}
-`;
 
 function ensurePresetEntryStyle() {
     if (presetEntryStyleDone) return;
@@ -4081,21 +3142,6 @@ dialog.dna-modal-mask::backdrop{background:transparent!important}
 #st-chatu8-settings #dna-tab .dna-mini-hist:hover{background:var(--st-chatu8-warn-color,#f0b429);color:#1a1a1a}
 #st-chatu8-settings #dna-tab .dna-mini-hist:disabled{opacity:.45;cursor:not-allowed}
 #st-chatu8-settings #dna-tab .dna-hist-body{margin-top:8px}
-/* 电脑版：同人资料库 / 世界书生成 —— 搜索与分类并排、条目铺成多列、面板限宽 */
-#st-chatu8-settings #dna-tab .dna-lib-filters{display:grid;grid-template-columns:1fr;gap:10px;align-items:end}
-#st-chatu8-settings #dna-tab .dna-lib-filters>.st-chatu8-field{margin-bottom:0}
-#st-chatu8-settings #dna-tab.dna-desktop .dna-lib-filters{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"],
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"]{width:100%;max-width:1180px;margin-left:auto;margin-right:auto}
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-list,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));align-content:start;align-items:start;gap:8px;max-height:560px}
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-list>.dna-empty,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-list>.dna-empty{grid-column:1/-1}
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-lib-row,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-lib-row{margin:0}
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobe"] .dna-lib-name,
-#st-chatu8-settings #dna-tab.dna-desktop .dna-panel[data-dna-panel="ranobewb"] .dna-lib-name{overflow-wrap:anywhere}
-
 /* ===== 版本与更新 ===== */
 .dna-update-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#e5484d;margin-left:6px;vertical-align:middle;box-shadow:0 0 0 2px rgba(229,72,77,.22);animation:dnaUpdPulse 1.6s ease-in-out infinite}
 @keyframes dnaUpdPulse{0%,100%{opacity:1}50%{opacity:.42}}
@@ -4128,66 +3174,11 @@ dialog.dna-modal-mask::backdrop{background:transparent!important}
             /* 手机上：预览收起来，第二行只留按钮；第一行留给名字 */
             P + '.dna-mobile .dna-entry-line-preset .st-chatu8-entry-preview,' +
                 P + '.dna-mobile .dna-entry-line-preset .dna-entry-len{display:none}'
-        ].join('\n') + PRESET_EXTRA_CSS + IP_PAGER_CSS + RANOBE_VIEW_CSS + SEND_CROW_CSS + LIB_CRUMB_CSS + LIB_CRUMB_MAIN_CSS;
+        ].join('\n') + PRESET_EXTRA_CSS + SEND_CROW_CSS;
         document.head.appendChild(st);
     } catch (e) { presetEntryStyleDone = false; }
 }
 
-const LIB_CRUMB_CSS = String.raw`
-/* 路径导航（分类 ▸ 作品 ▸ 角色） */
-#st-chatu8-settings #dna-tab .dna-lib-crumb{
-    display:flex;
-    align-items:center;
-    gap:7px;
-    flex-wrap:wrap;
-    margin:0 0 10px;
-    min-height:26px;
-    font-size:.8rem
-}
-#st-chatu8-settings #dna-tab .dna-lib-crumb:empty{display:none}
-#st-chatu8-settings #dna-tab .dna-crumb-back{
-    display:inline-flex;
-    align-items:center;
-    gap:5px;
-    border:0;
-    padding:5px 11px;
-    border-radius:999px;
-    background:rgba(74,144,226,.16);
-    color:inherit;
-    font-size:.78rem;
-    cursor:pointer;
-    transition:background-color .14s
-}
-#st-chatu8-settings #dna-tab .dna-crumb-back:hover{background:rgba(74,144,226,.3)}
-#st-chatu8-settings #dna-tab .dna-crumb-back i{font-size:.7rem}
-#st-chatu8-settings #dna-tab .dna-crumb-cur{
-    display:inline-flex;
-    align-items:baseline;
-    gap:6px;
-    min-width:0;
-    overflow:hidden;
-    text-overflow:ellipsis;
-    white-space:nowrap;
-    font-weight:600
-}
-#st-chatu8-settings #dna-tab .dna-crumb-n{
-    font-size:.72rem;
-    font-weight:400;
-    opacity:.55
-}
-#st-chatu8-settings #dna-tab .dna-crumb-sep{opacity:.3;font-size:.8rem}
-`;
-const LIB_CRUMB_MAIN_CSS = String.raw`
-/* 主返回按钮（角色页回作品列表）：实心，绝对不会看漏 */
-#st-chatu8-settings #dna-tab .dna-crumb-back-main{
-    background:rgba(74,144,226,.92);
-    color:#fff;
-    font-weight:600;
-    padding:6px 14px;
-    box-shadow:0 1px 7px rgba(74,144,226,.4)
-}
-#st-chatu8-settings #dna-tab .dna-crumb-back-main:hover{background:rgba(74,144,226,1)}
-`;
 const SEND_CROW_CSS = String.raw`
 /* 发送数据的勾选行：32px 一行，自绘方框 + 选中左侧色条 + 胶囊标签，
    跟档案库别处的圆角卡片风格一致，但比通用条目行矮一半 */
@@ -4362,19 +3353,6 @@ const SEND_CROW_CSS = String.raw`
     padding:5px 7px 7px;
     border-top:1px solid var(--st-chatu8-border-color, rgba(128,128,128,.2))
 }
-`;
-const RANOBE_VIEW_CSS = String.raw`
-/* 同人库三个栏位：分类（角色）/ 作品 / 服装 */
-#st-chatu8-settings #dna-tab .dna-view-tabs{display:flex;gap:6px;margin:0 0 8px}
-#st-chatu8-settings #dna-tab .dna-view-tab{flex:1 1 0;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 8px;border:1px solid var(--st-chatu8-border-color,rgba(128,128,128,.3));border-radius:8px;background:transparent;color:inherit;font-size:.85rem;line-height:1;cursor:pointer;transition:border-color .16s,background-color .16s,color .16s}
-#st-chatu8-settings #dna-tab .dna-view-tab:hover{border-color:var(--st-chatu8-accent-secondary,rgba(128,128,128,.6))}
-#st-chatu8-settings #dna-tab .dna-view-tab.active{border-color:var(--st-chatu8-accent-primary,#4a90e2);color:var(--st-chatu8-accent-primary,#4a90e2);background:rgba(74,144,226,.12)}
-#st-chatu8-settings #dna-tab .dna-view-tab i{font-size:.8rem}
-/* 资料库下载进度条 */
-#st-chatu8-settings #dna-tab .dna-ranobe-progress{margin:0 0 8px}
-#st-chatu8-settings #dna-tab .dna-progress-bar{height:6px;border-radius:999px;background:var(--st-chatu8-border-color,rgba(128,128,128,.25));overflow:hidden}
-#st-chatu8-settings #dna-tab .dna-progress-bar>i{display:block;height:100%;border-radius:999px;background:var(--st-chatu8-accent-primary,#4a90e2);transition:width .25s}
-#st-chatu8-settings #dna-tab .dna-progress-text{margin-top:4px;font-size:.78rem;opacity:.75;word-break:break-all}
 `;
 
 function renderPresetEntries(scope) {
@@ -4595,6 +3573,7 @@ function parseObjects(t) {
 
 function parseProfileList(txt) {
     const t = stripFence(txt);
+    if (/^\[\s*\]$/.test(t) || /<dna_archives>\s*\[\s*\]\s*<\/dna_archives>/i.test(t)) return [];
     let arr = asProfileArray(jsonTry(t));
     if (arr) return arr;
     const whole = jsonTry(t) || jsonTry(jsonRepair(t));
@@ -4611,6 +3590,14 @@ function parseProfileList(txt) {
         if (arr) return arr;
     }
     return parseObjects(t);
+}
+
+// 老预设有时仍会返回作品出处。只按明确的来源信号跳过，不按姓名猜测。
+function hasFanworkSource(item) {
+    return ['同人标签', 'ip', 'IP'].some(key => {
+        const value = String(item?.[key] ?? '').trim();
+        return value && !/^(?:无|没有|暂无|未知|不确定|不详|待定|未知标签|无标签|原创(?:角色)?|本地角色|oc|original|unknown|n\/?a|none|null|nil|[-—?？]+)$/i.test(value);
+    });
 }
 
 function normalizeProfile(raw, name) {
@@ -4691,7 +3678,7 @@ function currentProfileName(scope) {
     const list = allProfiles();
     /* 手动生成：先看自己选的那份，没选/已失效就退到档案库那份，再退到智绘姬当前那份 */
     const tries = scope === 'gen' ? [S.llmProfileGen, S.llmProfile]
-        : (scope === 'ranobe' ? [S.llmProfileRanobe, S.llmProfileGen, S.llmProfile] : [S.llmProfile]);
+        : [S.llmProfile];
     for (const n of tries) { if (n && list[n]) return n; }
     try {
         const ch = extension_settings[CHATU8];
@@ -4706,7 +3693,6 @@ function switchProfile(name, scope) {
     if (!name) return false;
     if (!allProfiles()[name]) return false;
     if (scope === 'gen') S.llmProfileGen = name;
-    else if (scope === 'ranobe') S.llmProfileRanobe = name;
     else S.llmProfile = name;
     saveSettings(true);
     return true;
@@ -4829,7 +3815,7 @@ function renderChannelBox(scope) {
     box.innerHTML = html;
 }
 
-/* ------------------------------ 渠道切换 / Vertex 字段（三份配置共用） ------------------------------ */
+/* ------------------------------ 渠道切换 / Vertex 字段（自动与手动共用） ------------------------------ */
 function setProfileChannel(scope, channel) {
     const name = currentProfileName(scope);
     const p = name ? allProfiles()[name] : null;
@@ -5102,7 +4088,6 @@ async function readOpenAIStream(res, onDelta, signal) {
 
 function proxySettingKey(scope) {
     if (scope === 'gen') return 'stProxyGen';
-    if (scope === 'ranobe') return 'stProxyRanobe';
     return 'stProxyLib';
 }
 
@@ -5433,7 +4418,7 @@ async function callAI(prompt, scope, replyMax, onDelta) {
 /* 一次任务（扫描 / 手动生成 / 测试）共用一个 AbortController；
    按钮只在这期间可用，任务结束自动失效。 */
 let abortCtl = null;
-const ABORT_KEYS = ['abortScan', 'genAbortWorld', 'genAbortChars', 'genAbortMix', 'genAbortText', 'ranobeAbort', 'ranobewbAbort'];
+const ABORT_KEYS = ['abortScan', 'genAbortWorld', 'genAbortChars', 'genAbortMix', 'genAbortText'];
 
 function abortSignal() {
     if (typeof AbortController !== 'function') return undefined;
@@ -6094,10 +5079,6 @@ function enforceOneCurrent(base, keepName) {
    ② 正文里提到别称也算这个角色出场（发送数据、形态切换都用它判定）；
    ③ 发送 DNA 时别称跟着档案一起发出去，让模型知道「明明」就是「王明」。 */
 const ALIAS_FIELD = '别称';
-/* 同人标签（danbooru 之类的外部标签）属于"外部数据"：AI 这轮没输出或写了「无」这类占位写法，
-   不代表这条档案该丢掉标签。保存时一律保留旧值，避免自动更新把标签清空。 */
-const RANOBE_TAG_FIELD = '同人标签';
-const RANOBE_TAG_PLACEHOLDER = /^(无|没有|暂无|未知|不确定|不详|待定|未知标签|无标签|n\/?a|none|null|nil|-+|—+|\?+)$/i;
 const ALIAS_SEP = '、';
 
 /* 关系 / 职业这类"谁都能是"的称呼，不能当别称用。
@@ -6496,9 +5477,15 @@ function recordFloor(floor) {
     return true;
 }
 
-function buildSendBlock(recs) {
+function buildSendBlock(recs, promptText = '') {
     if (!recs.length) return '';
-    return '【以下角色已登记 DNA 档案，写这一段时必须严格照此设定，不得改写】\n\n' +
+    // 仅在本轮实际包含图鉴衣柜指令时让已锁定的对应部位优先，未选角者沿用原始 DNA。
+    const hasWardrobe = promptText.includes('【剧组造型与衣柜锁定令') &&
+        /皮套已锁定|衣柜已锁定|真同人本尊/.test(promptText);
+    const header = hasWardrobe
+        ? '【角色 DNA 档案】同名角色已锁定的皮套或本尊外貌、已锁定的衣柜服装按本轮图鉴指令执行，相应部分不叠加原始外貌或服装。其余特征和未锁定角色严格遵循以下档案。'
+        : '【以下角色已登记 DNA 档案，写这一段时必须严格照此设定，不得改写】';
+    return header + '\n\n' +
         recs.map((r) => '▍' + r.name + '\n' + r.content).join('\n\n') +
         '\n\n【DNA 档案到此为止】';
 }
@@ -6740,7 +5727,7 @@ function onSendData(kind, data) {
         const bodyText = data.sceneDnaText || sendBodyText();
         const recs = pickSendRecords(bodyText || baseText);
         if (!recs.length) return;
-        const block = buildSendBlock(recs);
+        const block = buildSendBlock(recs, baseText);
         const dnaRows = recs.map((r) => ({
             name: r.name,
             tokens: estimateTokens('▍' + r.name + '\n' + r.content),
@@ -6944,11 +5931,11 @@ function logBreakthrough() {
 
 /* ------------------------------ AI 回复窗口 ------------------------------ */
 /* 记录最近一次 AI 的原始返回，供人工核对。只在内存里，刷新页面就没了。 */
-const LAST_REPLY = { lib: '', gen: '', ranobe: '' };
+const LAST_REPLY = { lib: '', gen: '' };
 
-/* scope 到实时回复框的映射：lib / gen / ranobe → aiReplyLib / aiReplyGen / aiReplyRanobe */
+/* scope 到实时回复框的映射：lib / gen → aiReplyLib / aiReplyGen */
 function replyKey(scope) {
-    return (scope === 'gen' || scope === 'ranobe') ? scope : 'lib';
+    return (scope === 'gen') ? scope : 'lib';
 }
 
 function replyField(base, scope) {
@@ -6991,7 +5978,6 @@ function setAiReply(scope, text, atTop) {
 }
 
 /* 状态条：待命 / 请求中 / 接收中 / 完成 / 失败 */
-/* 同人资料库和「按世界书生成」两页各放了一个实时框，所以这里取全部同名元素一起写 */
 function aiReplyStateEl(scope) {
     return document.querySelectorAll('#dna-tab [data-dna="' + replyField('aiReply', scope) + 'State"]');
 }
@@ -7022,7 +6008,7 @@ function setAiReplyState(scope, state, meta) {
 
 /* 实时接收：一边收一边往 textarea 里写。
    每 80ms 最多刷一次 DOM，避免每个 token 都重排把页面卡死。 */
-const LIVE_TICK = { lib: 0, gen: 0, ranobe: 0, timer: {} };
+const LIVE_TICK = { lib: 0, gen: 0, timer: {} };
 function pushAiReply(scope, fullText) {
     const k = replyKey(scope);
     LAST_REPLY[k] = String(fullText == null ? '' : fullText);
@@ -7121,9 +6107,9 @@ function dnaBannerHide() {
 }
 
 /* 一次请求的实时状态机：开始时起表，流式回调推进，结束时收尾 */
-const LIVE_RUN = { lib: null, gen: null, ranobe: null };
+const LIVE_RUN = { lib: null, gen: null };
 /* 档案库的流式开关：关掉就不传 onDelta（走非流式，等整段回来再显示）。
-   只作用在档案库这两处调用上，手动生成 / 同人库照旧流式。 */
+   只作用在档案库这两处调用上，手动生成照旧流式。 */
 function libStreamOn() {
     return S.libStream !== false;
 }
@@ -7132,7 +6118,7 @@ function libDeltaCb() {
     return libStreamOn() ? (full) => liveDelta('lib', full) : null;
 }
 
-/* Tool Call 模式占位提示：三个页签（档案库 / 手动生成 / 同人库）各自的「AI 回复（实时）」框。
+/* Tool Call 模式占位提示：两个页签（档案库 / 手动生成）各自的「AI 回复（实时）」框。
    只有本次请求真的挂了 tools 才写，普通请求一个字都不多出来。
    注意 scope 不能判假：自动记录那一页传进来的是 undefined，replyKey 会归一成 lib。 */
 const TOOL_WAIT_TEXT = '正在处理 DNA档案 请求 [Tool Call 模式]，请稍候...';
@@ -7219,10 +6205,20 @@ function setBusy(busy, label) {
     if (!busy) syncAbortBtns();
 }
 
+// 请求期间切换角色、存档或分库模式，不能把旧对话里的角色写进新档案。
+function archiveGuard() {
+    const identity = () => JSON.stringify([activeCardIdentity(), chatStoreId(), followMode()]);
+    const started = identity();
+    return () => {
+        if (identity() !== started) throw new Error('角色卡、存档或分库已切换，本次建档已停止。');
+    };
+}
+
 async function runScan(opts) {
     opts = opts || {};
     if (scanning) { log('上一轮还在跑，跳过本次'); return; }
     if (!S.enabled) { log('插件已停用，跳过'); return; }
+    const checkArchive = archiveGuard();
 
     const depth = clampInt(opts.depth || S.scanDepth, 1, 300, 3);
     /* floor：只记录指定的那一层（连点正文 → 「档案生成」用），不传就还是扫最近 N 层 */
@@ -7267,6 +6263,7 @@ async function runScan(opts) {
            自动记录可能在用户没打开过这一页时触发（缓存是空的），currentSendWb 会按需读一次，
            否则勾选的内容会被静默丢掉。 */
         const wb = await currentSendWb();
+        checkArchive();
         const wbCount = sendEntriesNow().length;
         if (wb) log('带上「发送数据」勾选的世界书条目 ' + wbCount + ' 条 / ' + wb.length + ' 字');
         else if (wbCount) log('「发送数据」勾了条目，但这次没读到内容（世界书可能被删了或改了名）', 'error');
@@ -7297,6 +6294,7 @@ async function runScan(opts) {
             liveEnd('lib', '', (e && e.message) || e);
             throw e;
         }
+        checkArchive();
         const list = parseProfileList(raw);
         if (!list) {
             appendAiReplyMeta('lib', '解析失败，看原文');
@@ -7311,6 +6309,7 @@ async function runScan(opts) {
         const done = Object.create(null);
         const floorTag = (onlyFloor != null) ? String(bag.from) : (bag.from + '-' + bag.to);
         for (const item of list) {
+            if (hasFanworkSource(item)) { skipped++; log('跳过已标明作品来源的角色：' + (item['姓名'] || '未命名')); continue; }
             const prof = normalizeProfile(item, item && item['姓名']);
             if (!prof || !String(prof['姓名'] || '').trim()) { failed++; continue; }
             const nm = String(prof['姓名']).trim();
@@ -7379,48 +6378,8 @@ async function runScan(opts) {
 }
 
 /* ------------------------------ 面板 UI ------------------------------ */
-/* ------------------------------ 同人资料库 / 按世界书：界面与操作 ------------------------------ */
-/* 两页共用一套逻辑，tag 只是外壳：'ranobe' = 内置同人库，'wblib' = 当前角色卡世界书。
-   内置本体是静态文件（只进内存），用户改动（改名/新增/删除/勾选/额外要求）才进 settings。 */
-const LIB_LABEL = { ranobe: '同人库', ranobewb: '世界书生成' };
-const LIB_CACHE = { ranobe: [], wb: [] };   // 合并后的完整列表（渲染与生成共用）
-const LIB_RENDER_MAX = 60;                  // 一次最多渲染多少行（1000+ 条全渲染手机会卡）
-
-function libScopeOf(tag) {
-    return (tag === 'wblib' || tag === 'ranobewb') ? 'wb' : 'ranobe';
-}
-
-function libEl(tag, base) {
-    return document.querySelector('#dna-tab [data-dna="' + tag + base + '"]');
-}
-
-function libSetText(tag, base, text) {
-    const el = libEl(tag, base);
-    if (el) el.textContent = text;
-}
-
-function libSetVal(tag, base, v) {
-    const el = libEl(tag, base);
-    if (el) el.value = v;
-}
-
-function libGetVal(tag, base) {
-    const el = libEl(tag, base);
-    return el ? String(el.value == null ? '' : el.value) : '';
-}
-
-/* 搜索：名字 / 全名 / 作品 / 标签 / 生图前缀 / 别名 里任意一处命中即算。
-   scope 必须由调用方传进来：这里拿不到 tag，以前写了 libScopeOf(tag) 直接抛
-   ReferenceError，被 renderLib 外面的 .catch 吞掉 —— 表现就是「搜索框打字没反应」。 */
-function libHit(e, q, scope) {
-    if (!q) return true;
-    /* 分类的显示名也算进去：搜「闪乱」能搜到这个分类下的所有条目 */
-    const bag = [e.n, e.c, e.w, ipLabel(e.w, scope === 'wb' ? 'wb' : 'ranobe'), e.t, e.p, e.d, (e.a || []).join(' '), String(e.x || '').slice(0, 160)];
-    return bag.some((v) => String(v == null ? '' : v).toLowerCase().indexOf(q) >= 0);
-}
-
 /* 列表翻页条：上一页 / 页码窗口 / 下一页。点一下由列表上的事件委托接住 */
-function libPagerHtml(page, pages, total, attr = 'data-libpage') {
+function genPagerHtml(page, pages, total, attr) {
     const mk = (p, label, on, dis) => '<button type="button" class="dna-page-btn'
         + (on ? ' is-on' : '') + '" ' + attr + '="' + p + '"' + (dis ? ' disabled' : '') + '>' + label + '</button>';
     const parts = [mk(page - 1, '‹', false, page <= 1)];
@@ -7434,461 +6393,6 @@ function libPagerHtml(page, pages, total, attr = 'data-libpage') {
         + '<span class="dna-page-info">第 ' + page + ' / ' + pages + ' 页 · 共 ' + total + ' 条</span></div>';
 }
 
-/* 分类下拉的翻页条：页码按钮式（‹ 1 2 3 … N ›）+ 一行信息。
-   它靠 dna-ippager 的 width:100% + 上边虚线独占一行，不和上面的下拉、分类操作按钮挤在一起。
-   data-ippage 和条目的 data-libpage 分开，两个翻页条才不会互相抢点击。 */
-function ipPagerHtml(page, pages, total) {
-    const mk = (p, label, on, dis) => '<button type="button" class="dna-page-btn'
-        + (on ? ' is-on' : '') + '" data-ippage="' + p + '"' + (dis ? ' disabled' : '') + '>' + label + '</button>';
-    const parts = [mk(page - 1, '‹', false, page <= 1)];
-    let from = Math.max(1, page - 2), to = Math.min(pages, from + 4);
-    if (to - from < 4) from = Math.max(1, to - 4);
-    for (let p = from; p <= to; p++) parts.push(mk(p, String(p), p === page, false));
-    if (to < pages) parts.push('<span class="dna-page-gap">…</span>', mk(pages, String(pages), page === pages, false));
-    parts.push(mk(page + 1, '›', false, page >= pages));
-    return '<div class="dna-pager dna-ippager">' + parts.join('')
-        + '<span class="dna-page-info">分类第 ' + page + ' / ' + pages + ' 页 · 共 ' + total + ' 个</span></div>';
-}
-
-/* 每次渲染发一个号：期间又被触发的话，先算完的那次结果直接丢掉（免得旧结果盖新结果） */
-const LIB_RENDER_SEQ = { ranobe: 0, wb: 0 };
-
-/* 同人库的三个视图：cat = 分类（角色按作品分），work = 作品目录，outfit = 服装目录。
-   作品和服装只读远程资料库的目录数据（RANOBE_WORK_LIST / RANOBE_OUTFITS），
-   不碰条目库，所以不用等 20 万条角色载完就能看。 */
-function libViewOf(scope) {
-    const st = libState(scope);
-    const v = String(st.view || 'cat');
-    return (v === 'work' || v === 'outfit') ? v : 'cat';
-}
-
-/* 路径导航：分类 ▸ 作品 ▸ 角色 三层里现在站在哪一层，以及「退回上一层」。
-   从作品列表点进角色页时 cameFrom 记着是哪个栏位进来的，靠它显示返回按钮。 */
-function renderLibCrumb(tag) {
-    const scope = libScopeOf(tag);
-    const el = libEl(tag, 'Crumb');
-    if (!el) return;
-    if (scope !== 'ranobe') { el.style.display = 'none'; el.innerHTML = ''; return; }
-    const st = libState(scope);
-    const view = libViewOf(scope);
-    const parts = [];
-    const sep = '<span class="dna-crumb-sep">›</span>';
-    if (view === 'work' || view === 'outfit') {
-        const isWork = (view === 'work');
-        const unit = isWork ? '个作品' : '套服装';
-        if (st.ipAlt) {
-            const catN = (ranobeAltCats(view).find((c) => c.name === st.ipAlt) || {}).n || 0;
-            parts.push('<button type="button" class="dna-crumb-back" data-crumb="cats">'
-                + '<i class="fa-solid fa-chevron-left"></i>全部分类</button>');
-            parts.push('<span class="dna-crumb-cur">' + esc(st.ipAlt)
-                + '<span class="dna-crumb-n">' + (catN ? (catN + ' ' + unit) : unit) + '</span></span>');
-        } else {
-            parts.push('<span class="dna-crumb-cur">全部分类'
-                + '<span class="dna-crumb-n">共 ' + (isWork ? RANOBE_WORK_LIST.length : RANOBE_OUTFITS.length) + ' ' + unit + '</span></span>');
-        }
-    } else if (String(st.ip || '').trim()) {
-        /* 只要列表被某个作品收窄过，就一定给一个回作品列表的入口 ——
-           以前只在「从作品列表点进来」时给，别处进来的（下拉直接选作品）就没有路了 */
-        const from = (String(st.cameFrom || '') === 'outfit') ? 'outfit' : 'work';
-        parts.push('<button type="button" class="dna-crumb-back dna-crumb-back-main" data-crumb="works">'
-            + '<i class="fa-solid fa-chevron-left"></i>返回' + (from === 'work' ? '作品' : '服装') + '列表</button>');
-        const loaded = (LIB_CACHE[scope] || []).length;
-        parts.push('<span class="dna-crumb-cur">' + esc(ipLabel(st.ip, scope))
-            + '<span class="dna-crumb-n">' + (loaded ? '这个作品下的角色' : '角色库还没载入') + '</span></span>');
-    } else {
-        parts.push('<span class="dna-crumb-cur">全部作品'
-            + '<span class="dna-crumb-n">按分类看角色</span></span>');
-    }
-    el.innerHTML = parts.join(sep);
-    el.style.display = '';
-}
-
-/* 点作品 → 切回分类视图并选中这个作品，直接看它下面有哪些角色 */
-async function libGotoWork(tag, wtag) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    /* 记下是从哪个栏位点进来的，角色页的「返回」靠它 */
-    const from = libViewOf(scope);
-    st.cameFrom = (from === 'work' || from === 'outfit') ? from : '';
-    st.view = 'cat';
-    if (String(wtag || '').trim()) st.ip = String(wtag).trim();
-    st.q = '';
-    st.ipPage = 1;
-    st.page = 1;
-    saveSettings(true);
-    await renderLib(tag);
-}
-
-/* 服装详情弹窗：资料库里这套服装的完整记录 */
-function libOutfitDetail(outfit) {
-    if (!outfit) return;
-    const rows = [
-        ['服装名', outfit.n],
-        ['关联', (outfit.a || []).join('、')],
-        ['作品', outfit.wt || outfit.w || ''],
-        ['作品 tag', outfit.w || ''],
-        ['分类', outfit.cat],
-        ['服装 tag', outfit.tag],
-        ['细节 tag', outfit.detail],
-        ['分类 id', (outfit.ids || []).join('、')]
-    ].filter((r) => String(r[1] == null ? '' : r[1]).trim());
-    const body = '<div class="dna-kv">' + rows.map((r) =>
-        '<div><b>' + esc(r[0]) + '</b>：' + esc(String(r[1])) + '</div>').join('') + '</div>'
-        + (outfit.d ? ('<div class="st-chatu8-field-col"><label>原始记录</label>'
-            + '<textarea class="st-chatu8-textarea dna-mono" rows="8" readonly>' + esc(outfit.d) + '</textarea></div>') : '')
-        + '<div class="st-chatu8-edit-buttons dna-modal-foot">'
-        + '<button type="button" class="st-chatu8-edit-button cancel" data-modal-cancel>关闭</button></div>';
-    dnaModalOpen('服装：' + (outfit.n || ''), body);
-    const mask = dnaModalMask;
-    const close = mask ? mask.querySelector('[data-modal-cancel]') : null;
-    if (close) close.addEventListener('click', () => dnaModalClose());
-}
-
-/* 作品 / 服装视图的分类清单：[{ name, n }]，按条目数从多到少。
-   5.8 万套服装统计一遍在手机上要几十毫秒，所以按「资料库版本 + 条数」缓存，
-   数据没换就直接用上次的结果。 */
-let RANOBE_ALT_CAT_CACHE = { sig: '', work: [], outfit: [] };
-function ranobeAltCats(view) {
-    const kind = (view === 'outfit') ? 'outfit' : 'work';
-    const sig = RANOBE_META_VER + '|' + RANOBE_WORK_LIST.length + '|' + RANOBE_OUTFITS.length;
-    if (RANOBE_ALT_CAT_CACHE.sig !== sig) RANOBE_ALT_CAT_CACHE = { sig, work: [], outfit: [] };
-    if (RANOBE_ALT_CAT_CACHE[kind].length) return RANOBE_ALT_CAT_CACHE[kind];
-    const src = (kind === 'work') ? RANOBE_WORK_LIST : RANOBE_OUTFITS;
-    const m = new Map();
-    for (const x of src) {
-        const c = String((x && x.cat) || '').trim();
-        if (!c) continue;
-        m.set(c, (m.get(c) || 0) + 1);
-    }
-    const list = Array.from(m.entries())
-        .map((e) => ({ name: e[0], n: e[1] }))
-        .sort((a, b) => b.n - a.n || String(a.name).localeCompare(String(b.name), 'zh'));
-    RANOBE_ALT_CAT_CACHE[kind] = list;
-    return list;
-}
-
-/* 作品 / 服装这两个视图的渲染：按搜索词 + 分类过滤 + 分页 */
-async function renderLibAlt(tag, view, seq) {
-    const st = libState(libScopeOf(tag));
-    const listBox = libEl(tag, 'List');
-    const pagerBox = libEl(tag, 'Pager');
-    const ipSel = libEl(tag, 'Ip');
-    const q = String(st.q || '').trim().toLowerCase();
-    await loadRanobeBuiltin();
-    if (seq !== LIB_RENDER_SEQ[libScopeOf(tag)]) return;
-    const src = (view === 'work') ? RANOBE_WORK_LIST : RANOBE_OUTFITS;
-    /* 分类下拉：作品 / 服装视图筛的是「作品分类 / 服装分类」，选项按当前视图的数据算 */
-    const cats = ranobeAltCats(view);
-    if (ipSel) {
-        ipSel.disabled = false;
-        /* 换视图后旧筛选可能在新视图里不存在，自动落回「全部分类」 */
-        if (st.ipAlt && !cats.some((c) => c.name === st.ipAlt)) st.ipAlt = '';
-        ipSel.innerHTML = cats.length
-            ? ('<option value="">全部分类（' + src.length + '）</option>'
-                + cats.map((c) => '<option value="' + esc(c.name) + '">'
-                    + esc(c.name) + '（' + c.n + '）</option>').join(''))
-            : '<option value="">（资料库里没有分类）</option>';
-        /* 用 selectedIndex 定位，不用字符串匹配：赋一个不存在的 value 会把
-           selectedIndex 打成 -1，格子里就一片空白（而且会一直空下去） */
-        const idx = st.ipAlt ? cats.findIndex((c) => c.name === st.ipAlt) : -1;
-        const at = (idx >= 0) ? (idx + 1) : 0;
-        ipSel.selectedIndex = at;
-        /* 有些 WebView 在 innerHTML 重建 option 之后，光设 selectedIndex 视觉上不跟着走，
-           再显式把那个 option 标成 selected 一次 */
-        try {
-            const o = ipSel.options && ipSel.options[at];
-            if (o) { o.selected = true; o.setAttribute('selected', 'selected'); }
-        } catch (err) { /* 忽略 */ }
-        if (idx < 0 && st.ipAlt) st.ipAlt = '';
-    }
-    let hit = !q ? src : src.filter((x) => {
-        const hay = (view === 'work')
-            ? [x.name, x.tag, x.cat, x.year, x.kind, x.region].join(' ')
-            : [x.n, x.tag, x.wt, x.cat, x.detail, x.w, (x.a || []).join(' ')].join(' ');
-        return hay.toLowerCase().indexOf(q) >= 0;
-    });
-    /* 分类筛选（作品按 workMeta 的分类，服装按服装自己的分类） */
-    if (st.ipAlt) hit = hit.filter((x) => String((x && x.cat) || '').trim() === st.ipAlt);
-    libSetText(tag, 'Count', (q || st.ipAlt) ? (hit.length + ' / ' + src.length) : String(hit.length));
-    libSetText(tag, 'Meta', (view === 'work')
-        ? ('资料库共 ' + RANOBE_WORK_LIST.length + ' 个作品' + (RANOBE_META_VER ? (' · ' + RANOBE_META_VER) : ''))
-        : ('资料库共 ' + RANOBE_OUTFITS.length + ' 套服装' + (RANOBE_META_VER ? (' · ' + RANOBE_META_VER) : '')));
-    libSetText(tag, 'Source', (S.ranobeBuiltinSrc === 'custom' ? '数据源：自定义资料库' : '数据源：远程资料库') + (RANOBE_META_VER ? (' ' + RANOBE_META_VER) : '（还没下载）'));
-    const qEl = libEl(tag, 'Search');
-    if (qEl && document.activeElement !== qEl) qEl.value = String(st.q || '');
-    if (!listBox) return;
-    if (!src.length) {
-        listBox.innerHTML = S.ranobeBuiltinSrc === 'custom' ? '<div class="dna-empty">导入的资料库没有这个目录。</div>'
-            : '<div class="dna-empty">还没下载资料库目录，可点「分类操作 → 重载内置库」。</div>';
-        if (pagerBox) pagerBox.innerHTML = '';
-        renderLibCrumb(tag);
-        return;
-    }
-    if (!hit.length) {
-        renderLibCrumb(tag);
-        listBox.innerHTML = '<div class="dna-empty">没有匹配的' + (view === 'work' ? '作品' : '服装') + '。</div>';
-        if (pagerBox) pagerBox.innerHTML = '';
-        return;
-    }
-    const pages = Math.max(1, Math.ceil(hit.length / LIB_RENDER_MAX));
-    let page = parseInt(st.page, 10);
-    if (!(page >= 1)) page = 1;
-    if (page > pages) page = pages;
-    st.page = page;
-    const shown = hit.slice((page - 1) * LIB_RENDER_MAX, page * LIB_RENDER_MAX);
-    const outfitIndex = new Map();
-    if (view === 'outfit') {
-        const visible = new Set(shown);
-        src.forEach((o, i) => { if (visible.has(o)) outfitIndex.set(o, i); });
-    }
-    listBox.innerHTML = shown.map((x, ord) => {
-        const isWork = (view === 'work');
-        const sub = isWork
-            ? [x.tag, x.cat, x.year ? (x.year + ' 年') : '', x.kind === 'acg' ? 'ACG' : (x.kind || '')].filter(Boolean).join(' · ')
-            : [(x.wt || x.w), x.cat, x.tag].filter(Boolean).join(' · ');
-        return dnaEntryRowHtml({
-            on: false,
-            noCb: true,
-            boxClass: 'dna-lib-row',
-            boxAttr: (isWork ? 'data-libwork="' : 'data-liboutfit="') + esc(isWork ? x.tag : outfitIndex.get(x)) + '" data-ord="' + ord + '"',
-            badge: isWork ? '作品' : '服装',
-            badgeColor: isWork ? '#a855f7' : '#ec4899',
-            toggleTitle: isWork ? '点一下看这个作品的角色' : '点一下看这套服装的记录',
-            title: (isWork ? x.name : x.n) + (sub ? ' · ' + sub : ''),
-            nameHtml: esc((isWork ? x.name : x.n) || '（没名字）'),
-            meta: '',
-            nameClass: 'dna-lib-name',
-            pvClass: 'dna-lib-meta',
-            pvTitle: sub,
-            previewHtml: esc(sub || (isWork ? '（没有分类信息）' : '（没有作品信息）')),
-            buttons: (isWork
-                ? '<button class="dna-mini" data-libworkgo="' + esc(x.tag) + '">看角色</button>'
-                : '<button class="dna-mini" data-liboutfitgo="' + outfitIndex.get(x) + '">详情</button>')
-        });
-    }).join('');
-    if (pagerBox) pagerBox.innerHTML = pages > 1 ? libPagerHtml(page, pages, hit.length) : '';
-    renderLibCrumb(tag);
-}
-
-async function renderLib(tag) {
-    const tab = document.querySelector('#dna-tab');
-    if (!tab) return;
-    try { ensureIpPagerStyle(); } catch (e) { /* 忽略 */ }
-    const scope = libScopeOf(tag);
-    const seq = (LIB_RENDER_SEQ[scope] = (LIB_RENDER_SEQ[scope] || 0) + 1);
-    fillBuiltinSrcSelect(tag).catch(() => { /* 忽略 */ });
-    const st = libState(scope);
-    if (tag === 'ranobe') {
-        tab.querySelectorAll('[data-dna="ranobeView"]').forEach(btn => {
-            btn.classList.toggle('active', btn.dataset.view === st.view);
-        });
-    }
-    /* 先按当前状态把路径导航刷一遍：后面几个早退分支（角色库没载入、这个作品没条目）
-       也要留得住「返回作品列表」，不然点进空页面就退不回去了 */
-    renderLibCrumb(tag);
-    /* 作品 / 服装这两个栏位只看远程资料库的目录，不需要等 20 万条角色载完 */
-    if (libViewOf(scope) !== 'cat') {
-        await renderLibAlt(tag, libViewOf(scope), seq);
-        return;
-    }
-    const listBox = libEl(tag, 'List');
-    const pagerBox = libEl(tag, 'Pager');   /* 翻页条放在滚动列表外面，不用滚到底才看得到 */
-    if (listBox && !LIB_CACHE[scope].length) listBox.innerHTML = '<div class="dna-empty">读取中…</div>';
-    const all = await libAll(scope);
-    if (seq !== LIB_RENDER_SEQ[scope]) return;   /* 期间又触发过一次渲染，这次作废 */
-    LIB_CACHE[scope] = all;
-    const q = String(st.q || '').trim().toLowerCase();
-    let hit = q ? all.filter((e) => libHit(e, q, scope)) : all;
-    /* 按作品（IP）收窄；下拉本身也从这份库算出来 */
-    const ipSel = libEl(tag, 'Ip');
-    /* 从作品 / 服装视图切回来时，那边可能把下拉禁用过 / 塞过别的选项，这里重置 */
-    if (ipSel) ipSel.disabled = false;
-    /* 下拉跟着搜索词走：输「龙珠」下拉里就只剩龙珠，并且自动切过去；
-       输人名（下拉里没有同名分类）就退到「含这个人的分类」并切过去 */
-    const keepIp = String(st.ip || '');
-    const hitW = q ? new Set(hit.map((e) => String(e && e.w == null ? '' : e.w).trim())) : null;
-    const curIp = ipSel ? fillIpSelect(ipSel, all, keepIp, q, hitW, libScopeOf(tag), tag) : '';
-    /* 搜到分类就切过去；没搜（或搜的是人名、对不上任何分类）就别动用户原来选的分类 */
-    if (ipSel) {
-        if (!q) { if (keepIp !== curIp) { st.ip = curIp; st.ipPage = 1; } }
-        else if (curIp) st.ip = curIp;
-    }
-    /* 对上分类就只看这个分类；对不上（搜的是人名）才跨分类找 */
-    if (ipSel && curIp) hit = hit.filter((e) => String(e && e.w == null ? '' : (e && e.w)).trim() === curIp);
-    const sel = new Set(st.sel || []);
-    /* 没搜索时这里显示的是当前分类有多少条，不是整库 */
-    libSetText(tag, 'Count', q ? (hit.length + ' / ' + all.length) : String(hit.length));
-    const picked = all.filter((e) => sel.has(e.k)).length;
-    const mine = (st.added || []).length;
-    libSetText(tag, 'Meta', '共 ' + all.length + ' 条 · 已勾选 ' + picked + (mine ? (' · 自己新增 ' + mine) : ''));
-    if (scope === 'wb') {
-        libSetText(tag, 'Source', '数据源：' + (WB_LIB_BOOK || '还没读到世界书'));
-    }
-    /* 世界书那两块共用同一份搜索词，渲染时把输入框同步过来 */
-    const qEl = libEl(tag, 'Search');
-    if (qEl && document.activeElement !== qEl) qEl.value = String(st.q || '');
-    if (!listBox) return;
-    if (!hit.length) {
-        listBox.innerHTML = '<div class="dna-empty">'
-            + ((scope === 'ranobe' && !RANOBE_BUILTIN)
-                ? '内置库还没载入：点「分类操作 → 重载内置库」，会从远程资料库按清单下载（能看到下载进度，第一次要等一会儿）。'
-                : (st.wiped && !q
-                    ? ('整个库已经被清空了：点「分类操作 → ' + (scope === 'wb' ? '恢复内置' : '重载内置库') + '」可以全部找回来。')
-                    : (q ? '没有匹配的条目。'
-                        : (curIp ? '这个分类还没有条目，用上面的「加条目」往里放。' : '这里还没有条目。'))))
-            + '</div>';
-        if (pagerBox) pagerBox.innerHTML = '';
-        return;
-    }
-    /* 勾上的排最上面（同人资料库条目、世界书生成条目共用这一段） */
-    const sorted = onFirst(hit, (e) => sel.has(e.k));
-    /* 翻页：每页 LIB_RENDER_MAX 条，页数随命中数变，页码越界自动夹回 */
-    const pages = Math.max(1, Math.ceil(sorted.length / LIB_RENDER_MAX));
-    let page = parseInt(st.page, 10);
-    if (!(page >= 1)) page = 1;
-    if (page > pages) page = pages;
-    st.page = page;
-    const shown = sorted.slice((page - 1) * LIB_RENDER_MAX, page * LIB_RENDER_MAX);
-    listBox.innerHTML = shown.map((e, ord) => {
-        const on = sel.has(e.k);
-        const alias = (e.a || []).slice(0, 4).join('、');
-        const tagline = [ipLabel(e.w), e.t].filter(Boolean).join(' · ');
-        return dnaEntryRowHtml({
-            on,
-            boxClass: 'dna-lib-row',
-            badge: tag === 'ranobewb' ? '世界书' : '同人',
-            badgeColor: tag === 'ranobewb' ? '#06b6d4' : '#f97316',
-            cbAttr: 'data-libsel="' + esc(e.k) + '"',
-            boxAttr: 'data-librow="' + esc(e.k) + '" data-ord="' + ord + '"',
-            toggleTitle: '选中这条一起发给 AI',
-            title: (e.n || '') + (alias ? ' · ' + alias : ''),
-            nameHtml: esc(e.n || '（没名字）'),
-            meta: '',
-            nameClass: 'dna-lib-name',
-            pvClass: 'dna-lib-meta',
-            pvTitle: tagline,
-            previewHtml: esc([alias, tagline].filter(Boolean).join(' · ') || '（这条没有别名和作品信息）'),
-            buttons: '<button class="dna-mini" data-libedit="' + esc(e.k) + '">编辑</button>'
-                + '<button class="dna-mini dna-mini-del" data-libdel="' + esc(e.k) + '" title="删掉这一条">删</button>'
-        });
-    }).join('');
-    /* 翻页条写到列表外面的常驻容器里：列表是滚动区，写进去要滚到底才看得见 */
-    if (pagerBox) pagerBox.innerHTML = pages > 1 ? libPagerHtml(page, pages, sorted.length) : '';
-    renderLibCrumb(tag);
-}
-
-function libPicked(tag) {
-    const scope = libScopeOf(tag);
-    const sel = new Set(libState(scope).sel || []);
-    return (LIB_CACHE[scope] || []).filter((e) => sel.has(e.k));
-}
-
-function libSaveSel(tag, keys) {
-    const st = libState(libScopeOf(tag));
-    st.sel = keys.filter((k) => typeof k === 'string' && k);
-    saveSettings(true);
-    renderLib(tag);
-}
-
-/* 一条条目的编辑弹窗：内置条目改的是「覆盖层」，自己加的改 added 里那条 */
-/* 弹一个小窗让人输入一行字。取消 / 确定都走回调 */
-function dnaAskText(o) {
-    const opt = o || {};
-    const body = '<div class="st-chatu8-field-col"><label>' + esc(opt.label || '') + '</label>'
-        + '<input type="text" class="st-chatu8-text-input" data-ask="1" placeholder="' + esc(opt.ph || '') + '" value="' + esc(opt.value || '') + '">'
-        + '</div>'
-        + '<div class="st-chatu8-edit-buttons dna-modal-foot">'
-        + '<button type="button" class="st-chatu8-edit-button cancel" data-modal-cancel>取消</button>'
-        + '<button type="button" class="st-chatu8-edit-button send" data-ask-ok="1">' + esc(opt.ok || '确定') + '</button>'
-        + '</div>';
-    dnaModalOpen(opt.title || '输入', body);
-    const mask = dnaModalMask;
-    if (!mask) return;
-    const inp = mask.querySelector('[data-ask]');
-    if (inp) { try { inp.focus(); inp.select(); } catch (e) { /* 忽略 */ } }
-    const cancel = mask.querySelector('[data-modal-cancel]');
-    if (cancel) cancel.addEventListener('click', () => dnaModalClose());
-    const okBtn = mask.querySelector('[data-ask-ok]');
-    if (okBtn) {
-        okBtn.addEventListener('click', () => {
-            const v = inp ? String(inp.value == null ? '' : inp.value).trim() : '';
-            if (!v && opt.required !== false) { toast('不能空着', 'error'); return; }
-            dnaModalClose();
-            if (typeof opt.onOk === 'function') opt.onOk(v);
-        });
-    }
-}
-
-/* ---------- ⑦ 分类的四个动作 ---------- */
-function onIpNew(tag) {
-    dnaAskText({
-        title: '新建分类',
-        label: '分类名字（例：我的私货）',
-        ph: '给这个分类起个名字',
-        ok: '建好',
-        onOk: (nm) => {
-            const st = libState(libScopeOf(tag));
-            const slug = ipSlugOfName(nm, libScopeOf(tag)) || ipNewSlug();
-            st.ipName[slug] = nm;
-            st.ip = slug;
-            saveSettings(true);
-            toast('分类「' + nm + '」建好了，可以用「加条目」往里放角色');
-            renderLib(tag).catch(() => { /* 忽略 */ });
-        }
-    });
-}
-
-function onIpRename(tag) {
-    const st = libState(libScopeOf(tag));
-    const cur = String(st.ip || '');
-    if (!cur) { toast('先在上面选一个分类，再改名字', 'error'); return; }
-    const old = ipLabel(cur, libScopeOf(tag));
-    dnaAskText({
-        title: '改分类名',
-        label: '「' + old + '」的新名字',
-        value: old,
-        ph: '留空就恢复原来的名字',
-        ok: '保存',
-        required: false,
-        onOk: (nm) => {
-            if (nm) st.ipName[cur] = nm;
-            else delete st.ipName[cur];
-            saveSettings(true);
-            toast(nm ? ('分类改名为「' + nm + '」') : '名字已清空');
-            renderLib(tag).catch(() => { /* 忽略 */ });
-        }
-    });
-}
-
-function onIpClear(tag) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    const cur = String(st.ip || '');
-    if (!cur) { toast('先在上面选一个分类，再清空条目', 'error'); return; }
-    const all = LIB_CACHE[scope] || [];
-    const keys = all
-        .filter((e) => String(e && e.w == null ? '' : e.w).trim() === cur)
-        .map((e) => String(e.k));
-    if (!keys.length) { toast('「' + ipLabel(cur, scope) + '」这个分类里没有条目', 'error'); return; }
-    if (!confirm('把分类「' + ipLabel(cur, scope) + '」里的 ' + keys.length + ' 条条目一次全部清空？'
-        + '\n\n内置条目会记成「已删除」，自己新增的一并移除；想找回来点「重载内置库」。')) return;
-    const set = new Set(keys);
-    st.added = (st.added || []).filter((e) => !set.has(String(e.k)));
-    const dels = new Set(st.deleted || []);
-    for (const k of keys) {
-        delete st.edits[k];
-        if (k.indexOf('u:') !== 0) dels.add(k);   /* 自己新增的只在 added 里，不用记删除 */
-    }
-    st.deleted = Array.from(dels);
-    st.sel = (st.sel || []).filter((k) => !set.has(String(k)));
-    st.page = 1;
-    saveSettings(true);
-    log(LIB_LABEL[tag] + '：已清空分类「' + ipLabel(cur, scope) + '」的 ' + keys.length + ' 条条目');
-    toast('已清空 ' + keys.length + ' 条');
-    renderLib(tag).catch(() => { /* 忽略 */ });
-}
-
-/* 下载一份 JSON（导出分类 / 导出内置库共用） */
 function downloadJson(filename, obj) {
     const blob = new Blob([JSON.stringify(obj)], { type: 'application/json' });
     const a = document.createElement('a');
@@ -7934,604 +6438,6 @@ function downloadText(filename, text) {
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
 
-/* 列表上直接删掉一条（和编辑弹窗里的「删除这条」同一套规则） */
-function libDeleteEntry(tag, k) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    const all = LIB_CACHE[scope] || [];
-    const e = all.find((x) => String(x.k) === String(k));
-    if (!e) return;
-    if (!confirm('删除条目「' + (e.n || k) + '」？\n\n内置条目删掉后可以点「重载内置库」找回来。')) return;
-    const isCustom = String(k).indexOf('u:') === 0;
-    if (isCustom) st.added = (st.added || []).filter((x) => String(x.k) !== String(k));
-    else {
-        delete st.edits[k];
-        st.deleted = (st.deleted || []).concat([String(k)]);
-    }
-    st.sel = (st.sel || []).filter((x) => String(x) !== String(k));
-    saveSettings(true);
-    log(LIB_LABEL[tag] + '：已删除条目「' + (e.n || k) + '」');
-    toast('已删除「' + (e.n || k) + '」');
-    renderLib(tag).catch(() => { /* 忽略 */ });
-}
-
-/* 导出当前分类 */
-function onIpExport(tag) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    const cur = String(st.ip || '');
-    if (!cur) { toast('先在上面选一个分类，再导出', 'error'); return; }
-    const all = LIB_CACHE[scope] || [];
-    const list = all.filter((e) => String(e.w == null ? '' : e.w).trim() === cur);
-    if (!list.length) { toast('「' + ipLabel(cur, scope) + '」这个分类里没有条目', 'error'); return; }
-    const nm = ipLabel(cur, scope);
-    downloadJson('同人库分类_' + nm.replace(/[\\/:*?"<>|]/g, '_') + '_' + list.length + '条.json', {
-        type: 'st-chatu8-dna-category',
-        name: nm,
-        ip: cur,
-        count: list.length,
-        exportedAt: new Date().toISOString(),
-        chars: list
-    });
-    log(LIB_LABEL[tag] + '：已导出分类「' + nm + '」的 ' + list.length + ' 条');
-    toast('已导出「' + nm + '」' + list.length + ' 条');
-}
-
-/* 删除当前分类（分类下的条目一起删） */
-function onIpDelete(tag) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    const cur = String(st.ip || '');
-    if (!cur) { toast('先在上面选一个分类，再删除', 'error'); return; }
-    const nm = ipLabel(cur, scope);
-    const all = LIB_CACHE[scope] || [];
-    const keys = all.filter((e) => String(e.w == null ? '' : e.w).trim() === cur).map((e) => String(e.k));
-    if (!confirm('删除分类「' + nm + '」？'
-        + '\n\n分类下的 ' + keys.length + ' 条条目会一起删掉（内置条目记成已删除，自己新增的移除）。'
-        + '\n想找回来点「重载内置库」。')) return;
-    const set = new Set(keys);
-    st.added = (st.added || []).filter((e) => !set.has(String(e.k)));
-    const dels = new Set((st.deleted || []).map(String));
-    for (const k of keys) {
-        delete st.edits[k];
-        if (k.indexOf('u:') !== 0) dels.add(k);
-    }
-    st.deleted = Array.from(dels);
-    st.sel = (st.sel || []).filter((k) => !set.has(String(k)));
-    delete st.ipName[cur];
-    st.ip = '';
-    st.page = 1;
-    saveSettings(true);
-    log(LIB_LABEL[tag] + '：已删除分类「' + nm + '」（' + keys.length + ' 条）');
-    toast('已删除分类「' + nm + '」');
-    renderLib(tag).catch(() => { /* 忽略 */ });
-}
-
-/* ------------------------------ 自定义内置库（IndexedDB） ------------------------------ */
-/* 「导入内置库」导入的是几十 MB 的 JSON，settings（localStorage）根本存不下，
-   所以放 IndexedDB：一个库、一个 store、一个键，存一份整库对象。 */
-const BUILTIN_DB_NAME = 'st-chatu8-dna-builtin';
-const BUILTIN_DB_STORE = 'kv';
-const BUILTIN_DB_KEY = 'ranobe';
-let BUILTIN_DB_PROMISE = null;
-
-function builtinStoreOpen() {
-    if (BUILTIN_DB_PROMISE) return BUILTIN_DB_PROMISE;
-    BUILTIN_DB_PROMISE = new Promise((res, rej) => {
-        try {
-            const req = indexedDB.open(BUILTIN_DB_NAME, 1);
-            req.onupgradeneeded = () => {
-                const db = req.result;
-                if (!db.objectStoreNames.contains(BUILTIN_DB_STORE)) db.createObjectStore(BUILTIN_DB_STORE);
-            };
-            req.onsuccess = () => res(req.result);
-            req.onerror = () => { BUILTIN_DB_PROMISE = null; rej(req.error || new Error('打不开内置库存储')); };
-        } catch (e) { BUILTIN_DB_PROMISE = null; rej(e); }
-    });
-    return BUILTIN_DB_PROMISE;
-}
-
-// 角色和服装合计超过 Chromium 单条 IndexedDB 值的上限。目录和所有分块共用一个事务。
-const BUILTIN_DB_KEY_ZIP = 'zipcache_v2';
-const LIB_CACHE_CHUNK_SIZE = 4000;
-
-async function readLibraryCache(key) {
-    const db = await builtinStoreOpen();
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(BUILTIN_DB_STORE, 'readonly');
-        const store = tx.objectStore(BUILTIN_DB_STORE);
-        const head = store.get(key);
-        let data;
-        const parts = {};
-        head.onsuccess = () => {
-            data = head.result;
-            if (!data?.cacheChunks) return; // 兼容旧版的单条缓存。
-            for (const field of ['chars', 'outfits']) {
-                parts[field] = [];
-                for (let i = 0; i < data.cacheChunks[field]; i++) {
-                    const req = store.get([key, field, i]);
-                    req.onsuccess = () => {
-                        if (!Array.isArray(req.result)) { tx.abort(); return; }
-                        parts[field][i] = req.result;
-                    };
-                }
-            }
-        };
-        tx.oncomplete = () => {
-            for (const field of Object.keys(parts)) data[field] = parts[field].flat();
-            if (data) delete data.cacheChunks;
-            resolve(data);
-        };
-        tx.onabort = () => reject(tx.error || new Error('资料库缓存不完整'));
-    });
-}
-
-async function writeLibraryCache(key, library) {
-    const db = await builtinStoreOpen();
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(BUILTIN_DB_STORE, 'readwrite');
-        const store = tx.objectStore(BUILTIN_DB_STORE);
-        tx.oncomplete = resolve;
-        tx.onabort = () => reject(tx.error || new Error('未能保存资料库缓存'));
-        try {
-            store.delete(IDBKeyRange.bound([key], [key, []]));
-            if (!library) { store.delete(key); return; }
-            const { chars, outfits = [], ...meta } = library;
-            const cacheChunks = {};
-            for (const [field, rows] of Object.entries({ chars, outfits })) {
-                cacheChunks[field] = Math.ceil(rows.length / LIB_CACHE_CHUNK_SIZE);
-                for (let i = 0; i < cacheChunks[field]; i++) {
-                    const start = i * LIB_CACHE_CHUNK_SIZE;
-                    store.put(rows.slice(start, start + LIB_CACHE_CHUNK_SIZE), [key, field, i]);
-                }
-            }
-            store.put({ ...meta, cacheChunks }, key);
-        } catch (err) {
-            tx.abort();
-            reject(err);
-        }
-    });
-}
-
-function builtinStoreGet() { return readLibraryCache(BUILTIN_DB_KEY); }
-function builtinStorePut(data) { return writeLibraryCache(BUILTIN_DB_KEY, data); }
-function builtinStoreDel() { return writeLibraryCache(BUILTIN_DB_KEY, null); }
-function builtinStoreGetZip() { return readLibraryCache(BUILTIN_DB_KEY_ZIP); }
-function builtinStorePutZip(data) { return writeLibraryCache(BUILTIN_DB_KEY_ZIP, data); }
-
-/* 「内置库来源」下拉要显示的那几行字：查一次就留着。
-   以前每次渲染都从 IndexedDB 把导入的那整份库（几十 MB）读出来，只为看名字和条数，卡得厉害。 */
-let BUILTIN_SRC_INFO = null;
-
-async function builtinSrcInfo() {
-    if (BUILTIN_SRC_INFO) return BUILTIN_SRC_INFO;
-    let custom = null;
-    try { custom = await builtinStoreGet(); } catch (e) { custom = null; }
-    BUILTIN_SRC_INFO = (custom && Array.isArray(custom.chars) && custom.chars.length)
-        ? { has: true, name: String(custom.name || ''), n: custom.chars.length }
-        : { has: false, name: '', n: 0 };
-    return BUILTIN_SRC_INFO;
-}
-
-/* 「内置库来源」下拉：把「我导入的那份」的库名与条数写进选项，没有就禁用 */
-async function fillBuiltinSrcSelect(tag) {
-    const sel = document.querySelector('#dna-tab [data-dna="' + tag + 'BuiltinSrc"]');
-    if (!sel) return;
-    const info = await builtinSrcInfo();
-    const hasCustom = info.has;
-    const opt = sel.querySelector('option[value="custom"]');
-    if (opt) {
-        opt.textContent = hasCustom
-            ? ('我导入的内置库（' + String(info.name || '未命名') + ' · ' + info.n + ' 条）')
-            : '我导入的内置库（还没导入）';
-        opt.disabled = !hasCustom;
-    }
-    const want = String(S.ranobeBuiltinSrc || 'remote');
-    const eff = (want === 'custom' && !hasCustom) ? 'remote' : want;
-    if (sel.value !== eff) sel.value = eff;
-    if (S.ranobeBuiltinSrc !== eff) S.ranobeBuiltinSrc = eff;
-}
-
-/* 导入新内置库：存进 IndexedDB，然后当作内置库重新载入 */
-async function onBuiltinImport(tag, file) {
-    if (!file) return;
-    let data = null;
-    try { data = JSON.parse(await file.text()); }
-    catch (e) { toast('这个文件不是 JSON', 'error'); return; }
-    const chars = Array.isArray(data) ? data : (Array.isArray(data && data.chars) ? data.chars : []);
-    if (!chars.length) { toast('文件里没找到条目（要 chars 或数组）', 'error'); return; }
-    const works = (data && data.works && typeof data.works === 'object') ? data.works : {};
-    toast('正在保存内置库（' + chars.length + ' 条）…');
-    try {
-        await builtinStorePut({
-            name: String((data && data.name) || file.name || '导入的内置库'),
-            exportedAt: new Date().toISOString(),
-            ver: String(data.ver || ''),
-            workList: Array.isArray(data.workList) ? data.workList : undefined,
-            outfits: Array.isArray(data.outfits) ? data.outfits : [],
-            works,
-            chars
-        });
-    } catch (e) {
-        const msg = (e && e.message) || String(e);
-        toast('存不进浏览器本地：' + msg, 'error');
-        log('导入内置库失败：' + msg, 'error');
-        return;
-    }
-    RANOBE_BUILTIN = null;
-    RANOBE_WORKS = {};
-    ranobeCachedSource = '';         /* 换了库，缓存结论作废，下次重新读 */
-    BUILTIN_SRC_INFO = null;         /* 来源下拉里的库名 / 条数也重查 */
-    S.ranobeBuiltinSrc = 'custom';   /* 导入完就把来源切到这份 */
-    saveSettings(true);
-    log('已导入新内置库：' + chars.length + ' 条（' + file.name + '）');
-    toast('已导入新内置库 ' + chars.length + ' 条，正在载入…');
-    await onLibReloadRestore(tag);
-}
-
-/* 导出内置库：当前生效的那份（你导入的，或插件自带的） */
-function onBuiltinExport(tag) {
-    const b = RANOBE_BUILTIN;
-    if (!b || !(b.chars || []).length) { toast('内置库还没载入，先点「重载内置库」', 'error'); return; }
-    downloadJson('内置库_' + String(b.name || '').replace(/[\\/:*?"<>|]/g, '_') + '_' + b.chars.length + '条.json', {
-        type: 'st-chatu8-dna-builtin',
-        name: b.name,
-        source: 'builtin',
-        count: b.chars.length,
-        exportedAt: new Date().toISOString(),
-        ver: RANOBE_META_VER,
-        works: RANOBE_WORKS,
-        workList: RANOBE_WORK_LIST,
-        outfits: RANOBE_OUTFITS,
-        chars: b.chars
-    });
-    log(LIB_LABEL[tag] + '：已导出内置库 ' + b.chars.length + ' 条');
-    toast('已导出内置库 ' + b.chars.length + ' 条');
-}
-
-/* 删除内置库：删掉导入的那份，回到插件自带的 */
-async function onBuiltinDelete(tag) {
-    let has = null;
-    try { has = await builtinStoreGet(); } catch (e) { has = null; }
-    if (!has) { toast('现在用的就是插件自带的内置库，没有可删的', 'error'); return; }
-    if (!confirm('删除你导入的内置库，切回远程资料库？')) return;
-    try { await builtinStoreDel(); }
-    catch (e) { toast('删不掉：' + ((e && e.message) || e), 'error'); return; }
-    RANOBE_BUILTIN = null;
-    RANOBE_WORKS = {};
-    ranobeCachedSource = '';         /* 库删了，缓存结论作废 */
-    BUILTIN_SRC_INFO = null;         /* 来源下拉里的库名 / 条数也重查 */
-    S.ranobeBuiltinSrc = 'remote';   /* 删掉导入的那份，来源回到远程资料库 */
-    saveSettings(true);
-    log(LIB_LABEL[tag] + '：已删除导入的内置库，回到远程资料库');
-    toast('已删除导入的内置库，切回远程资料库');
-    await openRanobeLibrary();
-}
-
-function onIpAddEntry(tag) {
-    const st = libState(libScopeOf(tag));
-    const cur = String(st.ip || '');
-    if (!cur) { toast('先在上面选一个分类，再往里加条目', 'error'); return; }
-    openLibEntry(tag, '', true, cur);
-}
-
-function onIpImport(tag, file) {
-    if (!file) return;
-    const scope = libScopeOf(tag);
-    const reader = new FileReader();
-    reader.onload = () => {
-        let data = null;
-        try { data = JSON.parse(String(reader.result == null ? '' : reader.result)); }
-        catch (e) { toast('这个文件不是 JSON', 'error'); return; }
-        const st = libState(scope);
-        const all = LIB_CACHE[scope] || [];
-        const made = [];
-        const addCat = (name, list) => {
-            const nm = String(name == null ? '' : name).trim();
-            if (!nm) return;
-            const slug = ipSlugOfName(nm, libScopeOf(tag)) || ipNewSlug();
-            st.ipName[slug] = nm;
-            made.push(slug);
-            if (!Array.isArray(list) || !list.length) return;
-            /* 数组里写的是条目名（或别名），对上的就把它的作品改成这个分类 */
-            for (const want of list) {
-                const q = String(want == null ? '' : want).trim().toLowerCase();
-                if (!q) continue;
-                const hit = all.find((e) => String(e.n || '').trim().toLowerCase() === q)
-                    || all.find((e) => (e.a || []).some((x) => String(x == null ? '' : x).toLowerCase() === q));
-                if (!hit) continue;
-                st.edits[hit.k] = Object.assign({}, st.edits[hit.k] || {}, { w: slug });
-            }
-        };
-        if (Array.isArray(data)) data.forEach((x) => addCat(x, null));
-        else if (data && typeof data === 'object') Object.keys(data).forEach((k) => addCat(k, data[k]));
-        if (!made.length) { toast('这个文件里没读到分类', 'error'); return; }
-        if (made.length) st.ip = made[0];
-        saveSettings(true);
-        toast('导入了 ' + made.length + ' 个分类');
-        renderLib(tag).catch(() => { /* 忽略 */ });
-    };
-    reader.onerror = () => toast('这个文件读不出来', 'error');
-    reader.readAsText(file);
-}
-
-function openLibEntry(tag, k, isNew, prefillW) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    const all = LIB_CACHE[scope] || [];
-    const cur = isNew ? null : (all.find((e) => e.k === k) || null);
-    if (!isNew && !cur) { toast('这条已经不在列表里了，刷新一下再试', 'error'); return; }
-    const v = cur || { k: '', n: '', a: [], c: '', w: (prefillW || ''), t: '', p: '', d: '', x: '' };
-    const row = (label, field, ph, rows) => '<div class="st-chatu8-field-col"><label>' + label + '</label>'
-        + (rows
-            ? '<textarea class="st-chatu8-textarea" data-libf="' + field + '" rows="' + rows + '" placeholder="' + esc(ph) + '">' + esc(String(v[field] == null ? '' : (Array.isArray(v[field]) ? v[field].join('、') : v[field]))) + '</textarea>'
-            : '<input type="text" class="st-chatu8-text-input" data-libf="' + field + '" placeholder="' + esc(ph) + '" value="' + esc(String(v[field] == null ? '' : v[field])) + '">')
-        + '</div>';
-    const sec = (icon, text) => '<div class="dna-modal-sec"><i class="fa-solid ' + icon + '"></i>' + text + '</div>';
-    const body = sec('fa-circle-info', '基本信息')
-        + row('名字（必填）', 'n', '例：来生泪', 0)
-        + row('别名（多个用、隔开）', 'a', '例：来生淚、Rui Kisugi', 0)
-        + row('全名 / 标识', 'c', '例：C001｜来生泪｜kisugi_rui', 0)
-        + sec('fa-image', '生图信息')
-        + row('作品', 'w', '例：cats_eye', 0)
-        + row('角色 tag', 't', '例：kisugi_rui', 0)
-        + row('生图前缀', 'p', '例：kisugi_rui,cats_eye,long_hair', 0)
-        + row('默认服装', 'd', '例：none', 0)
-        + sec('fa-align-left', '资料正文')
-        + row('资料正文（生成 DNA 时喂给 AI 的内容，最重要）', 'x', '把这个人物的设定写在这里；也可以留空，只用上面的字段', 10)
-        + '<div class="st-chatu8-edit-buttons dna-modal-foot">'
-        + (isNew ? '' : '<button type="button" class="st-chatu8-edit-button cancel" data-libdel="' + esc(k) + '">删除这条</button>')
-        + '<button type="button" class="st-chatu8-edit-button cancel" data-modal-cancel>取消</button>'
-        + '<button type="button" class="st-chatu8-edit-button send" data-libsav="1">保存</button>'
-        + '</div>';
-    dnaModalOpen(isNew ? ('新增' + LIB_LABEL[tag] + '条目') : ('编辑：' + (cur.n || k)), body);
-    const mask = dnaModalMask;
-    if (!mask) return;
-    const cancelBtn = mask.querySelector('[data-modal-cancel]');
-    if (cancelBtn) cancelBtn.addEventListener('click', () => dnaModalClose());
-    const save = mask.querySelector('[data-libsav]');
-    if (save) {
-        save.addEventListener('click', () => {
-            const get = (f) => {
-                const el = mask.querySelector('[data-libf="' + f + '"]');
-                return el ? String(el.value == null ? '' : el.value) : '';
-            };
-            const n = get('n').trim();
-            if (!n) { toast('名字不能空', 'error'); return; }
-            const aRaw = get('a').trim();
-            const item = {
-                k: isNew ? ('u:' + Date.now().toString(36)) : k,
-                n,
-                a: aRaw ? aRaw.split(/[、,，]/).map((x) => x.trim()).filter(Boolean) : [],
-                c: get('c').trim(),
-                w: get('w').trim(),
-                t: get('t').trim(),
-                p: get('p').trim(),
-                d: get('d').trim(),
-                x: get('x')
-            };
-            const isCustom = String(item.k).indexOf('u:') === 0;
-            if (isCustom) {
-                const i = (st.added || []).findIndex((e) => e.k === item.k);
-                if (i >= 0) st.added[i] = item; else st.added.push(item);
-            } else {
-                st.edits[item.k] = item;
-            }
-            if ((st.deleted || []).indexOf(item.k) >= 0) st.deleted = st.deleted.filter((x) => x !== item.k);
-            st.sel = (st.sel || []).indexOf(item.k) >= 0 ? st.sel : (st.sel || []).concat([item.k]);
-            saveSettings(true);
-            dnaModalClose();
-            log(LIB_LABEL[tag] + '：已保存条目「' + n + '」');
-            toast('已保存「' + n + '」');
-            renderLib(tag);
-        });
-    }
-    const del = mask.querySelector('[data-libdel]');
-    if (del) {
-        del.addEventListener('click', () => {
-            const which = del.getAttribute('data-libdel');
-            if (!which) return;
-            if (!confirm('删除「' + (cur.n || which) + '」？内置条目删掉后可以点「恢复内置」找回来。')) return;
-            const isCustom = String(which).indexOf('u:') === 0;
-            if (isCustom) st.added = (st.added || []).filter((e) => e.k !== which);
-            else { delete st.edits[which]; st.deleted = (st.deleted || []).concat([which]); }
-            st.sel = (st.sel || []).filter((x) => x !== which);
-            saveSettings(true);
-            dnaModalClose();
-            log(LIB_LABEL[tag] + '：已删除条目「' + (cur.n || which) + '」');
-            renderLib(tag);
-        });
-    }
-}
-
-function onLibExport(tag) {
-    const scope = libScopeOf(tag);
-    const all = LIB_CACHE[scope] || [];
-    if (!all.length) { toast('还没有条目', 'error'); return; }
-    const st = libState(scope);
-    const data = {
-        type: 'st-chatu8-dna-ranobe',
-        name: LIB_LABEL[tag] + (tag === 'wblib' ? '（' + (WB_LIB_BOOK || '世界书') + '）' : ''),
-        source: 'user',
-        count: all.length,
-        exportedAt: new Date().toISOString(),
-        chars: all
-    };
-    const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = '同人库_' + (data.name || '').replace(/[\\/:*?"<>|]/g, '_') + '_' + all.length + '条.json';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
-    log(LIB_LABEL[tag] + '：已导出 ' + all.length + ' 条');
-    toast('已导出 ' + all.length + ' 条');
-}
-
-async function onLibImportFile(tag, file) {
-    if (!file) return;
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    try {
-        const txt = await file.text();
-        const data = JSON.parse(txt);
-        const arr = Array.isArray(data) ? data : (Array.isArray(data.chars) ? data.chars : (Array.isArray(data.entries) ? data.entries : []));
-        if (!arr.length) { toast('这个文件里没找到条目（要 chars 或数组）', 'error'); return; }
-        const stamp = Date.now().toString(36);
-        let n = 0;
-        arr.forEach((raw, i) => {
-            const e = normLibEntry(raw);
-            if (!e.n) return;
-            e.k = 'u:' + stamp + i;
-            st.added.push(e);
-            n++;
-        });
-        saveSettings(true);
-        log(LIB_LABEL[tag] + '：导入 ' + n + ' 条（来自 ' + file.name + '）');
-        toast('已导入 ' + n + ' 条');
-        await renderLib(tag);
-    } catch (e) {
-        const msg = e && e.message ? e.message : String(e);
-        log(LIB_LABEL[tag] + '：导入失败 ' + msg, 'error');
-        toast('导入失败：' + msg, 'error');
-    }
-}
-
-async function onLibReset(tag) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    const mine = (st.added || []).length + Object.keys(st.edits || {}).length + (st.deleted || []).length + (st.wiped ? 1 : 0);
-    if (!confirm(mine
-        ? ('把 ' + mine + ' 处改动全部清掉，回到' + (tag === 'wblib' ? '当前角色卡的世界书' : '当前选用的同人库') + '？')
-        : ('重新载入' + (tag === 'wblib' ? '当前角色卡的世界书' : '当前选用的同人库') + '？'))) return;
-    st.edits = {};
-    st.added = [];
-    st.deleted = [];
-    st.sel = [];
-    st.wiped = false;      /* 「清空全部」的标记一起解除，恢复回来 */
-    if (libScopeOf(tag) === 'wb') await loadWbLibSource(true);
-    else await loadRanobeBuiltin(true);
-    saveSettings(true);
-    log(LIB_LABEL[tag] + '：已恢复内置');
-    toast('已恢复内置');
-    await renderLib(tag);
-}
-
-async function onLibReload(tag) {
-    if (libScopeOf(tag) === 'wb') await loadWbLibSource(true);
-    else await loadRanobeBuiltin(true);
-    await renderLib(tag);
-    toast('已重新读取');
-}
-
-/* 刷新内置数据源时保留仍有效的个人改动。 */
-async function onLibReloadRestore(tag) {
-    const library = await loadRanobeBuiltin(true);
-    if (!library) { toast('载入失败，请查看档案日志后重试', 'error'); return; }
-    libState('ranobe').wiped = false;
-    saveSettings(true);
-    await renderLib(tag);
-    toast('资料库已载入');
-}
-
-/* 「清空全部」：把当前库的所有分类和所有条目一次清空。
-   内置库是插件里的静态文件（10 万条），没法真删，逐条记 deleted 也会把设置撑爆、
-   每次合库还要多查 10 万次——所以只打一个「整库已清空」的标记，合库时跳过内置本体。
-   想找回来点「重载内置库」（世界书页是「恢复内置」），标记会和其它改动一起还原。 */
-function onLibWipeAll(tag) {
-    const scope = libScopeOf(tag);
-    const st = libState(scope);
-    const all = LIB_CACHE[scope] || [];
-    const total = all.length || ((scope === 'ranobe' && RANOBE_BUILTIN && RANOBE_BUILTIN.chars) ? RANOBE_BUILTIN.chars.length : 0);
-    const cats = ipCounts(all, scope).filter((x) => !!String(x[0] || '').trim()).length;
-    const label = LIB_LABEL[tag] || '库';
-    const back = scope === 'wb' ? '恢复内置' : '重载内置库';
-    if (!total && !cats && !Object.keys(st.ipName || {}).length && !(st.added || []).length) {
-        toast('现在本来就是空的', 'error');
-        return;
-    }
-    if (!confirm('把' + label + '里当前全部 ' + total + ' 条条目和 ' + cats + ' 个分类一次清空？'
-        + '\n\n内置条目不会被真的删掉，只是整库标记成「已清空」；你自己新增的条目、改过的内容、'
-        + '勾选的条目、改过名 / 自己建的分类也一起清掉。'
-        + '\n想找回来点「分类操作 → ' + back + '」（会连同其它改动一起还原）。')) return;
-    st.wiped = true;
-    st.edits = {};
-    st.added = [];
-    st.deleted = [];     /* 整库都清了，不用再逐条记「删掉哪条」 */
-    st.sel = [];
-    st.q = '';
-    st.ip = '';
-    st.page = 1;
-    st.ipName = {};      /* 分类名（改过的 / 自己建的）也全清 */
-    saveSettings(true);
-    log(label + '：已清空全部分类和条目（想找回来点「' + back + '」）');
-    toast('已清空全部分类和条目');
-    renderLib(tag).catch(() => { /* 忽略 */ });
-}
-
-/* 把勾选条目拼成给 AI 的资料正文 */
-function buildLibText(tag) {
-    const scope = libScopeOf(tag);
-    const picked = libPicked(tag);
-    if (!picked.length) return '';
-    const parts = [];
-    if (scope === 'wb') {
-        parts.push('【世界书资料】');
-        for (const e of picked) parts.push('—— ' + (e.n || '') + ' ——\n' + (e.x || ''));
-        parts.push('',
-            '请为上面这些条目里出现的每一个具体人物各出一份 DNA 档案，一个都不许漏（泛称群体、地名、组织名不算人物）。',
-            '资料里没写到的字段，按这个世界观合理补全，不要留空、不要写“未知”。',
-            '不要因为戏份少或只是配角就跳过某个具体人物，也不要额外编造条目里没有的人物——收录范围由用户勾选决定。');
-    } else {
-        /* 标记要和上下文预设里 §1.1 认的那三个对齐，否则预设会走「三种都没有」的兜底分支 */
-        parts.push('【同人资料库资料】');
-        for (const e of picked) {
-            /* 每条只贴一次机器记录：NAME / TAG / WORK / PROMPT / WARDROBE 都在 [CHARACTER_LIBRARY_RECORD] 里，
-               不再逐行重复一遍（旧版重复两遍，勾几十条时白白翻倍）。记录里没有的才单独补一行。 */
-            const cn = ipLabel(e.w, scope);
-            const extra = [];
-            if (e.a && e.a.length) extra.push('ALIASES=' + e.a.join(','));
-            if (cn && cn !== e.w) extra.push('作品中文名=' + cn);
-            parts.push('—— 条目 ' + (e.k || '') + ' ——' + (extra.length ? ('\n' + extra.join('\n')) : ''));
-            if (e.x) {
-                parts.push(String(e.x).trim());
-            } else {
-                /* 老数据可能没有整段记录，退回逐行字段，格式跟记录里一致 */
-                parts.push([
-                    e.n ? ('NAME=' + e.n) : '',
-                    'SOURCE=A_LIBRARY',
-                    e.t ? ('CHARACTER_TAG=' + e.t) : '',
-                    e.w ? ('WORK_TAG=' + e.w) : '',
-                    e.p ? ('PROMPT_PREFIX=' + e.p) : '',
-                    'DEFAULT_WARDROBE=' + (e.d || 'none')
-                ].filter(Boolean).join('\n'));
-            }
-        }
-        parts.push('',
-            '请为上面这些同人条目里提到的每一个具体人物各出一份 DNA 档案，一个都不许漏（泛称群体、作品名、组织名不算人物）。',
-            '资料里没写到的字段，按角色在原作里的设定与气质合理补全，不要留空、不要写“未知”。',
-            '「同人标签」栏直接用资料里的 WORK_TAG 与 CHARACTER_TAG 拼成「作品tag, 角色tag」，不要翻成中文；两个 tag 都没有的写「无」。',
-            '不要额外编造资料里没有的人物——收录范围由用户勾选决定。');
-    }
-    const extra = String(libState(scope).req || '').trim();
-    if (extra) parts.push('', '【额外要求】', extra);
-    return parts.join('\n');
-}
-
-function buildLibPrompt(tag) {
-    const scope = libScopeOf(tag);
-    const picked = libPicked(tag);
-    const text = buildLibText(tag);
-    /* 同人库把条目的身份信息当「角色底子」一起给模型；世界书那页只靠条目正文 */
-    const origins = scope === 'wb' ? [] : picked.map((e) => ({
-        name: e.n,
-        content: [e.c, e.w ? ('作品：' + (ipLabel(e.w, scope) !== e.w ? ipLabel(e.w, scope) + '（' + e.w + '）' : e.w)) : '', e.t ? ('角色 tag：' + e.t) : '', e.p ? ('生图前缀：' + e.p) : '', e.d ? ('默认服装：' + e.d) : '']
-            .filter(Boolean).join('\n')
-    })).filter((o) => o.content);
-    const olds = S.updateExisting ? pickOldRecords(picked.map((e) => e.n).join(' '), OLD_RECORD_BUDGET) : [];
-    return { picked, text, origins, olds, prompt: buildRecordPrompt(text, { origins, olds }, 'ranobe') };
-}
-
 /* 预览弹窗：把真正要发出去的 messages 一条条摊开 */
 function openPromptPreview(title, prompt, info) {
     const msgs = normalizeMessages(prompt);
@@ -8546,154 +6452,6 @@ function openPromptPreview(title, prompt, info) {
     if (close) close.addEventListener('click', () => dnaModalClose());
 }
 
-/* 同人库 / 世界书：生成 DNA（写进档案库） */
-async function onLibDna(tag) {
-    const scope = libScopeOf(tag);
-    const label = LIB_LABEL[tag];
-    if (scanning) { toast('上一轮还在跑，等它跑完'); return; }
-    if (!S.enabled) { toast('插件已停用，先打开「设置」里的启用插件'); return; }
-    const picked = libPicked(tag);
-    if (!picked.length) { toast('先在列表里勾至少一条', 'error'); return; }
-    const g = buildLibPrompt(tag);
-    setBusy(true, '生成中…');
-    dnaBanner('DNA建档中', 'run');
-    let created = 0, updated = 0, skipped = 0, locked = 0, failed = 0;
-    let firstName = '';
-    try {
-        const api = resolveApi('ranobe');
-        const usePreset = presetEnabledOf('ranobe') && presetEntries(undefined, 'ranobe').length > 0;
-        log(label + '：勾选 ' + picked.length + ' 条 / 资料 ' + g.text.length + ' 字');
-        log('使用 ' + api.source + ' · ' + api.model + '（' + label + '）');
-        logBreakthrough();
-        log('提示词：' + (usePreset ? '同人库预设「' + activePresetName('ranobe') + '」' : '插件内置 batchPrompt')
-            + ' · ' + promptChars(g.prompt) + ' 字 / ' + normalizeMessages(g.prompt).length + ' 条');
-        liveBegin('ranobe', label);
-        let raw;
-        try {
-            raw = await callSafe(
-                g.prompt,
-                buildRecordPrompt(clipText(g.text, 400), { origins: g.origins, olds: g.olds }, 'ranobe'),
-                'ranobe',
-                usePreset ? batchPrompt(g.text, { origins: g.origins, olds: g.olds }) : undefined,
-                S.replyMaxTokens,
-                (full) => liveDelta('ranobe', full)
-            );
-            liveEnd('ranobe', raw);
-        } catch (e) {
-            liveEnd('ranobe', '', (e && e.message) || e);
-            throw e;
-        }
-        const list = parseProfileList(raw);
-        if (!list) {
-            appendAiReplyMeta('ranobe', '解析失败，看原文');
-            log('AI 返回无法解析：' + String(raw || '').slice(0, 300), 'error');
-            toast('返回解析不了，看「AI 回复（实时）」', 'error');
-            return;
-        }
-        appendAiReplyMeta('ranobe', list.length + ' 份档案');
-        log('AI 返回 ' + list.length + ' 份档案');
-        const done = Object.create(null);
-        for (const item of list) {
-            const prof = normalizeProfile(item, item && item['姓名']);
-            if (!prof || !String(prof['姓名'] || '').trim()) { failed++; continue; }
-            const nm = String(prof['姓名']).trim();
-            if (done[nm]) continue;
-            done[nm] = 1;
-            try {
-                const res = saveProfile(prof, label);
-                if (res.split) log('「' + nm + '」一条里写了多种形态，自动拆成 ' + res.results.length + ' 条档案');
-                for (const one of res.results) {
-                    if (one.r === 'created') { created++; log('新建「' + one.name + '」'); if (!firstName) firstName = one.name; }
-                    else if (one.r === 'updated') { updated++; log('更新「' + one.name + '」'); if (!firstName) firstName = one.name; }
-                    else if (one.r === 'locked') { locked++; log('「' + one.name + '」已锁定，AI 不改它'); }
-                    else { skipped++; log('跳过「' + one.name + '」（已建档，且没开「AI自动更新档案库」）'); }
-                }
-            } catch (e) {
-                failed++;
-                log('「' + nm + '」写入失败：' + (e && e.message ? e.message : e), 'error');
-            }
-        }
-        if (created || updated) saveSettings(true);
-        log(label + '完成：新建 ' + created + ' · 更新 ' + updated + ' · 跳过 ' + skipped
-            + (locked ? (' · 锁定跳过 ' + locked) : '') + ' · 失败 ' + failed);
-        toast('生成完成：新建 ' + created + ' / 更新 ' + updated + (locked ? (' / 锁定跳过 ' + locked) : ''));
-        renderList();
-        if (created + updated > 0 && firstName) { selected = firstName; renderList(); }
-        if (created + updated > 0) dnaBanner('建档成功', 'ok', 2600);
-    } catch (e) {
-        const msg = e && e.message ? e.message : String(e);
-        if (/已手动中断/.test(msg)) {
-            log(label + '已中断' + ((created + updated) ? ('：已经建档 ' + (created + updated) + ' 条，保留不动') : '，没写任何档案'));
-            toast('已中断这次生成');
-            dnaBanner('已中断', 'err', 2400);
-        } else {
-            log(label + '失败：' + msg, 'error');
-            toast('生成失败：' + msg, 'error');
-            dnaBanner('建档失败', 'err', 3600);
-        }
-    } finally {
-        if (created || updated) saveSettings(true);
-        setBusy(false);
-        syncAbortBtns();
-        if (dnaBannerKind === 'run') dnaBannerHide();
-    }
-}
-
-
-/* 测试工具：只组装（不请求）/ 组装 + 发一次测试请求（结果只显示，不写档案） */
-function libPromptDump(prompt) {
-    return normalizeMessages(prompt).map((m) => '==== ' + m.role + ' · ' + m.content.length + ' 字 ====\n' + m.content).join('\n\n');
-}
-
-async function onLibTest(tag, send) {
-    const label = LIB_LABEL[tag];
-    const out = libEl(tag, 'TestPrompt');
-    const res = libEl(tag, 'TestResult');
-    if (!libPicked(tag).length) { toast('先在列表里勾至少一条', 'error'); return; }
-    if (!send) {
-        const g = buildLibPrompt(tag);
-        if (out) out.value = libPromptDump(g.prompt) + '\n\n==== 资料正文 · ' + g.text.length + ' 字 ====\n' + g.text;
-        toast('已组装：' + normalizeMessages(g.prompt).length + ' 条消息，' + promptChars(g.prompt) + ' 字（没发请求）');
-        return;
-    }
-    if (scanning) { toast('上一轮还在跑，等它跑完'); return; }
-    setBusy(true, '测试中…');
-    const btn = libEl(tag, 'TestLLM');
-    const old = btn ? btn.innerHTML : '';
-    if (btn) { btn.disabled = true; btn.textContent = '请求中…'; }
-    if (res) res.value = '正在请求……';
-    try {
-        const g = buildLibPrompt(tag);
-        if (out) out.value = libPromptDump(g.prompt);
-        const api = resolveApi('ranobe');
-        log(label + '测试请求：' + api.model + ' · ' + promptChars(g.prompt) + ' 字');
-        liveBegin('ranobe', label + ' · 测试');
-        let reply;
-        try {
-            reply = await callSafe(g.prompt,
-                buildRecordPrompt(clipText(g.text, 400), { origins: g.origins, olds: g.olds }, 'ranobe'),
-                'ranobe', undefined, S.replyMaxTokens, (full) => liveDelta('ranobe', full));
-            liveEnd('ranobe', reply);
-        } catch (e) {
-            liveEnd('ranobe', '', (e && e.message) || e);
-            throw e;
-        }
-        if (res) res.value = reply;
-        toast('测试完成：回复 ' + reply.length + ' 字（没写档案）');
-        log(label + '测试完成：回复 ' + reply.length + ' 字（没写进档案库）');
-    } catch (e) {
-        const msg = e && e.message ? e.message : String(e);
-        if (res) res.value = '失败：' + msg;
-        log(label + '测试失败：' + msg, 'error');
-    } finally {
-        setBusy(false);
-        if (btn) { btn.disabled = false; btn.innerHTML = old; }
-    }
-}
-
-/* 生成两个新页签的 HTML（同人资料库 / 按世界书生成），结构一样只有标题与数据源不同 */
-/* LLM 配置 / 上下文预设这两个卡片：手动生成与同人库各一份，结构完全一样，只是控件前缀（scope）不同。
-   档案库那一份是静态写在 PANEL_HTML 里的，这里生成的 gen / ranobe 版与它保持同一套类名与排版。 */
 function profileCardHtml(scope) {
     const k = (b) => 'data-dna="' + dkey(scope, b) + '"';
     const fold = scope + 'LLM';
@@ -8993,188 +6751,6 @@ function onPhotoGen() {
     }
 }
 
-function libPanelHtml(tag, cfg) {
-    const d = (n) => 'data-dna="' + tag + n + '"';
-    const C = cfg || {};
-    const reply = '<div class="st-chatu8-settings-section dna-fold" data-fold="' + tag + 'AI">'
-        + '<div class="dna-fold-head"><h3><i class="fa-solid fa-comments"></i> AI 回复（实时）</h3>'
-        + '<button type="button" class="dna-fold-btn" data-fold-btn="' + tag + 'AI" title="收起 / 展开这块"><i class="fa-solid fa-chevron-up"></i></button></div>'
-        + '<div class="dna-status-row"><span class="dna-badge" data-dna="aiReplyRanobeState">待命</span></div>'
-        + '<div class="st-chatu8-field-col">'
-        + '<textarea class="st-chatu8-textarea dna-mono" data-dna="aiReplyRanobe" rows="8" readonly placeholder="还没有内容。点一次「生成 DNA」，AI 正在写什么、写了多少，都会实时出现在这里。"></textarea>'
-        + '<div class="dna-hint dna-hint-inline">'
-        + '<button class="st-chatu8-btn dna-btn-sm" ' + d('Copy') + '><i class="fa-regular fa-copy"></i>复制</button>'
-        + '<button class="st-chatu8-btn dna-btn-sm" ' + d('ClearReply') + '>清空</button>'
-        + '</div></div></div>';
-    const foldLib = tag + 'Lib';
-    const head = '<div class="st-chatu8-settings-section dna-fold" data-fold="' + foldLib + '">'
-        + '<div class="dna-sec-head dna-fold-head"><h3><i class="' + C.icon + '"></i> ' + C.title + ' <span class="dna-count" ' + d('Count') + '>0</span></h3>'
-        + '<div class="dna-sec-actions">'
-        /* 同人库那一页的「库操作」已经全部并进分类操作收纳盒，这里只给世界书生成页留一份 */
-        + (C.ipFilter ? '' : ('<div class="st-chatu8-preset-box-wrapper">'
-        + '<button type="button" class="st-chatu8-icon-btn st-chatu8-preset-box-btn" title="库操作收纳盒"><i class="fa-solid fa-table-cells"></i></button>'
-        + '<div class="st-chatu8-preset-box-dropdown">'
-        + '<div class="st-chatu8-preset-box-header">'
-        + '<span class="st-chatu8-preset-box-title"><i class="fa-solid fa-box-archive"></i> 库操作</span>'
-        + '<button type="button" class="st-chatu8-preset-box-close" title="关闭">&times;</button>'
-        + '</div>'
-        + '<div class="st-chatu8-preset-box-group">'
-        + '<span class="st-chatu8-preset-box-group-label">导入与导出</span>'
-        + '<div class="st-chatu8-preset-box-grid">'
-        + '<button type="button" class="st-chatu8-preset-box-item" ' + d('Import') + ' title="导入一份同人库 JSON（同格式即可）"><i class="fa-solid fa-file-import"></i><span>导入</span></button>'
-        + '<button type="button" class="st-chatu8-preset-box-item" ' + d('Export') + ' title="把当前这份库导成 JSON"><i class="fa-solid fa-file-export"></i><span>导出</span></button>'
-        + '</div></div>'
-        + '<div class="st-chatu8-preset-box-group">'
-        + '<span class="st-chatu8-preset-box-group-label">编辑</span>'
-        + '<div class="st-chatu8-preset-box-grid">'
-        + '<button type="button" class="st-chatu8-preset-box-item" ' + d('Add') + ' title="自己加一条"><i class="fa-solid fa-plus"></i><span>新增条目</span></button>'
-        + '</div></div>'
-        + '<div class="st-chatu8-preset-box-group">'
-        + '<span class="st-chatu8-preset-box-group-label">危险操作</span>'
-        + '<div class="st-chatu8-preset-box-grid">'
-        + '<button type="button" class="st-chatu8-preset-box-item danger" ' + d('Reset') + ' title="' + C.resetTip + '"><i class="fa-solid fa-rotate-left"></i><span>恢复内置</span></button>'
-        + '</div></div>'
-        + '</div></div>'))
-        + '<button type="button" class="dna-fold-btn" data-fold-btn="' + foldLib + '" title="收起 / 展开这块"><i class="fa-solid fa-chevron-up"></i></button>'
-        + '</div></div>'
-        + '<div class="dna-status-row"><span class="dna-badge" ' + d('Meta') + '>—</span>'
-        + (C.source ? ('<span class="dna-badge" ' + d('Source') + '>—</span>') : '')
-        + '</div>'
-        /* 同人库的三个栏位：分类（角色）/ 作品 / 服装。点哪个，下面列表就列哪类数据 */
-        + (C.ipFilter ? ('<div class="dna-view-tabs" data-dna="ranobeViewTabs">'
-            + '<button type="button" class="dna-view-tab' + (libViewOf('ranobe') === 'work' ? ' active' : '') + '" data-dna="ranobeView" data-view="work"><i class="fa-solid fa-masks-theater"></i> 作品</button>'
-            + '<button type="button" class="dna-view-tab' + (libViewOf('ranobe') === 'outfit' ? ' active' : '') + '" data-dna="ranobeView" data-view="outfit"><i class="fa-solid fa-shirt"></i> 服装</button>'
-            + '</div>'
-            + '<div class="dna-hint dna-ranobe-progress" data-dna="ranobeProgress" style="display:none"></div>') : '')
-        + (C.ipFilter ? ('<div class="dna-lib-crumb" ' + d('Crumb') + '></div>') : '')
-        /* 搜索 + 分类这两块包一层：电脑版里并排成两列，手机版还是各自一整行 */
-        + '<div class="dna-lib-filters">'
-        + '<div class="st-chatu8-field"><label>搜索</label>'
-        + '<input type="text" class="st-chatu8-text-input" ' + d('Search') + ' placeholder="' + C.searchPh + '"></div>'
-        + (C.ipFilter
-            ? ('<div class="st-chatu8-field"><label>分类</label>'
-                + '<div class="st-chatu8-profile-controls">'
-                + '<select class="st-chatu8-select" ' + d('Ip') + '></select>'
-                + '<div class="st-chatu8-preset-box-wrapper">'
-                + '<button type="button" class="st-chatu8-icon-btn st-chatu8-preset-box-btn" title="分类操作收纳盒"><i class="fa-solid fa-table-cells"></i></button>'
-                + '<div class="st-chatu8-preset-box-dropdown">'
-                + '<div class="st-chatu8-preset-box-header">'
-                + '<span class="st-chatu8-preset-box-title"><i class="fa-solid fa-box-archive"></i> 分类操作</span>'
-                + '<button type="button" class="st-chatu8-preset-box-close" title="关闭">&times;</button>'
-                + '</div>'
-                + '<div class="st-chatu8-preset-box-group">'
-                + '<span class="st-chatu8-preset-box-group-label">分类</span>'
-                + '<div class="st-chatu8-preset-box-grid">'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('IpNew') + ' title="新建一个分类"><i class="fa-solid fa-plus"></i><span>新建分类</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('IpImport') + ' title="从 JSON 文件导入分类"><i class="fa-solid fa-file-import"></i><span>导入分类</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('IpExport') + ' title="把当前这个分类的条目导成 JSON"><i class="fa-solid fa-file-export"></i><span>导出分类</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('IpRename') + ' title="改当前分类的名字"><i class="fa-solid fa-pen"></i><span>改分类名</span></button>'
-                + '</div></div>'
-                + '<div class="st-chatu8-preset-box-group">'
-                + '<span class="st-chatu8-preset-box-group-label">库</span>'
-                + '<div class="st-chatu8-preset-box-grid">'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('Import') + ' title="导入一份同人库 JSON（同格式即可）"><i class="fa-solid fa-file-import"></i><span>导入</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('Export') + ' title="把当前这份库导成 JSON"><i class="fa-solid fa-file-export"></i><span>导出</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('Add') + ' title="自己加一条"><i class="fa-solid fa-plus"></i><span>新增条目</span></button>'
-                + '</div></div>'
-                + '<div class="st-chatu8-preset-box-group">'
-                + '<span class="st-chatu8-preset-box-group-label">内置库</span>'
-                + '<div class="st-chatu8-preset-box-grid">'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('BuiltinImport') + ' title="导入一份 JSON 当新的内置库（存在浏览器本地，可切换到远程资料库）"><i class="fa-solid fa-file-arrow-up"></i><span>导入内置库</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('BuiltinExport') + ' title="把当前生效的内置库导成 JSON"><i class="fa-solid fa-file-arrow-down"></i><span>导出内置库</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item danger" ' + d('BuiltinDelete') + ' title="删掉你导入的内置库，切回远程资料库"><i class="fa-solid fa-trash"></i><span>删除内置库</span></button>'
-                + '</div></div>'
-                + '<div class="st-chatu8-preset-box-group">'
-                + '<span class="st-chatu8-preset-box-group-label">维护</span>'
-                + '<div class="st-chatu8-preset-box-grid">'
-                + '<button type="button" class="st-chatu8-preset-box-item" ' + d('Reload') + ' title="重新载入选定的资料库，迁移仍有新版标识的勾选和修改"><i class="fa-solid fa-rotate"></i><span>重载内置库</span></button>'
-                + '</div>'
-                + '<div class="st-chatu8-field-col" style="margin-top:8px">'
-                + '<label>内置库来源</label>'
-                + '<select class="st-chatu8-select" ' + d('BuiltinSrc') + '>'
-                + '<option value="remote">远程资料库（按清单下载，带进度）</option>'
-                + '<option value="custom">我导入的内置库</option>'
-                + '</select>'
-                + '<div class="dna-hint" ' + d('BuiltinSrcHint') + '>切换来源后立即生效。点「重载内置库」可重新读取。</div>'
-                + '</div></div>'
-                + '<div class="st-chatu8-preset-box-group">'
-                + '<span class="st-chatu8-preset-box-group-label">危险操作</span>'
-                + '<div class="st-chatu8-preset-box-grid">'
-                + '<button type="button" class="st-chatu8-preset-box-item danger" ' + d('LibWipe') + ' title="把当前库的全部分类和条目一次清空（想找回来点「重载内置库」）"><i class="fa-solid fa-broom"></i><span>清空全部</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item danger" ' + d('IpClear') + ' title="把当前分类下的条目一次全部清空"><i class="fa-solid fa-trash-can"></i><span>清空条目</span></button>'
-                + '<button type="button" class="st-chatu8-preset-box-item danger" ' + d('IpDelete') + ' title="连分类带条目一起删掉"><i class="fa-solid fa-folder-minus"></i><span>删除分类</span></button>'
-                + '</div></div>'
-                + '</div></div>'
-                + '</div>'
-                + '<input type="file" accept=".json,application/json" style="display:none" ' + d('IpFile') + '>'
-                + '<input type="file" accept=".json,application/json" style="display:none" ' + d('BuiltinFile') + '>'
-                + '</div>')
-            : '')
-        + '</div>'
-        /* 分类翻页条：放在筛选区外面、单独占一整行，不和「分类」那行的下拉 / 分类操作按钮挤在一起 */
-        + (C.ipFilter ? ('<div class="dna-pager-box" ' + d('IpPager') + '></div>') : '')
-        + '<div class="dna-actions">'
-        + '<button class="st-chatu8-btn" ' + d('SelAll') + '>全选搜索结果</button>'
-        + '<button class="st-chatu8-btn" ' + d('SelNone') + '>取消全选</button>'
-        + (C.ipFilter ? ('<button class="st-chatu8-btn" ' + d('IpAddEntry') + ' title="往当前分类里加一条角色"><i class="fa-solid fa-user-plus"></i> 加条目</button>') : '')
-        + (!C.ipFilter ? ('<button class="st-chatu8-btn" ' + d('Reload') + '><i class="fa-solid fa-rotate"></i>' + C.reloadLabel + '</button>') : '')
-        + '</div>'
-        + '<div class="dna-list" ' + d('List') + '></div>'
-        + '<div class="dna-pager-box" ' + d('Pager') + '></div>'
-        + '<div class="st-chatu8-field-col"><label>额外要求（可留空）</label>'
-        + '<textarea class="st-chatu8-textarea" ' + d('Req') + ' rows="3" placeholder="' + C.reqPh + '"></textarea></div>'
-        + '<div class="dna-actions">'
-        + '<button class="st-chatu8-btn" ' + d('Run') + '><i class="fa-solid fa-wand-magic-sparkles"></i>生成 DNA</button>'
-        + '<button class="st-chatu8-btn dna-btn-abort" ' + d('Abort') + ' disabled><i class="fa-solid fa-stop"></i>中断请求</button>'
-        + '</div>'
-        + '<div class="dna-kv" ' + d('Info') + '></div>'
-        + '<input type="file" accept=".json,application/json" ' + d('File') + ' style="display:none">'
-        + '</div>';
-    const test = '<div class="st-chatu8-settings-section">'
-        + '<h3><i class="fa-solid fa-flask"></i> 测试工具</h3>'
-        + '<div class="dna-actions">'
-        + '<button class="st-chatu8-btn" ' + d('TestPreview') + '><i class="fa-solid fa-eye"></i>① 只组装（不请求）</button>'
-        + '<button class="st-chatu8-btn" ' + d('TestLLM') + '><i class="fa-solid fa-paper-plane"></i>② 组装 + 发测试请求</button>'
-        + '<button class="st-chatu8-btn" ' + d('TestClear') + '>清空</button>'
-        + '</div>'
-        + '<div class="st-chatu8-field-col"><label>要发出去的 messages</label>'
-        + '<textarea class="st-chatu8-textarea dna-mono" ' + d('TestPrompt') + ' rows="10" readonly></textarea></div>'
-        + '<div class="st-chatu8-field-col"><label>AI 回复</label>'
-        + '<textarea class="st-chatu8-textarea dna-mono" ' + d('TestResult') + ' rows="8" readonly></textarea></div>'
-        + '</div>';
-    /* 同人资料库页里额外挂一块「世界书生成」：读当前角色卡的世界书，搜索 / 编辑条目 / 勾选生成 */
-    const w = (n) => 'data-dna="ranobewb' + n + '"';
-    const foldWb = tag + 'Wbgen';
-    const wbgen = C.wbGen ? ('<div class="st-chatu8-settings-section dna-fold" data-fold="' + foldWb + '">'
-        + '<div class="dna-sec-head dna-fold-head"><h3><i class="fa-solid fa-book-open"></i> 世界书生成 <span class="dna-count" ' + w('Count') + '>0</span></h3>'
-        + '<div class="dna-sec-actions">'
-        + '<button class="st-chatu8-btn" ' + w('Reload') + '><i class="fa-solid fa-rotate"></i>重新读取世界书</button>'
-        + '<button type="button" class="dna-fold-btn" data-fold-btn="' + foldWb + '" title="收起 / 展开这块"><i class="fa-solid fa-chevron-up"></i></button>'
-        + '</div></div>'
-        + '<div class="dna-status-row"><span class="dna-badge" ' + w('Source') + '>—</span></div>'
-        + '<div class="dna-hint dna-hint-inline">读的是当前角色卡的世界书。'
-        + '点条目右边的「编辑」可以改标题 / 关键词 / 正文，改动只保存在插件里，不会改动世界书文件。</div>'
-        + '<div class="st-chatu8-field"><label>搜索条目</label>'
-        + '<input type="text" class="st-chatu8-text-input" ' + w('Search') + ' placeholder="条目标题 / 关键词 / 内容"></div>'
-        + '<div class="dna-actions">'
-        + '<button class="st-chatu8-btn" ' + w('SelAll') + '>全选搜索结果</button>'
-        + '<button class="st-chatu8-btn" ' + w('SelNone') + '>取消全选</button>'
-        + '</div>'
-        + '<div class="dna-list" ' + w('List') + '></div>'
-        + '<div class="dna-pager-box" ' + w('Pager') + '></div>'
-        + '<div class="st-chatu8-field-col"><label>额外要求（可留空）</label>'
-        + '<textarea class="st-chatu8-textarea" ' + w('Req') + ' rows="3" placeholder="例如：这次只写新出场的角色"></textarea></div>'
-        + '<div class="dna-actions">'
-        + '<button class="st-chatu8-btn" ' + w('Run') + '><i class="fa-solid fa-wand-magic-sparkles"></i>按所选世界书条目生成 DNA</button>'
-        + '<button class="st-chatu8-btn dna-btn-abort" ' + w('Abort') + ' disabled><i class="fa-solid fa-stop"></i>中断请求</button>'
-        + '</div>'
-        + '<div class="dna-kv" ' + w('Info') + '></div>'
-        + '</div>') : '';
-    /* 同人资料库页：AI 回复下面按顺序先放 LLM 配置、上下文预设（与手动生成同一套 UI） */
-    const cards = C.profileCards ? (profileCardHtml(tag) + '\n' + presetCardHtml(tag, { boxTitle: '同人库预设操作' })) : '';
-    return '<div class="dna-panel" data-dna-panel="' + tag + '">' + reply + cards + head + wbgen + test + '</div>';
-}
-
 const PANEL_HTML = `
 <div id="dna-tab" class="dna-wrap">
 
@@ -9210,7 +6786,6 @@ const PANEL_HTML = `
     <a href="#" class="st-chatu8-sub-nav-link active" data-dna-tab="arch"><i class="fa-solid fa-box-archive"></i> 档案库</a>
     <a href="#" class="st-chatu8-sub-nav-link" data-dna-tab="auto"><i class="fa-solid fa-robot"></i> 自动生成</a>
     <a href="#" class="st-chatu8-sub-nav-link" data-dna-tab="gen"><i class="fa-solid fa-wand-magic-sparkles"></i> 手动生成</a>
-    <a href="#" class="st-chatu8-sub-nav-link" data-dna-tab="ranobe"><i class="fa-solid fa-users-viewfinder"></i> 同人资料库</a>
     <a href="#" class="st-chatu8-sub-nav-link" data-dna-tab="send"><i class="fa-solid fa-share-nodes"></i> 发送数据</a>
     <a href="#" class="st-chatu8-sub-nav-link" data-dna-tab="photo"><i class="fa-solid fa-camera-retro"></i> 角色照片</a>
     <a href="#" class="st-chatu8-sub-nav-link" data-dna-tab="tools"><i class="fa-solid fa-paper-plane"></i> 发送 &amp; 日志</a>
@@ -9307,6 +6882,7 @@ const PANEL_HTML = `
 
   <!-- ============ 自动生成 ============ -->
   <div class="dna-panel" data-dna-panel="auto">
+    <div class="dna-hint">自动记录原创角色。已知作品中的同人角色请交给同人图鉴。</div>
 
     <div class="st-chatu8-settings-section dna-fold" data-fold="libAI">
       <div class="dna-fold-head">
@@ -9461,6 +7037,7 @@ const PANEL_HTML = `
 
   <!-- ============ 手动生成 ============ -->
   <div class="dna-panel" data-dna-panel="gen">
+    <div class="dna-hint">从世界书、角色管理或文本创建原创角色档案。同人图鉴可直接读取已保存的 DNA。</div>
 
     <div class="st-chatu8-settings-section dna-fold" data-fold="genAI">
       <div class="dna-fold-head">
@@ -9632,18 +7209,6 @@ const PANEL_HTML = `
 
     </div>
   </div>
-
-  ${libPanelHtml('ranobe', {
-    title: '同人库',
-    icon: 'fa-solid fa-users-viewfinder',
-    searchPh: '名字 / 别名 / 作品 / 标签',
-    ipFilter: true,
-    reqPh: '例如：只写勾选到的人；出生地不写',
-    wbGen: true,
-    profileCards: true,
-    resetTip: '清掉所有改动，回到当前选用的同人库',
-    reloadLabel: '重新载入内置库'
-  })}
 
   <!-- ============ 角色照片：拿档案里的角色生成图片 ============ -->
   <div class="dna-panel" data-dna-panel="photo">
@@ -9868,6 +7433,9 @@ let genCharsCache = [];     // 智绘姬「角色管理」里的角色预设
 let genOutfitsCache = [];   // 智绘姬「服装」里的服装预设
 
 /* 酒馆世界书名列表（只读，不动任何数据） */
+// 图鉴会把生图中转书自动勾到 DNA 的发送列表。建档只读人物资料，避免把试镜、彩蛋和服装指令回写成档案。
+const ATLAS_RELAY_BOOK = '【同人图鉴_动态绿灯】';
+
 async function stWorldNames() {
     /* 首选 ST 自己的世界书列表接口 */
     try {
@@ -9881,20 +7449,21 @@ async function stWorldNames() {
             const data = await res.json();
             if (Array.isArray(data) && data.length) {
                 const names = data.map((x) => String((x && (x.file_id || x.name)) || '').trim()).filter(Boolean);
-                if (names.length) return names;
+                if (names.length) return names.filter(name => name !== ATLAS_RELAY_BOOK);
             }
         }
     } catch (e) { /* 落到下面的兜底 */ }
     /* 兜底：直接问 ST 的 world-info 模块 */
     try {
         const mod = await import('../../../../scripts/world-info.js');
-        if (mod && Array.isArray(mod.world_names)) return mod.world_names.slice();
+        if (mod && Array.isArray(mod.world_names)) return mod.world_names.filter(name => name !== ATLAS_RELAY_BOOK);
     } catch (e) { /* 老版本路径不同就算了，界面会提示换来源 */ }
     return [];
 }
 
 /* 读一本酒馆世界书的全部条目 */
 async function stWorldEntries(book) {
+    if (book === ATLAS_RELAY_BOOK) return [];
     const res = await fetch('/api/worldinfo/get', {
         method: 'POST',
         headers: getRequestHeaders(),
@@ -10008,7 +7577,7 @@ function charBrief(v) {
     return lines.join('\n');
 }
 
-/* 条目行统一外观（手动生成里的三个列表 + 同人资料库那两块列表共用）：
+/* 条目行统一外观（手动生成里的三个列表）：
    第一行 = 开关 + 名称 + 右侧小字，第二行 = 预览 + 调用方交给它的按钮。
    整条高度钉死 76px、文字单行省略号，跟「上下文预设」里的条目是同一套排版。
    按钮完全由调用方决定：不给就没有——这里不会自己加任何按钮。 */
@@ -10103,7 +7672,7 @@ function renderGenEntries() {
     // 先分页再把本页勾选项置顶，避免翻页时漏掉被挤到上一页的条目。
     const list = matches.slice(start, start + GEN_ENTRY_PAGE_SIZE);
     const pager = document.querySelector('#dna-tab [data-dna="genEntryPager"]');
-    if (pager) pager.innerHTML = pages > 1 ? libPagerHtml(genEntryPage, pages, matches.length, 'data-genpage') : '';
+    if (pager) pager.innerHTML = pages > 1 ? genPagerHtml(genEntryPage, pages, matches.length, 'data-genpage') : '';
     if (!list.length) {
         box.innerHTML = '<div class="dna-entries-empty">' +
             (genEntriesCache.length ? '没有匹配的条目' : '这里没有可选的条目') + '</div>';
@@ -10563,6 +8132,7 @@ async function onGenDna(mode) {
     const m = genMode(mode);
     if (scanning) { toast('上一轮还在跑，等它跑完'); return; }
     if (!S.enabled) { toast('插件已停用，先打开「运行」里的启用插件'); return; }
+    const checkArchive = archiveGuard();
     const jobs = buildGenJobs(m);
     if (m === 'chars') {
         if (!jobs.length || !jobs[0].g.chars.length) { toast('先在「② 按角色生成」里勾至少一个角色', 'error'); return; }
@@ -10589,6 +8159,7 @@ async function onGenDna(mode) {
         const api = resolveApi('gen');
         const usePreset = presetEnabledOf('gen') && presetEntries(undefined, 'gen').length > 0;
         for (let ji = 0; ji < jobs.length; ji++) {
+            checkArchive();
             if (abortedNow()) { log('已中断，剩下 ' + (jobs.length - ji) + ' 段没有发'); break; }
             const job = jobs[ji];
             const g = job.g;
@@ -10616,6 +8187,7 @@ async function onGenDna(mode) {
                 liveEnd('gen', '', (e && e.message) || e);
                 throw e;
             }
+            checkArchive();
             const list = parseProfileList(raw);
             if (!list) {
                 appendAiReplyMeta('gen', '解析失败，看原文');
@@ -10630,6 +8202,7 @@ async function onGenDna(mode) {
             const done = Object.create(null);
             const floorTag = '手动生成';
             for (const item of list) {
+                if (hasFanworkSource(item)) { skipped++; log('跳过已标明作品来源的角色：' + (item['姓名'] || '未命名')); continue; }
                 const prof = normalizeProfile(item, item && item['姓名']);
                 if (!prof || !String(prof['姓名'] || '').trim()) { failed++; continue; }
                 const nm = String(prof['姓名']).trim();
@@ -10857,8 +8430,13 @@ function sendSelOf(key) {
            老数据进来就当成「只选了那一本」，勾选原样留着 */
         let books = Array.isArray(cur.books) ? cur.books.filter((x) => typeof x === 'string' && x) : [];
         if (!books.length && typeof cur.book === 'string' && cur.book) books = [cur.book];
+        let entries = Array.isArray(cur.entries) ? cur.entries : [];
+        if (S.sendSource !== 'chatu8') {
+            books = books.filter(book => book !== ATLAS_RELAY_BOOK);
+            entries = entries.filter(key => !String(key).startsWith(ATLAS_RELAY_BOOK + '::'));
+        }
         const focus = (typeof cur.focus === 'string' && books.indexOf(cur.focus) >= 0) ? cur.focus : '';
-        return { books, focus, entries: Array.isArray(cur.entries) ? cur.entries : [] };
+        return { books, focus, entries };
     }
     return { books: [], focus: '', entries: [] };
 }
@@ -11331,7 +8909,7 @@ function bindProfileSection(tab, scope) {
         if (!switchProfile(name, scope)) { toast('切换失败：这份配置不存在', 'error'); return; }
         renderConfigDetail(scope);
         updateModelHint(scope);
-        log('已切换 LLM 配置：' + name + ((scope === 'gen' || scope === 'ranobe') ? ('（' + presetScopeLabel(scope) + '）') : ''));
+        log('已切换 LLM 配置：' + name + ((scope === 'gen') ? ('（' + presetScopeLabel(scope) + '）') : ''));
     });
     const go = tab.querySelector('[data-dna="' + dkey(scope, 'gotoLLM') + '"]');
     if (go) go.addEventListener('click', gotoLLMTab);
@@ -11703,7 +9281,7 @@ function syncTogglesFromDom() {
     try {
         saveSettings(true);
         updateDerivedUI();
-        try { renderPresetCard('lib'); renderPresetCard('gen'); renderPresetCard('ranobe'); } catch (e) { /* 忽略 */ }
+        try { renderPresetCard('lib'); renderPresetCard('gen'); } catch (e) { /* 忽略 */ }
         if (followChanged) { selected = null; renderList(); }
         log('设置已更新：' + changed.map(toggleLabelOf).join('、'));
     } finally {
@@ -11884,20 +9462,6 @@ function bindPanel() {
         subTabs.forEach((b) => b.classList.toggle('active', b.dataset.dnaTab === name));
         subPanels.forEach((p) => p.classList.toggle('active', p.dataset.dnaPanel === name));
         tab.dataset.sub = name;
-        /* 同人资料库：内置本体是静态文件，切过去再载入并渲染 */
-        if (name === 'ranobe') {
-            const scope = libScopeOf(name);
-            const st = libState(scope);
-            libSetVal(name, 'Search', st.q || '');
-            libSetVal(name, 'Req', st.req || '');
-            openRanobeLibrary().catch(e => log('同人资料库读取失败：' + e.message, 'error'));
-            /* 同人资料库页里还挂着一块「世界书生成」，一起渲染 */
-            if (name === 'ranobe') {
-                libSetVal('ranobewb', 'Search', st.q || '');
-                libSetVal('ranobewb', 'Req', st.req || '');
-                setTimeout(() => { renderLib('ranobewb').catch(() => { /* 同上 */ }); }, 0);
-            }
-        }
         /* 角色照片：切过去就重新拉一遍档案库（别的地方刚记完也能看到） */
         if (name === 'photo') {
             try { renderPhotoChars(true); } catch (e) { /* 档案库还没准备好就先空着 */ }
@@ -12004,7 +9568,6 @@ function bindPanel() {
         updateDerivedUI();
         renderPresetCard('lib');
         renderPresetCard('gen');
-        renderPresetCard('ranobe');
         renderAliasBan();
     };
 
@@ -12027,7 +9590,6 @@ function bindPanel() {
             updateDerivedUI();
             renderPresetCard('lib');
             renderPresetCard('gen');
-            renderPresetCard('ranobe');
         });
         if (el.type === 'text' || el.type === 'password' || el.type === 'number') {
             el.addEventListener('input', () => { S[key] = read(); saveSettings(true); updateDerivedUI(); });
@@ -12063,255 +9625,6 @@ function bindPanel() {
         const b = tab.querySelector('[data-dna="' + k + '"]');
         if (b) b.addEventListener('click', () => doAbort());
     });
-    /* ---------- 同人资料库（含世界书生成） ---------- */
-    ['ranobe', 'ranobewb'].forEach((tag) => {
-        const one = (base, ev, fn) => {
-            const el = tab.querySelector('[data-dna="' + tag + base + '"]');
-            if (el) el.addEventListener(ev, fn);
-        };
-        one('Copy', 'click', () => copyAiReply('ranobe'));
-        one('ClearReply', 'click', () => clearAiReply('ranobe'));
-        one('Import', 'click', () => {
-            const f = tab.querySelector('[data-dna="' + tag + 'File"]');
-            if (f) f.click();
-        });
-        one('File', 'change', (e) => {
-            const f = e.target && e.target.files && e.target.files[0];
-            onLibImportFile(tag, f).then(() => { try { e.target.value = ''; } catch (err) { /* 忽略 */ } });
-        });
-        one('Export', 'click', () => onLibExport(tag));
-        one('Add', 'click', () => openLibEntry(tag, '', true));
-        one('Reset', 'click', () => onLibReset(tag));
-        one('Reload', 'click', () => (libScopeOf(tag) === 'wb' ? onLibReload(tag) : onLibReloadRestore(tag)));
-        let searchTimer = 0;
-        one('Search', 'input', (e) => {
-            const st2 = libState(libScopeOf(tag));
-            st2.q = String(e.target.value || '');
-            st2.page = 1;
-            /* 防抖：连着打几个字只渲染最后一次（每敲一下都过一遍全库太奢侈） */
-            if (searchTimer) clearTimeout(searchTimer);
-            searchTimer = setTimeout(() => {
-                searchTimer = 0;
-                renderLib(tag).catch(() => { /* 忽略 */ });
-            }, 120);
-        });
-        one('Search', 'change', () => saveSettings(true));
-        one('IpNew', 'click', () => onIpNew(tag));
-        one('IpRename', 'click', () => onIpRename(tag));
-        one('LibWipe', 'click', () => onLibWipeAll(tag));
-        one('IpClear', 'click', () => onIpClear(tag));
-        one('IpExport', 'click', () => onIpExport(tag));
-        one('IpDelete', 'click', () => onIpDelete(tag));
-        one('BuiltinImport', 'click', () => {
-            const f = tab.querySelector('[data-dna="' + tag + 'BuiltinFile"]');
-            if (f) f.click();
-        });
-        one('BuiltinFile', 'change', (e) => {
-            const f = e.target && e.target.files && e.target.files[0];
-            onBuiltinImport(tag, f).catch((err) => toast('导入内置库失败：' + ((err && err.message) || err), 'error'));
-            try { e.target.value = ''; } catch (err) { /* 忽略 */ }
-        });
-        one('BuiltinSrc', 'change', (e) => {
-            const v = String((e.target && e.target.value) || 'remote');
-            S.ranobeBuiltinSrc = (v === 'custom') ? 'custom' : 'remote';
-            ranobeCachedSource = '';
-            saveSettings(true);
-            openRanobeLibrary().catch(e => log('切换同人资料库失败：' + e.message, 'error'));
-        });
-        /* 三个栏位：分类 / 作品 / 服装 */
-        if (tag === 'ranobe') tab.querySelectorAll('[data-dna="ranobeView"]').forEach((b) => {
-            b.addEventListener('click', () => {
-                const v = String(b.getAttribute('data-view') || 'cat');
-                const st = libState('ranobe');
-                /* 再点一次已激活的页签 = 取消，退回默认的分类页 */
-                const want = (st.view === v) ? 'cat' : v;
-                st.view = (want === 'work' || want === 'outfit') ? want : 'cat';
-                /* 手动切栏位时不算「从作品列表进来的」，返回按钮就不该露出来 */
-                st.cameFrom = '';
-                st.page = 1;
-                saveSettings(true);
-                renderLib(tag).catch(() => { /* 忽略 */ });
-            });
-        });
-        one('BuiltinExport', 'click', () => onBuiltinExport(tag));
-        one('BuiltinDelete', 'click', () => onBuiltinDelete(tag));
-        one('IpAddEntry', 'click', () => onIpAddEntry(tag));
-        one('IpImport', 'click', () => {
-            const f = tab.querySelector('[data-dna="' + tag + 'IpFile"]');
-            if (f) f.click();
-        });
-        one('IpFile', 'change', (e) => {
-            const f = e.target && e.target.files && e.target.files[0];
-            onIpImport(tag, f);
-            try { e.target.value = ''; } catch (err) { /* 忽略 */ }
-        });
-        /* 下拉改选：commit 一次。change / input 都挂上（个别 WebView 的原生下拉只发其中一个），
-           名字优先从选中项的下标反查 —— 有些环境里 e.target.value 会和 option 对不上，
-           反查一遍最稳。 */
-        const onIpPick = (e) => {
-            const st2 = libState(libScopeOf(tag));
-            const sel = libEl(tag, 'Ip');
-            let v = String((e && e.target && e.target.value) || '');
-            try {
-                const at = (sel && typeof sel.selectedIndex === 'number') ? sel.selectedIndex : -1;
-                const o = (at >= 0 && sel.options) ? sel.options[at] : null;
-                if (o) v = String(o.value == null ? '' : o.value);
-            } catch (err) { /* 忽略 */ }
-            /* 作品 / 服装视图筛的是「分类名」，分类视图筛的是「作品 tag」，各存各的 */
-            const inAlt = (libScopeOf(tag) === 'ranobe') && (libViewOf(libScopeOf(tag)) !== 'cat');
-            if (inAlt) st2.ipAlt = v;
-            else st2.ip = v;
-            st2.page = 1;
-            saveSettings(true);
-            /* 选完给一句回执：下拉本身在个别 WebView 上会不跟着走，这行字保证看得见到底筛了什么 */
-            toast(inAlt ? ('分类筛选：' + (v || '全部分类')) : ('作品：' + (ipLabel(v, libScopeOf(tag)) || '全部')));
-            renderLib(tag).catch(() => { /* 忽略 */ });
-        };
-        one('Ip', 'change', onIpPick);
-        one('Ip', 'input', onIpPick);
-        /* 路径导航上的「返回上一层」 */
-        one('Crumb', 'click', (e) => {
-            const b = e.target && e.target.closest ? e.target.closest('[data-crumb]') : null;
-            if (!b) return;
-            const what = b.getAttribute('data-crumb');
-            const st2 = libState(libScopeOf(tag));
-            if (what === 'cats') {
-                st2.ipAlt = '';
-                st2.page = 1;
-            } else if (what === 'works') {
-                st2.view = (st2.cameFrom === 'outfit') ? 'outfit' : 'work';
-                st2.cameFrom = '';
-                st2.ip = '';
-                st2.page = 1;
-            } else return;
-            saveSettings(true);
-            renderLib(tag).catch(() => { /* 忽略 */ });
-        });
-        one('Req', 'change', (e) => {
-            libState(libScopeOf(tag)).req = String(e.target.value || '');
-            saveSettings(true);
-        });
-        one('SelAll', 'click', () => {
-            const scope = libScopeOf(tag);
-            const st = libState(scope);
-            const q = String(st.q || '').trim().toLowerCase();
-            const all = LIB_CACHE[scope] || [];
-            const ip = String(st.ip || '');
-            const hit = (q ? all.filter((e) => libHit(e, q, scope)) : all)
-                .filter((e) => !ip || String(e && e.w == null ? '' : (e && e.w)).trim() === ip)
-                .map((e) => e.k);
-            const cur = st.sel || [];
-            libSaveSel(tag, cur.concat(hit.filter((k) => cur.indexOf(k) < 0)));
-        });
-        one('SelNone', 'click', () => libSaveSel(tag, []));
-        one('Run', 'click', () => onLibDna(tag));
-        one('Abort', 'click', () => doAbort());
-        one('TestPreview', 'click', () => onLibTest(tag, false));
-        one('TestLLM', 'click', () => onLibTest(tag, true));
-        one('TestClear', 'click', () => { libSetVal(tag, 'TestPrompt', ''); libSetVal(tag, 'TestResult', ''); });
-        /* 列表：勾选 + 编辑按钮（事件委托，列表重渲染也不用重绑） */
-        const box = tab.querySelector('[data-dna="' + tag + 'List"]');
-        if (box) {
-            box.addEventListener('change', (e) => {
-                const cb = e.target;
-                if (!cb || !cb.getAttribute || !cb.hasAttribute('data-libsel')) return;
-                const k = cb.getAttribute('data-libsel');
-                const scope = libScopeOf(tag);
-                const st = libState(scope);
-                const cur = new Set(st.sel || []);
-                if (cb.checked) cur.add(k); else cur.delete(k);
-                st.sel = Array.from(cur);
-                saveSettings(true);
-                const row = cb.closest ? cb.closest('.dna-lib-row') : null;
-                if (row) row.classList.toggle('is-on', !!cb.checked);
-                const nm2 = row ? row.querySelector('.dna-lib-name') : null;
-                const pv2 = row ? row.querySelector('.dna-lib-meta') : null;
-                if (nm2) nm2.style.opacity = cb.checked ? '1' : '.45';
-                if (pv2) pv2.style.opacity = cb.checked ? '.85' : '.4';
-                libSetText(tag, 'Meta', '共 ' + (LIB_CACHE[scope] || []).length + ' 条 · 已勾选 ' + libPicked(tag).length);
-                onTopRows(box);
-            });
-            box.addEventListener('click', (e) => {
-                /* 翻页条：换页只重渲染列表，不动勾选 */
-                const pg = (e.target && e.target.closest) ? e.target.closest('[data-libpage]') : null;
-                if (pg) {
-                    e.preventDefault();
-                    const st2 = libState(libScopeOf(tag));
-                    const n = parseInt(pg.getAttribute('data-libpage'), 10);
-                    if (n >= 1 && n !== st2.page) {
-                        st2.page = n;
-                        renderLib(tag).catch(() => { /* 忽略 */ });
-                        const lb = libEl(tag, 'List');
-                        if (lb && lb.scrollIntoView) { try { lb.scrollIntoView({ block: 'nearest' }); } catch (err) { /* 忽略 */ } }
-                    }
-                    return;
-                }
-                const delBtn = (e.target && e.target.closest) ? e.target.closest('[data-libdel]') : null;
-                if (delBtn) {
-                    e.preventDefault();
-                    libDeleteEntry(tag, delBtn.getAttribute('data-libdel'));
-                    return;
-                }
-                /* 作品栏位：看这个作品下面有哪些角色（切回分类视图并选中它） */
-                const wGo = (e.target && e.target.closest) ? e.target.closest('[data-libworkgo]') : null;
-                if (wGo) {
-                    e.preventDefault();
-                    libGotoWork(tag, wGo.getAttribute('data-libworkgo')).catch(() => { /* 忽略 */ });
-                    return;
-                }
-                const wRow = (e.target && e.target.closest) ? e.target.closest('[data-libwork]') : null;
-                if (wRow) {
-                    e.preventDefault();
-                    libGotoWork(tag, wRow.getAttribute('data-libwork')).catch(() => { /* 忽略 */ });
-                    return;
-                }
-                /* 服装栏位：看这套服装的完整记录 */
-                const oGo = (e.target && e.target.closest)
-                    ? (e.target.closest('[data-liboutfitgo]') || e.target.closest('[data-liboutfit]')) : null;
-                if (oGo) {
-                    e.preventDefault();
-                    const key = oGo.getAttribute('data-liboutfitgo') || oGo.getAttribute('data-liboutfit');
-                    const found = RANOBE_OUTFITS[Number(key)];
-                    libOutfitDetail(found);
-                    return;
-                }
-                const btn = (e.target && e.target.closest) ? e.target.closest('[data-libedit]') : null;
-                if (!btn) return;
-                e.preventDefault();
-                openLibEntry(tag, btn.getAttribute('data-libedit'), false);
-            });
-        }
-        /* 翻页条挪到了列表外面，单独接它的点击 */
-        const pgBox = tab.querySelector('[data-dna="' + tag + 'Pager"]');
-        if (pgBox) {
-            pgBox.addEventListener('click', (e) => {
-                const pg = (e.target && e.target.closest) ? e.target.closest('[data-libpage]') : null;
-                if (!pg) return;
-                e.preventDefault();
-                const st2 = libState(libScopeOf(tag));
-                const n = parseInt(pg.getAttribute('data-libpage'), 10);
-                if (n >= 1 && n !== st2.page) {
-                    st2.page = n;
-                    renderLib(tag).catch(() => { /* 忽略 */ });
-                }
-            });
-        }
-        /* 分类下拉的翻页条（每页 500 个分类），和上面条目的翻页条各接各的 */
-        const ipPgBox = tab.querySelector('[data-dna="' + tag + 'IpPager"]');
-        if (ipPgBox) {
-            ipPgBox.addEventListener('click', (e) => {
-                const pg = (e.target && e.target.closest) ? e.target.closest('[data-ippage]') : null;
-                if (!pg) return;
-                e.preventDefault();
-                const st2 = libState(libScopeOf(tag));
-                const n = parseInt(pg.getAttribute('data-ippage'), 10);
-                if (n >= 1 && n !== st2.ipPage) {
-                    st2.ipPage = n;
-                    renderLib(tag).catch(() => { /* 忽略 */ });
-                }
-            });
-        }
-    });
     /* 发送字段勾选：勾上 = 发，取消 = 不发 */
     tab.querySelector('[data-dna="sendFields"]').addEventListener('change', (e) => {
         const cb = (e.target && e.target.getAttribute) ? e.target.closest('[data-sendfield]') : null;
@@ -12335,7 +9648,6 @@ function bindPanel() {
 
     bindPresetSection(tab, 'lib');
     bindPresetSection(tab, 'gen');
-    bindPresetSection(tab, 'ranobe');
 
     /* ---------- 手动生成：世界书 + 角色 ---------- */
     tab.querySelector('[data-dna="genSource"]').addEventListener('change', (e) => {
@@ -12647,7 +9959,6 @@ function bindPanel() {
 
     bindProfileSection(tab, 'lib');
     bindProfileSection(tab, 'gen');
-    bindProfileSection(tab, 'ranobe');
 
     /* 智绘姬那边换配置时，这边两套都跟着刷新 */
     try {
@@ -12655,7 +9966,7 @@ function bindPanel() {
         if (chSel && chSel.dataset.dnaWatch !== '1') {
             chSel.dataset.dnaWatch = '1';
             chSel.addEventListener('change', () => setTimeout(() => {
-                ['lib', 'gen', 'ranobe'].forEach((sc) => { fillProfileSelect(sc); renderConfigDetail(sc); updateModelHint(sc); });
+                ['lib', 'gen'].forEach((sc) => { fillProfileSelect(sc); renderConfigDetail(sc); updateModelHint(sc); });
             }, 80));
         }
     } catch (e) { /* 忽略 */ }
@@ -12942,7 +10253,7 @@ function updateDerivedUI() {
 }
 
 function refreshLLMCard() {
-    ['lib', 'gen', 'ranobe'].forEach((sc) => {
+    ['lib', 'gen'].forEach((sc) => {
         fillProfileSelect(sc);
         renderConfigDetail(sc);
         updateModelHint(sc);
@@ -13074,7 +10385,9 @@ function dnaGlobalBoxHtml(on, glOrdered, gMap, selected) {
         '</div>';
     let body;
     if (!on) {
-        body = '<div class="dna-global-empty">本角色卡已关闭「全局角色」栏位：这些档案不显示、也不会参与发送。点右上角按钮可以重新启用。</div>';
+        const note = followMode() === 'global' && window.FanworkAtlasAPI?.wardrobe
+            ? '图鉴会单独读取共用库。如需按卡隔离，请切换到跟随角色卡或存档。' : '';
+        body = '<div class="dna-global-empty">本卡已关闭全局角色，DNA 不会发送这些档案。' + note + '</div>';
     } else if (!glOrdered.length) {
         const hasAny = Object.keys(gMap || {}).length > 0;
         body = '<div class="dna-global-empty">' + (hasAny
@@ -13998,9 +11311,6 @@ function onChatChanged() {
     /* 模板和自动生成的上下文预设都是按卡记的，换卡 / 换会话后下拉框和徽标要跟着变 */
     try { renderTemplateUI(); } catch (e) { /* 页签还没挂上就算了 */ }
     try { renderPresetCard('lib'); } catch (e) { /* 同上 */ }
-    /* 「按世界书生成」的数据源是当前角色卡的世界书，换卡后必须重读 */
-    WB_LIB_CACHE = [];
-    WB_LIB_BOOK = '';
     /* 发送数据：勾选按角色卡 / 存档分开存，换库后缓存和列表都得跟着换 */
     sendEntriesCache = [];
     sendOpenBooks = new Set();   /* 分组折叠状态也跟着换一本干净的书单 */
@@ -14009,7 +11319,6 @@ function onChatChanged() {
         try {
             const cur = document.querySelector('#dna-tab');
             if (!cur) return;
-            if (cur.dataset.sub === 'ranobe') await renderLib('ranobewb');
             if (cur.dataset.sub === 'send') await loadSendSource();
         } catch (e) { /* 页签还没挂上就算了 */ }
     })();
@@ -14050,10 +11359,9 @@ function boot() {
     /* 内置默认预设：第一次装（或之前从没装过这一份）就自动塞进上下文预设列表 */
     ensureDefaultPreset()
         .then(() => ensureDefaultGenPreset())
-        .then(() => ensureDefaultRanobePreset())
         .then(() => { try { migrateGenPresets(); } catch (e) { /* 迁移失败不影响使用 */ } })
         .then(() => {
-            try { renderPresetCard('lib'); renderPresetCard('gen'); renderPresetCard('ranobe'); } catch (e) { /* 页签还没挂上就算了，fill() 会再渲染 */ }
+            try { renderPresetCard('lib'); renderPresetCard('gen'); } catch (e) { /* 页签还没挂上就算了，fill() 会再渲染 */ }
         })
         .catch(() => { /* 内置预设装不上不影响手动导入 */ });
 
