@@ -16,9 +16,9 @@ function fixture(saved = {}) {
         document: { querySelector: () => null },
         fetch: async path => ({ ok: true, json: async () => JSON.parse(readFileSync(new URL(path), 'utf8')) }),
     };
-    return runInNewContext(source + '\n({S,ctx:getContext(),settings:extension_settings, tplFields, tplDetailFields, ' +
+    return runInNewContext(source + '\n({S,document,renderPhotoChars,ctx:getContext(),settings:extension_settings, tplFields, tplDetailFields, ' +
         'buildContent,buildRecordPrompt,buildSendBlock,parseProfileList,normalizeProfile,hasFanworkSource,' +
-        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
+        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,pickOldRecords,formGroups,autoSwitchForms,normalizeFormName,buildGenPrompt,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
 }
 
 test('original-only defaults and existing presets preserve card locks and import names', async () => {
@@ -156,4 +156,116 @@ test('an empty always list takes precedence over obsolete entries on startup', (
     const d = fixture({ sendSel: { 'A.png::one': { books: ['Alpha'], entries: ['Alpha::1'], always: [], filter: ['Alpha::2'] } } });
     assert.equal(d.sendSelOf().entries.length, 0);
     assert.ok(!('entries' in d.S.sendSel['A.png::one']));
+});
+
+function archive(entries) {
+    return fixture({ followMode: 'card', records: { 'A.png': { entries } } });
+}
+
+test('dotted surnames stay independent across archive lookup, sending and automatic form switches', () => {
+    const first = '贝莉卡·韦尔', second = '贝莉卡·格林';
+    const d = archive({
+        [first]: { 姓名: first, 别称: '贝莉卡、韦尔女士', 核心DNA: '银发' },
+        [second]: { 姓名: second, 别称: '贝莉卡', 核心DNA: '红发' }
+    });
+    assert.equal(d.normalizeFormName(first), first);
+    assert.equal(d.formGroups().size, 2);
+    assert.equal(d.pickSendRecords('贝莉卡来了').length, 0);
+    assert.equal(d.pickOldRecords('贝莉卡来了', 1000).length, 0);
+    assert.equal(d.pickSendRecords('贝莉卡·格林来了')[0].name, second);
+    assert.equal(d.pickOldRecords('韦尔女士来了', 1000)[0].name, first);
+    assert.equal(d.pickSendRecords(first + '和' + second).length, 2);
+    assert.equal(d.autoSwitchForms(second + '来了').length, 0);
+    const unique = archive({ [first]: { 姓名: first } });
+    assert.equal(unique.pickSendRecords('贝莉卡来了')[0].name, first);
+    assert.equal(unique.pickSendRecords('贝莉卡·格林来了').length, 0);
+});
+
+test('only a final form suffix is split and other roles with the same costume stay out', () => {
+    const d = archive({
+        '贝莉卡·韦尔·山海[当前]': { 核心DNA: '银发' },
+        '贝莉卡·韦尔·花朝[非当前]': { 核心DNA: '蓝发' },
+        '叶秋·花朝[当前]': { 本名: '叶秋', 核心DNA: '金发' }
+    });
+    assert.equal(d.formGroups().get('贝莉卡·韦尔').length, 2);
+    const hits = d.pickSendRecords('贝莉卡·韦尔·花朝走来。');
+    assert.equal(hits.length, 1);
+    assert.match(hits[0].content, /蓝发/);
+    assert.equal(d.pickSendRecords('贝莉卡来了。')[0].name, '贝莉卡·韦尔·山海[当前]');
+    assert.equal(d.normalizeFormName('贝莉卡·韦尔·觉醒'), '贝莉卡·韦尔·觉醒[当前]');
+});
+
+test('Atlas changes only the named wardrobe for this request and the send log mirrors the filtered prompt', () => {
+    const d = archive({
+        林秋: { 姓名: '林秋', 核心DNA: '蓝眼睛', 服装DNA: '白衬衣', 服装串: 'white shirt', '当前衣着/装扮': '银色背心' },
+        林秋雨: { 姓名: '林秋雨', 服装串: 'red dress' }
+    });
+    const records = d.pickSendRecords('林秋与林秋雨');
+    const header = '【剧组造型与衣柜锁定令（优先级高于末尾原始DNA）】\n- 林秋：';
+    for (const directive of ['[👙待定妆泳装] @need_wardrobe_save=swimsuit', '@need_wardrobe_save=erotic', '[👗衣柜已锁定(base)] uniform']) {
+        const log = [];
+        const text = d.buildSendBlock(records, header + directive, log);
+        assert.doesNotMatch(text, /白衬衣|white shirt|银色背心/);
+        assert.match(text, /蓝眼睛/);
+        assert.match(text, /red dress/);
+        assert.doesNotMatch(log.find(row => row.name === '林秋').content, /white shirt/);
+    }
+    for (const directive of ['🛡️锁原装', '[🎭皮套已锁定] foo', '@need_wardrobe_save=base']) {
+        assert.match(d.buildSendBlock(records, header + directive), /white shirt/);
+    }
+    assert.match(d.buildSendBlock(records, '普通正文\n- 林秋：@need_wardrobe_save=swimsuit'), /white shirt/);
+    assert.equal(d.currentEntries().林秋.服装串, 'white shirt');
+});
+
+test('manual prompt reads fresh characters and outfits without changing the chosen keys', () => {
+    const d = fixture({ genChars: ['A'], genOutfits: ['外套'] });
+    const host = d.settings['st-chatu8'] = { characterPresets: { A: { nameCN: '兰兰' } }, outfitPresets: { 外套: { owner: '兰兰' } } };
+    assert.equal(d.buildGenPrompt('chars').chars[0].name, '兰兰');
+    host.characterPresets = { A: { nameCN: '青雨' } };
+    host.outfitPresets = { 外套: { owner: '青雨' } };
+    assert.equal(d.buildGenPrompt('mix').outs[0].owner, '青雨');
+    assert.equal(d.buildGenPrompt('chars').chars[0].name, '青雨');
+    delete host.characterPresets.A;
+    assert.equal(d.buildGenPrompt('chars').chars.length, 0);
+    assert.equal(d.S.genChars.join(), 'A');
+});
+
+test('an explicit form never changes the clothes of another person in the same sentence', () => {
+    const d = archive(Object.fromEntries(['林秋', '小雨', '梨'].flatMap(name => [
+        [name + '·冬装[非当前]', { 核心DNA: '冬装' }],
+        [name + '·常服[当前]', { 核心DNA: '常服' }],
+    ])));
+    const sent = d.pickSendRecords('林秋·冬装和小雨打招呼。');
+    assert.deepEqual(Array.from(sent, r => r.name), ['林秋·冬装[非当前]', '小雨·常服[当前]']);
+    assert.equal(d.pickSendRecords('梨·冬装走来。')[0].name, '梨·冬装[非当前]');
+});
+
+test('photo prompt and preview follow the actual chat even when the selected name is unchanged', () => {
+    const d = fixture({ followMode: 'chat', records: {
+        'A.png::one': { entries: { 云岚: { 外貌串: 'brown eyes' } } },
+        'A.png::two': { entries: { 云岚: { 外貌串: 'green eyes' } } },
+    } });
+    const nodes = {
+        photoPrompt: { value: '' }, photoCount: {}, photoPick: {}, photoInfo: {}, photoSave: {},
+        photoImg: { style: {}, removeAttribute(key) { delete this[key]; } }, photoEmpty: { style: {} },
+        photoChar: { value: '', dataset: {}, set innerHTML(html) { this.value = html.match(/value="([^"]*)"/)[1]; } }
+    };
+    const tab = { querySelector: selector => nodes[selector.match(/"([^"]+)"/)[1]] };
+    d.document.querySelector = () => tab;
+    d.renderPhotoChars();
+    assert.equal(nodes.photoPrompt.value, 'brown eyes');
+    nodes.photoPrompt.value = 'my edit';
+    nodes.photoImg.src = 'old';
+    d.renderPhotoChars();
+    assert.equal(nodes.photoPrompt.value, 'my edit');
+    d.ctx.chatId = 'two';
+    d.renderPhotoChars();
+    assert.equal(nodes.photoPrompt.value, 'green eyes');
+    assert.equal(nodes.photoImg.src, undefined);
+    assert.equal(nodes.photoSave.disabled, true);
+    d.ctx.chatId = 'empty';
+    d.renderPhotoChars();
+    assert.equal(nodes.photoPrompt.value, '');
+    assert.equal(nodes.photoCount.textContent, '0');
+    assert.doesNotMatch(nodes.photoPick.innerHTML, /green eyes/);
 });

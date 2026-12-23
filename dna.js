@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.1';
+const DNA_VERSION = '3.1.2';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -708,7 +708,7 @@ function splitClauses(v) {
 function splitFormsFromRecord(profile) {
     const name = String(profile['姓名'] || '').trim();
     if (!name) return null;
-    const fi = formInfo(name);
+    const fi = formInfo(name, profile);
     /* 姓名里已经有形态名 → 本来就是分开的，不用拆 */
     if (fi.form) return null;
 
@@ -788,8 +788,8 @@ function guessFormName(text) {
    爱丽丝·魔法少女 → 爱丽丝·魔法少女[当前]
    爱丽丝 → 爱丽丝（不动）
    已经有 [当前]/[非当前] 标记的原样保留。 */
-function normalizeFormName(name, tagIfMissing) {
-    const fi = formInfo(name);
+function normalizeFormName(name, tagIfMissing, profile) {
+    const fi = formInfo(name, profile);
     if (!fi.form) return String(name || '').trim();
     /* 已有标记就不动 */
     if (fi.tag) return String(name || '').trim();
@@ -804,7 +804,7 @@ function saveProfile(profile, floor) {
     /* 同一角色的 [当前] 只能有一个。
        注意 saveProfile 是逐条调用的，同批信息拿不到，所以直接查档案库：
        这个本名已经有一条 [当前] 了，新的形态就只能当 [非当前]。 */
-    const batchBase = formInfo(String(profile['姓名'] || '')).base;
+    const batchBase = formInfo(profile['姓名'], profile).base;
     let curTaken = (formGroups().get(batchBase) || []).some((x) => x.info.isCurrent);
     for (let i = 0; i < list.length; i++) {
         const p = list[i];
@@ -817,10 +817,10 @@ function saveProfile(profile, floor) {
             p['本名'] = i === 0 ? base : '';
         }
         /* 姓名规范成标准形态格式，档案库里看起来才整齐 */
-        const fixed = normalizeFormName(p['姓名'], curTaken ? '非当前' : '当前');
+        const fixed = normalizeFormName(p['姓名'], curTaken ? '非当前' : '当前', p);
         if (fixed && fixed !== String(p['姓名'] || '').trim()) {
             p['姓名'] = fixed;
-            const nf = formInfo(fixed);
+            const nf = formInfo(fixed, p);
             if (nf.form && nf.isCurrent) {
                 curTaken = true;
                 if (!String(p['本名'] || '').trim()) p['本名'] = nf.base;
@@ -901,13 +901,13 @@ function saveRecord(profile, floor) {
     const curLib = bucket(cardKey(), true);
     /* 这条已经是全局角色：更新也要更新那一份，不然当前库会另外长出一条影子档案 */
     const b = !curLib.entries[name] && globalBoxOn() && globalEntries()[name] ? bucket(SHARED, true) : curLib;
-    const fi = formInfo(name);
+    const fi = formInfo(name, profile);
     /* 形态档案：同一角色同一形态只留一条。标记变了（[当前] ↔ [非当前]）也算同一条，
        以这次的新内容为准，旧名字那条退场，避免同一个形态在库里出现两份。
        v2.9.29：AI 换一种写法（「A」/「A [当前]」/「A（当前）」/「A·原形[当前]」）也是同一个人的同一个形态，
        不能当成新角色再建一条——以前只认「本名·形态名」精确相等，所以库里会冒出两个 A。 */
     const nameKey = (n) => {
-        const o = formInfo(n);
+        const o = formInfo(n, n === name ? profile : b.entries[n]);
         return o.base.replace(/\s+/g, '') + '·' + String(o.form || '').replace(/\s+/g, '');
     };
     const myKey = nameKey(name);
@@ -919,7 +919,7 @@ function saveRecord(profile, floor) {
         if (!sameName && !fi.form) {
             /* ② 这次没写形态名、只多了个标记：库里那条纯本名就是它 */
             sameName = Object.keys(b.entries).find((k) => {
-                const o = formInfo(k);
+                const o = formInfo(k, b.entries[k]);
                 return o.base === fi.base && !o.form;
             }) || '';
         }
@@ -927,7 +927,7 @@ function saveRecord(profile, floor) {
             /* ③ 库里本体已经被写成「A·原形[当前]」这种默认形态名 → 也认它，
                不然 AI 下次只写「A」就又冒出一条 */
             sameName = Object.keys(b.entries).find((k) => {
-                const o = formInfo(k);
+                const o = formInfo(k, b.entries[k]);
                 return o.base === fi.base && (o.form === '原形' || o.form === '本体');
             }) || '';
         }
@@ -935,7 +935,7 @@ function saveRecord(profile, floor) {
            别把好好的「A」改成「A [当前]」这种没意义的写法 */
         /* 本次没有真正的形态名：命中纯本名 → 用回原名；命中的是「·原形」这种默认包装 → 归一成纯本名，
            免得库里留下「A [当前]」这种没意义的写法 */
-        if (sameName && !fi.form) name = formInfo(sameName).form ? fi.base : sameName;
+        if (sameName && !fi.form) name = formInfo(sameName, b.entries[sameName]).form ? fi.base : sameName;
     }
     const old = b.entries[name] || (sameName ? b.entries[sameName] : null);
     /* 锁定的档案：AI 一律不许改（自动记录 / 手动生成都会走到这里被挡住） */
@@ -980,7 +980,7 @@ function saveRecord(profile, floor) {
     b.card = (b === curLib) ? cardLabel() : '全局角色库';
     b.updated = Date.now();
     /* 新的这条是 [当前] → 同组其它 [当前] 自动让位 */
-    if (fi.isForm && fi.isCurrent) enforceOneCurrent(fi.base, name);
+    if (fi.isCurrent && (fi.form || !fi.base.includes('·'))) enforceOneCurrent(fi.base, name);
     return old ? 'updated' : 'created';
 }
 
@@ -1265,27 +1265,9 @@ function pickOldRecords(text, limit) {
         out.push({ name, content: content.length > room ? content.slice(0, room) + '……' : content });
         used += Math.min(content.length, room);
     };
-    /* 正文里可能称呼到这个角色的说法：本名 + 档案「别称」栏里列的别名。
-       正文只写小名 / 外号 / 西式称呼也算这个角色出场，跟预设里「用别称称呼也算出场」的收录规则对齐。 */
-    const calledIn = (base, list) => {
-        const names = [base];
-        for (const x of list) {
-            const rec = entries[x.name];
-            const al = String((rec && rec['别称']) || '');
-            for (const a of al.split(/[、,，;；/|\s]+/)) {
-                const v = String(a || '').trim();
-                if (v.length >= 2 && names.indexOf(v) < 0) names.push(v);
-            }
-        }
-        return names.some((n) => t.indexOf(n) >= 0);
-    };
-    /* 按「本名」分组找：正文写「爱丽丝」也算命中「爱丽丝·魔法少女[当前]」 */
-    for (const [base, list] of formGroups()) {
-        if (base.length < 2) continue;
-        if (!calledIn(base, list)) continue;
+    for (const [base, list, hits] of mentionedGroups(t, entries)) {
         /* 多形态角色只提交一个形态的全文：正文点名了哪个就发哪个，否则发 [当前]。
            其它形态只报名字，不占字数——让 AI 知道它们存在，别重复新建。 */
-        const hits = list.filter((x) => x.info.form && !x.info.isSealed && t.indexOf(x.info.form) >= 0);
         const target = hits.length
             ? hits[hits.length - 1]
             : (list.find((x) => x.info.isCurrent) || list.find((x) => !x.info.form) || list[0]);
@@ -1595,7 +1577,7 @@ const FIELD_RULES = [
     "旧档案缺这两串时，按现有核心DNA、服装DNA一次性拼装补齐后锁定。"
 ];
 
-const ORIGINAL_ONLY = '【建档范围】只收录原创角色及其形态。跳过明确来自已有作品的同人角色，不能仅凭重名判定。没有符合条件的角色时输出空数组 []。不生成作品或角色来源标签。';
+const ORIGINAL_ONLY = '【建档范围】只收录原创角色及其形态。跳过明确来自已有作品的同人角色，不能仅凭重名判定。西式姓名中的中点属于全名，不要把姓氏标为形态。真实形态追加在完整姓名之后，并标明当前状态。没有符合条件的角色时输出空数组 []。不生成作品或角色来源标签。';
 
 function batchPrompt(text, pack) {
     const origins = (pack && pack.origins) || [];
@@ -1649,12 +1631,13 @@ function batchPrompt(text, pack) {
     return lines.join('\n');
 }
 
-function buildContent(profile, sendOnly) {
+function buildContent(profile, sendOnly, omitClothes = false) {
     const lines = [];
     for (const k of tplFields()) {
         /* sendOnly：这条是发出去给 AI 看的，勾掉的字段就不带（复制档案走全量，不受影响）
            姓名被勾掉也不影响 AI 认人：档案块的标题本来就写着名字 */
         if (sendOnly && !sendFieldOn(k)) continue;
+        if (omitClothes && /^(?:当前衣着[／/]装扮|当前衣着|衣着|服装|服装DNA|服装串|[上下]半身服装(?:串)?|服装提示词)$/i.test(k)) continue;
         const v = String(profile[k] == null ? '' : profile[k]).trim();
         if (!v) continue;   /* 旧档案缺的新字段不占行 */
         lines.push(k + '：' + v);
@@ -4924,7 +4907,7 @@ function estimateTokens(text) {
      爱丽丝·魔法少女[当前]   ← 当前正在用的形态
      爱丽丝·魔法少女[非当前] ← 别的形态，留着不删
    下面这个函数把这些名字拆成「本名 + 形态名 + 标记」，发送和列表都靠它归组。 */
-function formInfo(name) {
+function formInfo(name, rec, paired = false) {
     const raw = String(name == null ? '' : name).trim();
     let tag = '';
     let body = raw;
@@ -4933,24 +4916,21 @@ function formInfo(name) {
         tag = m[1];
         body = raw.slice(0, raw.length - m[0].length).trim();
     }
-    let parts = body.split('·');
-    let base = (parts[0] || '').trim() || raw;
-    let form = parts.slice(1).join('·').trim();
-    /* AI 常把形态写成括号：爱丽丝（魔法少女形态）/ 爱丽丝【兽化】/ 爱丽丝(变身)
-       这种也要认成形态，否则会当成一个全新角色单独躺一条，两种外形就分不开了。 */
-    if (!form) {
-        const bm = body.match(/^(.+?)\s*[（(【\[]\s*(.+?)\s*[）)】\]]$/);
-        if (bm) {
-            const inner = String(bm[2] || '').trim();
-            if (inner && /^(当前|非当前|永久封印)$/.test(inner)) {
-                /* 括号里写的就是形态标记：A（当前）/ A【非当前】也一样认，不然会被当成另一个角色 */
-                tag = inner;
-                body = String(bm[1] || '').trim() || body;
-                base = body || base;
-            } else if (inner) {
-                base = String(bm[1] || '').trim() || base;
-                form = inner.replace(/形态$/, '').trim();
-            }
+    let base = body, form = '';
+    // 中点也可能是姓名的一部分。只拆最末一段，保留「贝莉卡·韦尔·战斗」的完整本名。
+    const suffix = body.match(/^(.+)·([^·]+)$/);
+    const bracket = body.match(/^(.+?)[（(【\[]([^）)】\]]+)[）)】\]]$/);
+    if (bracket) {
+        base = bracket[1].trim();
+        form = bracket[2].trim().replace(/形态$/, '');
+        if (/^(当前|非当前|永久封印)$/.test(form)) { tag = form; form = ''; }
+    } else if (suffix) {
+        const prefix = suffix[1].trim(), tail = suffix[2].trim();
+        const declared = String(rec?.['本名'] || '').trim();
+        const known = /^(?:日常|默认|普通|常服|魔法少女|便服|冬装|夏装|白天|夜间|夜晚|战斗|觉醒|幼年|成年|人形|兽形|兽化|本体|原形|原初|变身|黑化|睡衣|泳装|伪装|形态\d+)$|形态$/.test(tail);
+        if (declared !== body && (known || paired || declared === prefix || tail === (rec?.['形态'] || rec?.form))) {
+            base = prefix;
+            form = tail;
         }
     }
     return {
@@ -4958,7 +4938,7 @@ function formInfo(name) {
         base,                       /* 本名：爱丽丝 */
         form,                       /* 形态名：魔法少女（没有形态时为空） */
         tag,                        /* 当前 / 非当前 / 永久封印 / 空 */
-        isForm: parts.length > 1 || !!form || !!tag,
+        isForm: !!form || !!tag,
         isCurrent: tag === '当前',
         isSealed: tag === '永久封印'
     };
@@ -4966,9 +4946,17 @@ function formInfo(name) {
 
 /* 把档案名按本名分组：爱丽丝 → 它的全部形态（当前形态排最前） */
 function formGroups(entries = currentEntries()) {
+    // 兼容自定义形态名。只有同一本名同时存在当前和非当前/封印标记时才据此分组。
+    const flags = new Map(), bases = new Map();
+    for (const name of Object.keys(entries)) {
+        const m = name.match(/^(.+)·([^·]+?)\s*\[(当前|非当前|永久封印)\]$/);
+        if (!m || entries[name]?.['本名'] === retagName(name, '')) continue;
+        bases.set(name, m[1]);
+        flags.set(m[1], (flags.get(m[1]) || 0) | (m[3] === '当前' ? 1 : 2));
+    }
     const map = new Map();
     for (const name of Object.keys(entries)) {
-        const info = formInfo(name);
+        const info = formInfo(name, entries[name], flags.get(bases.get(name)) === 3);
         if (!map.has(info.base)) map.set(info.base, []);
         map.get(info.base).push({ name, info });
     }
@@ -5031,13 +5019,9 @@ function autoSwitchForms(text) {
     const t = String(text || '');
     if (!t) return [];
     const out = [];
-    for (const [base, list] of formGroups()) {
+    for (const [base, list, hits] of mentionedGroups(t, currentEntries())) {
         if (list.length < 2) continue;
-        if (t.indexOf(base) < 0 && !aliasHit(t, list, currentEntries())) continue;
-        const hits = list
-            .filter((x) => x.info.form && !x.info.isSealed && t.indexOf(x.info.form) >= 0)
-            .sort((a, b) => t.lastIndexOf(b.info.form) - t.lastIndexOf(a.info.form));
-        const target = hits[0];
+        const target = hits.at(-1);
         if (!target || target.info.isCurrent) continue;
         const changed = setCurrentForm(base, target.name);
         if (changed.length) out.push({ base, form: target.info.form, changed });
@@ -5189,39 +5173,56 @@ function aliasMerge(oldVal, newVal) {
     return out.join(ALIAS_SEP);
 }
 
-/* 正文里有没有提到这一组里某个档案的别称（单字别称太容易误伤，跳过） */
-/* 同一个别称挂在两个以上角色身上时，它已经无法区分是谁了
-   （「妈妈」被两个人占着，正文一出现就会双命中）。
-   这种别称留在档案里给人看没问题，但不能再拿来判定"文里提到了谁"。 */
-let ALIAS_SHARED = null;
-function sharedAliasSet() {
-    const entries = currentEntries();
-    const seen = new Map();
-    for (const n of Object.keys(entries)) {
-        const rec = entries[n];
-        if (!rec) continue;
-        for (const a of aliasSplit(rec[ALIAS_FIELD])) {
-            if (a.length < 2) continue;
-            seen.set(a, (seen.get(a) || 0) + 1);
+// 建档回读、自动切换、发送生图共用一次匹配规则。全名优先，重名简称和别称不能猜人。
+function mentionedGroups(text, entries, includeForced = false) {
+    const groups = formGroups(entries);
+    const owners = new Map();
+    const register = (word, base) => {
+        if (word.length < 2) return;
+        if (!owners.has(word)) owners.set(word, base);
+        else if (owners.get(word) !== base) owners.set(word, '');
+    };
+    for (const [base, list] of groups) {
+        for (const x of list) {
+            if (x.info.isSealed) continue;
+            for (const alias of aliasSplit(entries[x.name]?.[ALIAS_FIELD])) register(alias, base);
+        }
+        if (base.includes('·')) register(base.split('·')[0].trim(), base);
+    }
+    // 全名与明确的形态名优先于别称。把已匹配的全称移出正文，
+    // 避免「林秋·冬装」让同场的另一位角色也自动切到冬装。
+    const forms = new Map(), explicit = new Set(), seen = new Set();
+    for (const [base, group] of groups) {
+        if (base.length >= 2) owners.set(base, base);
+        for (const x of group) {
+            if (!x.info.form) continue;
+            const full = retagName(x.name, '');
+            owners.set(full, x.info.isSealed ? '' : base);
+            forms.set(full, x.name);
         }
     }
-    const out = new Set();
-    for (const [a, c] of seen) if (c > 1) out.add(a);
-    return out;
-}
-
-function aliasHit(text, list, entries) {
-    const t = String(text || '');
-    if (!t || !Array.isArray(list)) return false;
-    const shared = ALIAS_SHARED || (ALIAS_SHARED = sharedAliasSet());
-    for (const x of list) {
-        const rec = (entries || {})[x.name];
-        if (!rec) continue;
-        for (const a of aliasSplit(rec[ALIAS_FIELD])) {
-            if (a.length >= 2 && !shared.has(a) && t.indexOf(a) >= 0) return true;
+    let rest = text;
+    for (const word of [...owners.keys()].sort((a, b) => b.length - a.length)) {
+        if (!rest.includes(word)) continue;
+        const base = owners.get(word);
+        const parts = rest.split(word);
+        if (base && parts.slice(1).some(tail => !tail.startsWith('·'))) {
+            seen.add(base);
+            if (forms.has(word)) explicit.add(forms.get(word));
         }
+        rest = parts.join(' ');
     }
-    return false;
+    const result = [];
+    for (const [base, group] of groups) {
+        const list = group.filter(x => !x.info.isSealed);
+        if (!list.length) continue;
+        const mentioned = seen.has(base);
+        if (!mentioned && !(includeForced && list.some(x => entries[x.name]?._forceSend))) continue;
+        const hits = list.filter(x => x.info.form && (explicit.has(x.name) || rest.includes(x.info.form)))
+            .sort((a, b) => text.lastIndexOf(a.info.form) - text.lastIndexOf(b.info.form));
+        result.push([base, list, hits, mentioned]);
+    }
+    return result;
 }
 
 /* 老档案里已经录进去的泛称别称（妈妈、老板…）一次性摘掉，
@@ -5248,7 +5249,6 @@ function sanitizeAliases() {
     }
     if (changed) {
         saveSettings(true);
-        ALIAS_SHARED = null;
         log('别称清掉了 ' + changed + ' 份档案里的关系 / 职业泛称' +
             (removed.length ? ('（' + removed.slice(0, 8).join('、') + (removed.length > 8 ? '…' : '') + '）') : '') +
             '：这类称呼谁都能用，不能当别称');
@@ -5420,24 +5420,16 @@ function bindAliasBan(tab) {
 }
 
 function pickSendRecords(text) {
-    ALIAS_SHARED = null;   /* 别称可能刚被改过，重算一次「哪些别称被多人共用」 */
     const entries = currentEntries();
-    const all = false;   /* 发送范围设置已删掉：固定只发正文里被提到的角色（外加勾了「强制发送」的） */
-    const t = String(text || '');
-    const groups = formGroups();
     const out = [];
     /* 按「本名」分组判断，正文提到本名就算这个角色出场，
        然后只发一个形态：正文点名了某个形态就发那个，否则发 [当前] 那个。
        这样「日常黑发洋装」和「变身后粉发战斗服」不会同时塞给 AI 打架。 */
-    for (const [base, list] of groups) {
-        /* 勾了强制发送的那几条：不看正文，每次都带上 */
-        const forced = list.filter((x) => { const r = entries[x.name]; return !!(r && r._forceSend); });
-        if (base.length < 2 && !forced.length) continue;
-        const mentioned = all || t.indexOf(base) >= 0 || aliasHit(t, list, entries) || forced.length > 0;
-        const formHits = list.filter((x) => x.info.form && !x.info.isSealed && t.indexOf(x.info.form) >= 0);
-        if (!mentioned && !formHits.length) continue;
+    for (const [base, list, formHits, mentioned] of mentionedGroups(String(text || ''), entries, true)) {
+        const forced = list.filter(x => entries[x.name]._forceSend);
         let pick;
-        if (formHits.length) {
+        if (!mentioned) pick = [];
+        else if (formHits.length) {
             pick = formHits;                                   /* 正文点名了形态 */
         } else {
             const cur = list.find((x) => x.info.isCurrent);     /* 当前形态 */
@@ -5451,7 +5443,7 @@ function pickSendRecords(text) {
         for (const x of forced) { if (pick.indexOf(x) < 0) pick.push(x); }
         for (const x of pick) {
             const content = buildContent(entries[x.name], true);
-            if (content) out.push({ name: x.name, content, form: x.info.form });
+            if (content) out.push({ name: x.name, content, form: x.info.form, base });
         }
     }
     return out;
@@ -5473,16 +5465,45 @@ function recordFloor(floor) {
     return true;
 }
 
-function buildSendBlock(recs, promptText = '') {
+// 只识别图鉴中转书的逐人指令。首轮待定妆时还没有「衣柜已锁定」标志。
+function atlasWardrobe(promptText) {
+    const clothes = new Set();
+    let inside = false, hasFace = false;
+    for (const line of promptText.split(/\r?\n/)) {
+        if (line.includes('【剧组造型与衣柜锁定令')) { inside = true; continue; }
+        if (!inside || !line.trim()) continue;
+        const row = line.match(/^\s*-\s+(.+?)：(.+)$/);
+        if (!row) { inside = false; continue; }
+        const instruction = row[2];
+        if (/皮套已锁定|真同人本尊/.test(instruction)) hasFace = true;
+        // 「锁原装」和首次记录原装仍需原始服装资料；图鉴已有固定套装时以固定套装为准。
+        if (instruction.includes('衣柜已锁定') ||
+            (!instruction.includes('锁原装') && /@need_wardrobe_save=(?:swimsuit|erotic)\b/.test(instruction))) {
+            clothes.add(row[1].trim());
+        }
+    }
+    return { clothes, hasFace };
+}
+
+function buildSendBlock(recs, promptText = '', sent = []) {
     if (!recs.length) return '';
-    // 仅在本轮实际包含图鉴衣柜指令时让已锁定的对应部位优先，未选角者沿用原始 DNA。
-    const hasWardrobe = promptText.includes('【剧组造型与衣柜锁定令') &&
-        /皮套已锁定|衣柜已锁定|真同人本尊/.test(promptText);
-    const header = hasWardrobe
-        ? '【角色 DNA 档案】同名角色已锁定的皮套或本尊外貌、已锁定的衣柜服装按本轮图鉴指令执行，相应部分不叠加原始外貌或服装。其余特征和未锁定角色严格遵循以下档案。'
+    const { clothes, hasFace } = atlasWardrobe(promptText);
+    const entries = clothes.size ? currentEntries() : {};
+    const counts = new Map();
+    for (const r of recs) counts.set(r.base, (counts.get(r.base) || 0) + 1);
+    const header = hasFace || clothes.size
+        ? '【角色 DNA 档案】同名角色已锁定的皮套或本尊外貌、已锁定或待定妆的换装按本轮图鉴指令执行，相应部分不叠加原始外貌或服装。其余特征和未指定换装角色的服装严格遵循以下档案。'
         : '【以下角色已登记 DNA 档案，写这一段时必须严格照此设定，不得改写】';
+    for (const r of recs) {
+        const name = retagName(r.name, '');
+        const change = clothes.has(name) || (clothes.has(r.base) && counts.get(r.base) === 1);
+        if (change && entries[r.name]) {
+            const body = buildContent(entries[r.name], true, true);
+            sent.push({ ...r, content: '本轮服装按图鉴衣柜指令执行。' + (body ? '\n' + body : '') });
+        } else sent.push(r);
+    }
     return header + '\n\n' +
-        recs.map((r) => '▍' + r.name + '\n' + r.content).join('\n\n') +
+        sent.map((r) => '▍' + r.name + '\n' + r.content).join('\n\n') +
         '\n\n【DNA 档案到此为止】';
 }
 
@@ -5723,8 +5744,9 @@ function onSendData(kind, data) {
         const bodyText = data.sceneDnaText || sendBodyText();
         const recs = pickSendRecords(bodyText || baseText);
         if (!recs.length) return;
-        const block = buildSendBlock(recs, baseText);
-        const dnaRows = recs.map((r) => ({
+        const sent = [];
+        const block = buildSendBlock(recs, baseText, sent);
+        const dnaRows = sent.map((r) => ({
             name: r.name,
             tokens: estimateTokens('▍' + r.name + '\n' + r.content),
             /* 正文留着：界面上点角色名要能展开看这次到底发了哪些字段 */
@@ -6202,11 +6224,14 @@ function setBusy(busy, label) {
 }
 
 // 请求期间切换角色、存档或分库模式，不能把旧对话里的角色写进新档案。
+function archiveIdentity() {
+    return JSON.stringify([activeCardIdentity(), chatStoreId(), followMode()]);
+}
+
 function archiveGuard() {
-    const identity = () => JSON.stringify([activeCardIdentity(), chatStoreId(), followMode()]);
-    const started = identity();
+    const started = archiveIdentity();
     return () => {
-        if (identity() !== started) throw new Error('角色卡、存档或分库已切换，本次建档已停止。');
+        if (archiveIdentity() !== started) throw new Error('角色卡、存档或分库已切换，本次建档已停止。');
     };
 }
 
@@ -6652,17 +6677,33 @@ function renderPhotoChars() {
     if (!sel) return;
     const list = photoEntries();
     if (cnt) cnt.textContent = String(list.length);
-    const keep = String(sel.value || '');
-    if (!list.length) {
-        sel.innerHTML = '<option value="">档案库还是空的，先去记一条</option>';
-        return;
-    }
-    sel.innerHTML = list.map((x) => '<option value="' + esc(x.key) + '">' + esc(x.name) + '</option>').join('');
-    if (keep && list.some((x) => x.key === keep)) sel.value = keep;
+    const context = archiveIdentity();
+    const changed = sel.dataset.archive !== context;
+    const keep = changed ? '' : sel.value;
+    sel.dataset.archive = context;
+    sel.innerHTML = list.length
+        ? list.map(x => '<option value="' + esc(x.key) + '">' + esc(x.name) + '</option>').join('')
+        : '<option value="">档案库还是空的，先去记一条</option>';
+    if (keep && list.some(x => x.key === keep)) sel.value = keep;
     renderPhotoPick();
-    /* 提示词还空着就顺手补一份 */
     const ta = tab.querySelector('[data-dna="photoPrompt"]');
-    if (ta && !String(ta.value || '').trim()) photoFillPrompt();
+    if (changed || keep !== sel.value || !list.length) {
+        clearPhotoPreview(tab);
+        photoFillPrompt();
+    } else if (ta && !ta.value.trim()) photoFillPrompt();
+}
+
+// 照片请求仍由原来的监听器收尾，不让迟到的响应落到新卡或同名角色上。
+let photoEpoch = 0;
+function clearPhotoPreview(tab) {
+    photoEpoch++;
+    photoLast = null;
+    const img = tab.querySelector('[data-dna="photoImg"]');
+    img.removeAttribute('src');
+    img.style.display = 'none';
+    tab.querySelector('[data-dna="photoEmpty"]').style.display = '';
+    tab.querySelector('[data-dna="photoSave"]').disabled = true;
+    tab.querySelector('[data-dna="photoInfo"]').textContent = '还没生成';
 }
 
 function photoFillPrompt() {
@@ -6690,6 +6731,14 @@ function onPhotoGen() {
     if (!tab) return;
     if (photoBusy) { toast('上一张还在生成，等它回来', 'error'); return; }
     const ta = tab.querySelector('[data-dna="photoPrompt"]');
+    const context = archiveIdentity();
+    if (tab.querySelector('[data-dna="photoChar"]').dataset.archive !== context) {
+        renderPhotoChars();
+        toast('已切换档案库，请确认角色和提示词后再生成');
+        return;
+    }
+    const epoch = photoEpoch;
+    const stale = () => epoch !== photoEpoch || context !== archiveIdentity();
     const prompt = String((ta && ta.value) || '').trim();
     if (!prompt) { toast('提示词还是空的：先选个角色，或者自己写一句', 'error'); return; }
     let es = null;
@@ -6710,6 +6759,7 @@ function onPhotoGen() {
     const onRes = (data) => {
         if (!data || String(data.id == null ? '' : data.id) !== id) return;
         finish();
+        if (stale()) return;
         if (!data.success || !data.imageData) {
             const why = data.error || '渠道没给图片，看看生图渠道开着没';
             if (info) info.textContent = '生成失败：' + why;
@@ -6735,6 +6785,7 @@ function onPhotoGen() {
     photoTimer = setTimeout(() => {
         if (!photoBusy) return;
         finish();
+        if (stale()) return;
         if (info) info.textContent = '等了 180 秒没等到结果，可能渠道卡住了或者没开生图';
         toast('等太久没等到图片，看看智绘姬的生图渠道开着没', 'error');
     }, PHOTO_TIMEOUT);
@@ -7696,6 +7747,18 @@ function renderGenEntries() {
 }
 
 /* ---------- 渲染：角色列表 ---------- */
+function readGenPresets() {
+    genCharsCache = chatu8CharPresets();
+    genOutfitsCache = chatu8OutfitPresets();
+}
+
+function refreshGenPresets() {
+    readGenPresets();
+    renderGenChars();
+    renderGenOutfits();
+    renderGenInfo();
+}
+
 function renderGenChars() {
     const box = document.querySelector('#dna-tab [data-dna="genCharList"]');
     if (!box) return;
@@ -7994,6 +8057,7 @@ function buildGenText(mode, entries, chars, outs, txt) {
    'mix' = 组合生成（世界书 / 角色 / 服装按勾选组合） */
 function buildGenPrompt(mode, txtOverride) {
     const m = genMode(mode);
+    if (m === 'chars' || m === 'mix') readGenPresets();
     const entries = (m === 'world' || m === 'mix') ? pickedGenEntries() : [];
     const chars = (m === 'chars' || m === 'mix') ? pickedGenChars() : [];
     const outs = (m === 'mix') ? pickedGenOutfits() : [];
@@ -8375,12 +8439,8 @@ async function loadGenSource() {
         renderGenInfo();
         return;
     }
-    genCharsCache = chatu8CharPresets();
-    genOutfitsCache = chatu8OutfitPresets();
     renderGenEntries();
-    renderGenChars();
-    renderGenOutfits();
-    renderGenInfo();
+    refreshGenPresets();
 }
 
 /* ============================ 发送数据：挑世界书条目 → 【世界书数据】 ============================ */
@@ -8849,6 +8909,9 @@ function injectIntoChatu8() {
         content.querySelectorAll(':scope > .st-chatu8-tab-content').forEach((d) => d.classList.remove('active'));
         tab.classList.add('active');
         bindPanel();
+        const sub = tab.querySelector('#dna-tab')?.dataset.sub;
+        if (sub === 'gen') refreshGenPresets();
+        if (sub === 'photo') renderPhotoChars();
         renderList();
         renderTemplateUI();
     });
@@ -9477,9 +9540,10 @@ function bindPanel() {
         subTabs.forEach((b) => b.classList.toggle('active', b.dataset.dnaTab === name));
         subPanels.forEach((p) => p.classList.toggle('active', p.dataset.dnaPanel === name));
         tab.dataset.sub = name;
+        if (name === 'gen') refreshGenPresets();
         /* 角色照片：切过去就重新拉一遍档案库（别的地方刚记完也能看到） */
         if (name === 'photo') {
-            try { renderPhotoChars(true); } catch (e) { /* 档案库还没准备好就先空着 */ }
+            try { renderPhotoChars(); } catch (e) { /* 档案库还没准备好就先空着 */ }
         }
         /* 发送数据：切过去再读一遍世界书（用户可能刚在酒馆里加了新书 / 新条目） */
         if (name === 'send') {
@@ -9502,7 +9566,7 @@ function bindPanel() {
     {
         const q = (n) => tab.querySelector('[data-dna="' + n + '"]');
         const selEl = q('photoChar');
-        if (selEl) selEl.onchange = () => { renderPhotoPick(); photoFillPrompt(); };
+        if (selEl) selEl.onchange = () => { clearPhotoPreview(tab); renderPhotoPick(); photoFillPrompt(); };
         /* 勾选框是动态生成的，事件挂在容器上（容器节点本身不会被换掉） */
         const pickBox = q('photoPick');
         if (pickBox) pickBox.onchange = (e) => {
@@ -9618,6 +9682,7 @@ function bindPanel() {
             const v = String(fmSel.value || '');
             if (FOLLOW_MODES.indexOf(v) < 0) return;
             S.followMode = v;
+            renderPhotoChars();
             saveSettings(true);
             selected = null;
             updateDerivedUI();
@@ -10051,7 +10116,8 @@ function bindPanel() {
            发送数据本来只挑「正文点名的形态，没有就挑 [当前]」，所以切完立刻生效。 */
         if (e.target.closest('[data-act="formcur"]')) {
             e.stopPropagation();
-            const fi = formInfo(name);
+            const fi = [...formGroups(lib.entries).values()].flat().find(x => x.name === name)?.info;
+            if (!fi) return;
             if (record._locked) { toast('「' + name + '」已锁定，先解锁再切换形态', 'error'); return; }
             const changed = setCurrentForm(fi.base, name, lib.entries);
             if (!changed.length) { toast('没有可切换的形态'); return; }
@@ -10137,7 +10203,7 @@ function bindPanel() {
             const nowCur = changed.filter((c) => c.to.indexOf('[当前]') >= 0)[0];
             selected = nowCur ? nowCur.to : selected;
             renderList();
-            const fname = formInfo(nm).form || '本体';
+            const fname = formInfo(nm, null, true).form || '本体';
             toast('「' + base + '」的当前形态已切到「' + fname + '」');
             log('手动切换形态：' + base + ' → ' + fname + '（[当前] 已移过去）');
             return;
@@ -10683,7 +10749,6 @@ function openRecordEditor(name, lib = libOfName(name)) {
         rec._updated = Date.now();
         lib.updated = Date.now();
         saveSettings(true);
-        ALIAS_SHARED = null;
         dnaModalClose();
         renderList();
         log('已编辑档案「' + nm + '」：' + changed + ' 个字段有改动'
@@ -11312,14 +11377,14 @@ function cdStart(reason) {
     if (CD.timer) return;
     CD.timer = setInterval(() => {
         // Some SillyTavern versions only emit CHAT_CHANGED when the chat ID changes.
-        if (lastArchiveCard !== activeCardIdentity()) onChatChanged();
+        if (lastArchiveContext !== archiveIdentity()) onChatChanged();
         cdTick();
     }, 2000);
 }
 
-let lastArchiveCard;
+let lastArchiveContext;
 function onChatChanged() {
-    lastArchiveCard = activeCardIdentity();
+    lastArchiveContext = archiveIdentity();
     cdStart('chat');
     selected = null;
     renderList();
@@ -11334,6 +11399,7 @@ function onChatChanged() {
         try {
             const cur = document.querySelector('#dna-tab');
             if (!cur) return;
+            renderPhotoChars();
             if (cur.dataset.sub === 'send') await loadSendSource();
         } catch (e) { /* 页签还没挂上就算了 */ }
     })();
@@ -11382,7 +11448,7 @@ function boot() {
 
     /* 楼层倒计时：消息落地后补一次（让这一层尽快算进去），另有 2 秒轮询兜底 */
     eventSource.on(event_types.MESSAGE_RECEIVED, () => { setTimeout(cdTick, 400); });
-    lastArchiveCard = activeCardIdentity();
+    lastArchiveContext = archiveIdentity();
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     cdStart();
     /* 启动时先按当前角色卡对一次世界书 */
