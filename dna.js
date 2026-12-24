@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.2';
+const DNA_VERSION = '3.1.3';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -5523,24 +5523,21 @@ function appendToPrompt(prompt, block) {
 }
 
 /* ------------------------------ 发送数据用的「最新正文」 ------------------------------ */
-/* 发送数据要按「最新一层正文」里提到的角色来挑档案。
-   原来拿整条 prompt 文本去匹配（历史楼层、角色卡里出现的名字会一起命中，不该发的也发了）。
-   这段正文还要先过智绘姬的正则：collectChatText 内部会串行走它的正则管道，
-   但正则管道是异步的、发送钩子是同步的，所以这里预先算好缓存，钩子里同步取。 */
-let LAST_BODY = { text: '', floor: -1, at: 0 };
+/* 未提供目标正文的旧请求仍可使用最新回复。发送钩子是同步的，提前缓存正则结果。 */
+let LAST_BODY = null;
 let LAST_BODY_RUN = null;
 
 /* 同步取最新一层 AI 回复的原文与楼层号（钩子里要用，不能 await） */
 function latestBodySync() {
     try {
-        const ctx = SillyTavern.getContext();
+        const ctx = getContext();
         const chat = ctx && ctx.chat;
         if (!Array.isArray(chat)) return { text: '', floor: -1 };
         for (let i = chat.length - 1; i >= 0; i--) {
             const m = chat[i];
             if (!m || m.is_user || m.is_system) continue;
             const t = String(m.mes || m.message || '').trim();
-            if (t) return { text: t, floor: i };
+            if (t) return { text: t, floor: i, message: m };
         }
     } catch (e) { /* 拿不到就算了 */ }
     return { text: '', floor: -1 };
@@ -5549,16 +5546,13 @@ function latestBodySync() {
 /* 把最新一层正文过一遍智绘姬正则后缓存起来（异步，AI 出新楼层时调） */
 function refreshLastBody() {
     if (LAST_BODY_RUN) return LAST_BODY_RUN;
+    const original = latestBodySync();
+    if (!original.message) return;
     LAST_BODY_RUN = (async () => {
         try {
             const bag = await collectChatText(1);
             const text = String((bag && bag.text) || '').trim();
-            if (!text) return;
-            LAST_BODY = {
-                text,
-                floor: (bag && typeof bag.to === 'number') ? bag.to : -1,
-                at: Date.now()
-            };
+            if (text && bag.to === original.floor) LAST_BODY = { ...original, cleaned: text };
         } catch (e) {
             /* 正则 / 采集挂了就保持上一份，钩子里会退回原文 */
         } finally {
@@ -5571,9 +5565,33 @@ function refreshLastBody() {
 /* 发送时真正用来匹配角色名的正文：优先用「同一楼层的正则版」，否则用原文并顺手刷新缓存 */
 function sendBodyText() {
     const now = latestBodySync();
-    if (now.floor >= 0 && LAST_BODY.floor === now.floor && LAST_BODY.text) return LAST_BODY.text;
+    if (LAST_BODY && LAST_BODY.message === now.message && LAST_BODY.floor === now.floor &&
+        LAST_BODY.text === now.text) return LAST_BODY.cleaned;
     if (now.text) { refreshLastBody(); return now.text; }
     return '';
+}
+
+function dnaMatchSource(kind, data, promptText) {
+    if (data.sceneDnaText?.trim()) return { text: data.sceneDnaText, source: '选区所在楼层与前文' };
+    if (kind === 'image_gen' || kind === 'visual_mat_prep') {
+        // 正则过滤后可能是空串，此时也不应引入其他楼层的人物。
+        if (typeof data.targetDnaText === 'string') return { text: data.targetDnaText, source: '目标楼层正文' };
+        // 兼容只传楼层号或待编译源文本的旧请求。空值不能被转换成第 0 楼。
+        const id = data.floorId;
+        if ((typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) ||
+            (typeof id === 'string' && /^\d+$/.test(id))) {
+            const msg = getContext().chat?.[Number(id)];
+            const text = String(msg?.mes || msg?.message || '').trim();
+            if (text && !msg.is_user && !msg.is_system) return { text, source: '指定楼层原文' };
+        }
+        let pending = '';
+        for (const m of promptText.matchAll(/<待编译源文本>([\s\S]*?)<\/待编译源文本>/g)) {
+            if (m[1].trim()) pending = m[1].trim();
+        }
+        if (pending) return { text: pending, source: '待编译源文本' };
+    }
+    const latest = sendBodyText();
+    return latest ? { text: latest, source: '最新正文' } : { text: promptText, source: '整条请求' };
 }
 
 /* ------------------------------ 请求组成（最近一次发送） ------------------------------ */
@@ -5740,9 +5758,8 @@ function onSendData(kind, data) {
         const baseTokens = estimateTokens(baseText);
         /* 拆解要在追加 DNA 之前做，否则 DNA 会被算进「本层输入」里 */
         const parts = breakdownPrompt(data.prompt);
-        /* 选区请求按目标楼层与前文匹配，常规请求沿用最新正文。 */
-        const bodyText = data.sceneDnaText || sendBodyText();
-        const recs = pickSendRecords(bodyText || baseText);
+        const { text: bodyText, source } = dnaMatchSource(kind, data, baseText);
+        const recs = pickSendRecords(bodyText);
         if (!recs.length) return;
         const sent = [];
         const block = buildSendBlock(recs, baseText, sent);
@@ -5756,7 +5773,7 @@ function onSendData(kind, data) {
         sendStamp.add(data.prompt);
         const tokens = estimateTokens(block);
         log('发送数据 · ' + (SEND_LABELS[kind] || kind) + '：按' +
-            (bodyText ? (data.sceneDnaText ? '选区所在楼层与前文（' : '最新正文（') + bodyText.length + ' 字，已过智绘姬正则）' : '整条请求') +
+            source + '（' + bodyText.length + ' 字）' +
             '匹配到 ' + recs.length + ' 份 DNA（' + recs.map((r) => r.name).join('、') + '），'
             + tokens + ' token；请求合计 ' + (baseTokens + tokens) + ' token');
         REQ_BREAK = {
@@ -11508,6 +11525,16 @@ function initDnaFloorButtons() {
     }).observe(chat, { childList: true, subtree: true });
 }
 
+// 未在目标正文出现的强制发送档案和封印形态不占彩蛋名额。
+function dnaEggRoles(body) {
+    if (!S.enabled || !S.sendEnabled) return [];
+    const entries = currentEntries();
+    return mentionedGroups(body, entries).map(([base, list]) => ({
+        name: base,
+        aliases: list.flatMap(x => [retagName(x.name, ''), ...aliasSplit(entries[x.name]?.[ALIAS_FIELD])])
+    }));
+}
+
 export function initializeDna(adapters) {
     if (window.__stChatu8DnaLoaded || typeof window.__DNA_RECORD_FLOOR__ === 'function') return;
     chatu8Adapters = adapters;
@@ -11518,4 +11545,5 @@ export function initializeDna(adapters) {
     initDnaFloorButtons();
     setTimeout(() => checkDnaUpdate(false), 8000);
     setInterval(() => checkDnaUpdate(false), 6 * 60 * 60 * 1000);
+    return dnaEggRoles;
 }

@@ -180,10 +180,16 @@ export function initAtlasEggs(shortcut, options) {
   const draw = bar.querySelector(".ch-egg-dice");
   const lock = bar.querySelector(".ch-egg-lock");
   const details = shortcut.querySelector(".ch-egg-details");
+  const castToggle = details.querySelector(".ch-egg-cast-toggle");
+  castToggle?.addEventListener("change", () => {
+    options.setCastRotation(castToggle.checked);
+    notify("success", castToggle.checked ? "已开启彩蛋主演轮换，下次生成标签生效" : "已关闭彩蛋主演轮换");
+  });
   let api, modal, unsubscribe, locked = null, busy = false;
   const getApi = () => window.FanworkAtlasAPI?.egg ?? null;
 
   function renderDetails() {
+    if (castToggle) castToggle.checked = options.getCastRotation();
     const list = api.getActiveBundle();
     const title = document.createElement("strong");
     title.textContent = list.length ? `当前彩蛋 · ${list.length} 条` : "尚未抽取彩蛋";

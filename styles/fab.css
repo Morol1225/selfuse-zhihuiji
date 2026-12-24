@@ -506,6 +506,23 @@
     line-height: 1.45;
 }
 
+.ch-egg-details .ch-egg-cast {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 4px 0;
+    padding: 8px;
+    cursor: pointer;
+    border-radius: 8px;
+    background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.ch-egg-cast small {
+    display: block;
+    margin-top: 2px;
+    opacity: .8;
+}
+
 .ch-egg-list section {
     padding: 8px;
     border-top: 1px solid var(--st-chatu8-border-color, #bbb);

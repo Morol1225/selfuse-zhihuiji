@@ -1,4 +1,5 @@
 import { initAtlasEggs } from "./atlas-eggs.js";
+import { planEggCast } from "./egg-cast.js";
 import { createNovelAIGuard, delayWithSignal, GUARD_KEY, submitNovelAI } from "./novelai-guard.js";
 import { allowPromptSize, applySize, estimateAnlas, populateSizes, quoteText, refreshSizeQuote } from "./novelai-resolution.js";
 import { bindSceneImages, chooseScenes, markedSceneBody, readSceneTotal, sceneInsertPosition, sceneInstructions } from "./scene-selection.js";
@@ -2449,6 +2450,7 @@ var init_config = __esm({
     };
     defaultThemes = themePresets;
     defaultSettings = {
+      eggCastRotation: false,
       theme_id: "\u9ED8\u8BA4-\u591C\u95F4",
       themes: defaultThemes,
       generate_btn_style: "\u9ED8\u8BA4",
@@ -17171,6 +17173,11 @@ function initFabPreciseReference(fab) {
   window.addEventListener("resize", schedulePosition);
   if (eggBar && draw && details) initAtlasEggs(shortcut, {
     refresh, showPanel: showEggPanel, getWorldBookConfig, getWorldEntries,
+    getCastRotation: () => getSettings().eggCastRotation === true,
+    setCastRotation(enabled) {
+      getSettings().eggCastRotation = enabled;
+      saveSettingsDebounced6();
+    },
     getChatKey: () => {
       const ctx = getContext();
       return JSON.stringify([ctx.groupId, ctx.characterId, ctx.chatId || ctx.getCurrentChatId?.()]);
@@ -21008,7 +21015,9 @@ function clearWorldVars() {
   worldVars = {};
 }
 async function processWorldBooksWithTrigger(contextElements) {
-  const structuredData = await processWorldBooksWithTriggerStructured(contextElements);
+  return formatTriggeredBooks(await processWorldBooksWithTriggerStructured(contextElements));
+}
+function formatTriggeredBooks(structuredData) {
   let finalContent = structuredData.map((item) => {
     const content = item.entries.map((e) => e.content).filter((c) => c && c.trim()).join("\n\n");
     return `=== ${item.worldName} ===
@@ -32755,7 +32764,7 @@ function inspectCharacterListTrigger(triggerText) {
     missing
   };
 }
-function generateCharacterListText(triggerText = null) {
+function generateCharacterListText(triggerText = null, roles = null) {
   const settings3 = extension_settings26[extensionName];
   const enablePresetId = settings3.characterEnablePresetId;
   const enablePreset = settings3.characterEnablePresets?.[enablePresetId];
@@ -32802,6 +32811,10 @@ function generateCharacterListText(triggerText = null) {
     );
     if (rendered.trim()) {
       characterList.push(rendered);
+      if (roles) {
+        const aliases = [character.nameCN, character.nameEN].filter(Boolean).flatMap(v => v.split("|"));
+        if (aliases.length) roles.push({ name: aliases[0], aliases });
+      }
     }
   }
   return characterList.length > 0 ? characterList.join("\n\n") : "\uFF08\u6682\u65E0\u88AB\u89E6\u53D1\u7684\u89D2\u8272\uFF09";
@@ -40790,7 +40803,7 @@ function LLM_EXECUTE(prompt2, { timeoutMs = 6e5 } = {}) {
     }, timeoutMs);
   });
 }
-function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText } = {}) {
+function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText } = {}) {
   return new Promise((resolve, reject) => {
     const executeRequestId = generateRequestId7();
     const timer = debugTimer("llmRequest.LLM_IMAGE_GEN", "\u6B63\u6587\u56FE\u7247\u751F\u6210 LLM \u8BF7\u6C42");
@@ -40844,7 +40857,7 @@ function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText } = {}) {
       }
     };
     eventSource18.on(eventNames.LLM_IMAGE_GEN_RESPONSE, executeResponseHandler);
-    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, { prompt: prompt2, id: executeRequestId, sceneDnaText });
+    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, { prompt: prompt2, id: executeRequestId, sceneDnaText, targetDnaText });
     debugLog("llmRequest.LLM_IMAGE_GEN", "\u5DF2\u53D1\u9001\u8BF7\u6C42\u4E8B\u4EF6\uFF0C\u7B49\u5F85\u54CD\u5E94", {
       \u4E8B\u4EF6\u540D: eventNames.LLM_IMAGE_GEN_REQUEST
     });
@@ -40860,7 +40873,7 @@ function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText } = {}) {
     }, timeoutMs);
   });
 }
-function LLM_VISUAL_MAT_PREP(prompt2, { timeoutMs = 6e5 } = {}) {
+function LLM_VISUAL_MAT_PREP(prompt2, { timeoutMs = 6e5, targetDnaText } = {}) {
   return new Promise((resolve, reject) => {
     const executeRequestId = generateRequestId7();
     const timer = debugTimer("llmRequest.LLM_VISUAL_MAT_PREP", "\u89C6\u6750\u51C6\u5907 LLM \u8BF7\u6C42");
@@ -40894,7 +40907,7 @@ function LLM_VISUAL_MAT_PREP(prompt2, { timeoutMs = 6e5 } = {}) {
       }
     };
     eventSource18.on(eventNames.LLM_VISUAL_MAT_PREP_RESPONSE, executeResponseHandler);
-    eventSource18.emit(eventNames.LLM_VISUAL_MAT_PREP_REQUEST, { prompt: prompt2, id: executeRequestId });
+    eventSource18.emit(eventNames.LLM_VISUAL_MAT_PREP_REQUEST, { prompt: prompt2, id: executeRequestId, targetDnaText });
     timeoutTimer = setTimeout(() => {
       cleanup();
       eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
@@ -42250,6 +42263,9 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
   const contextElements = scene?.texts ?? await getElContext(el, historyDepth, { keepImageTagInHistory });
   contextTimer.end(`\u83B7\u53D6\u5230 ${contextElements?.length || 0} \u6761\u4E0A\u4E0B\u6587`);
   const nowtxt = contextElements[contextElements.length - 1];
+  const rotateCast = requestType === "image_gen" && extension_settings41[extensionName]?.eggCastRotation === true;
+  const enabledRoles = rotateCast ? [] : null;
+  let books = [];
   let triggeredContent = "";
   if (contextElements) {
     const triggerElements = userDemand ? [...contextElements, userDemand] : contextElements;
@@ -42257,7 +42273,8 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
       \u89E6\u53D1\u6587\u672C\u6761\u6570: triggerElements.length
     });
     const wbTimer = debugTimer("processWorldBooksWithTrigger", "\u4E16\u754C\u4E66\u89E6\u53D1\u5904\u7406");
-    triggeredContent = await processWorldBooksWithTrigger(triggerElements);
+    books = await processWorldBooksWithTriggerStructured(triggerElements);
+    triggeredContent = formatTriggeredBooks(books);
     wbTimer.end(`\u89E6\u53D1\u5185\u5BB9\u957F\u5EA6: ${triggeredContent?.length || 0}`);
     if (triggeredContent) {
       debugLog("handlePromptRequest", "\u4E16\u754C\u4E66\u89E6\u53D1\u5185\u5BB9\u5DF2\u83B7\u53D6", {
@@ -42297,7 +42314,7 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
   if (!promt || promt.length === 0) {
     throw new Error(`\u672A\u80FD\u83B7\u53D6\u5230\u63D0\u793A\u8BCD\uFF0C\u8BF7\u68C0\u67E5 LLM \u8BBE\u7F6E\u4E2D"${title}"\u7684\u4E0A\u4E0B\u6587\u9884\u8BBE\u914D\u7F6E`);
   }
-  const characterListText = generateCharacterListText(characterTriggerText);
+  const characterListText = generateCharacterListText(characterTriggerText, enabledRoles);
   const outfitEnableListText = generateOutfitEnableListText();
   const commonCharacterListText = generateCommonCharacterListText();
   debugLog(requestType, "\u751F\u6210\u89D2\u8272/\u670D\u88C5\u5217\u8868", {
@@ -42450,8 +42467,24 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     if (!replacedVariables.has("{{上下文}}") && contextData.context) instruction += "\n前文：\n" + contextData.context;
     promt.push({ role: "user", content: instruction });
   }
-  updateCombinedPrompt(promt, diagnosticText);
   const isRegexTestMode = extension_settings41[extensionName]?.regexTestMode ?? false;
+  if (rotateCast) {
+    try {
+      const plan = planEggCast({
+        books, api: window.FanworkAtlasAPI?.egg, body: nowtxt, prompt: promt, preview: isRegexTestMode,
+        chatKey: JSON.stringify([context.groupId, context.characterId, context.chatId || context.getCurrentChatId?.()]),
+        roles: () => [...(getDnaEggRoles?.(nowtxt) || []),
+          ...(replacedVariables.has("{{角色启用列表}}") ? enabledRoles : [])]
+      });
+      if (plan) {
+        promt.push({ role: "user", content: plan.instruction });
+        addLog("[彩蛋主演轮换] " + plan.summary);
+      }
+    } catch (err) {
+      console.warn("[彩蛋主演轮换] 无法核对图鉴彩蛋，沿用原请求", err);
+    }
+  }
+  updateCombinedPrompt(promt, diagnosticText);
   if (isRegexTestMode) {
     debugBranch(requestType, "\u6B63\u5219\u6D4B\u8BD5\u6A21\u5F0F - \u505C\u6B62LLM\u8BF7\u6C42", true);
     toastr.info("\u{1F9EA} \u6B63\u5219\u6D4B\u8BD5\u6A21\u5F0F\u5DF2\u542F\u7528\uFF1A\u5DF2\u505C\u6B62 LLM \u8BF7\u6C42\uFF0C\u4EC5\u5C55\u793A\u6700\u7EC8 Prompt");
@@ -42488,7 +42521,12 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     let llmResponse;
     try {
       scene?.assertCurrent();
-      llmResponse = await llmFunction(promt, { timeoutMs: 6e5, sceneDnaText: scene?.texts.join("\n") });
+      // DNA 复用本次请求的正文快照。重试期间即使聊天新增楼层，匹配目标也不变。
+      llmResponse = await llmFunction(promt, {
+        timeoutMs: 6e5,
+        sceneDnaText: scene?.texts.join("\n"),
+        targetDnaText: nowtxt
+      });
     } catch (llmErr) {
       llmTimer.end("LLM \u8BF7\u6C42\u5F02\u5E38\u5931\u8D25");
       if (llmErr?.name === "AbortError" || llmErr?.message?.includes("aborted") || llmErr?.message?.includes("Request aborted")) {
@@ -120195,6 +120233,7 @@ async function main() {
   });
   await checkForUpdates2();
 }
+let getDnaEggRoles;
 async function loadDnaIntegration() {
   const disabled = extension_settings119.disabledExtensions || [];
   const standaloneEnabled = Object.keys(extensionTypes).some(
@@ -120202,7 +120241,7 @@ async function loadDnaIntegration() {
   );
   if (standaloneEnabled || window.__stChatu8DnaLoaded || typeof window.__DNA_RECORD_FLOOR__ === "function") return;
   const { initializeDna } = await import("./dna.js");
-  initializeDna({
+  getDnaEggRoles = initializeDna({
     transformToolCallRequest,
     loadJSZip,
     vertex: {

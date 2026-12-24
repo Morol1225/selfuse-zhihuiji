@@ -16,7 +16,7 @@ function fixture(saved = {}) {
         document: { querySelector: () => null },
         fetch: async path => ({ ok: true, json: async () => JSON.parse(readFileSync(new URL(path), 'utf8')) }),
     };
-    return runInNewContext(source + '\n({S,document,renderPhotoChars,ctx:getContext(),settings:extension_settings, tplFields, tplDetailFields, ' +
+    return runInNewContext(source + '\n({S,document,LOG,onSendData,dnaMatchSource,refreshLastBody,dnaEggRoles,renderPhotoChars,ctx:getContext(),settings:extension_settings, tplFields, tplDetailFields, ' +
         'buildContent,buildRecordPrompt,buildSendBlock,parseProfileList,normalizeProfile,hasFanworkSource,' +
         'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,pickOldRecords,formGroups,autoSwitchForms,normalizeFormName,buildGenPrompt,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
 }
@@ -268,4 +268,67 @@ test('photo prompt and preview follow the actual chat even when the selected nam
     assert.equal(nodes.photoPrompt.value, '');
     assert.equal(nodes.photoCount.textContent, '0');
     assert.doesNotMatch(nodes.photoPick.innerHTML, /green eyes/);
+});
+
+function floorFixture() {
+    const d = fixture({ enabled: true, sendEnabled: true, useRegex: false, followMode: 'chat',
+        records: { 'A.png::one': { entries: {
+            云岚: { 姓名: '云岚', 别称: '小岚', 核心DNA: '瞳色{green eyes}' },
+            白露: { 姓名: '白露', 核心DNA: '瞳色{blue eyes}' },
+        } } } });
+    d.ctx.chat = [{ mes: '云岚进门' }, { mes: '小岚', is_user: true }, { mes: '白露离开' }];
+    return d;
+}
+
+test('direct generation and visual prep use the requested body, never names in history or the latest floor', () => {
+    const d = floorFixture();
+    for (const kind of ['image_gen', 'visual_mat_prep']) {
+        const data = { targetDnaText: '小岚进门', prompt: [{ role: 'user', content: '历史：白露离开' }] };
+        d.onSendData(kind, data);
+        d.onSendData(kind, data);
+        const sent = data.prompt[0].content;
+        assert.equal(sent.match(/green eyes/g)?.length, 1);
+        assert.doesNotMatch(sent, /blue eyes/);
+        assert.match(d.LOG.at(-1), /目标楼层正文/);
+    }
+    const empty = { targetDnaText: '', prompt: [{role: 'user', content: '白露'}] };
+    d.onSendData('image_gen', empty);
+    assert.equal(empty.prompt[0].content, '白露');
+});
+
+test('scene requests keep preceding names and legacy requests respect floor zero and pending sources', () => {
+    const d = floorFixture();
+    const data = { sceneDnaText: '云岚进门。\n她坐下。', targetDnaText: '她坐下。', prompt: [{role: 'user', content: '她坐下。'}] };
+    d.onSendData('image_gen', data);
+    assert.match(data.prompt[0].content, /green eyes/);
+    const pending = '<待编译源文本>旧示例</待编译源文本>\n<待编译源文本>正文</待编译源文本>';
+    const body = floorId => d.dnaMatchSource('image_gen', {floorId}, pending).text;
+    assert.equal(body('0'), '云岚进门');
+    assert.equal(body(0), '云岚进门');
+    for (const id of [null, '', false, undefined, 1, 2.5, -1, 500]) assert.equal(body(id), '正文');
+    assert.equal(d.dnaMatchSource('image_gen', {}, '').text, '白露离开');
+});
+
+test('same floor numbers cannot reuse DNA across chats or swipes', async () => {
+    const d = floorFixture();
+    await d.refreshLastBody();
+    d.ctx.chatId = 'other';
+    d.ctx.chat = [{mes:'a'}, {mes:'b'}, {mes:'小岚来了'}];
+    assert.equal(d.dnaMatchSource('image_gen', {}, '').text, '小岚来了');
+    await d.refreshLastBody();
+    d.ctx.chat[2].mes = '又改写了';
+    assert.equal(d.dnaMatchSource('image_gen', {}, '').text, '又改写了');
+});
+
+test('egg cast respects DNA aliases, send switch, sealed forms and unmentioned forced entries', () => {
+    const d = floorFixture();
+    const rows = d.currentEntries();
+    rows.白露._forceSend = true;
+    rows['青云·旧装[永久封印]'] = { 姓名:'青云·旧装[永久封印]', 本名:'青云' };
+    const roles = d.dnaEggRoles('小岚去找青云');
+    assert.equal(roles.length, 1);
+    assert.equal(roles[0].name, '云岚');
+    assert.ok(roles[0].aliases.includes('小岚'));
+    d.S.sendEnabled = false;
+    assert.equal(d.dnaEggRoles('小岚').length, 0);
 });
