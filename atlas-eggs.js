@@ -1,3 +1,5 @@
+import { parseEggCastRoster } from "./egg-cast.js";
+
 // Fanwork Atlas 6.6.1 exposes draws and snapshots, but not lock state or relay writes.
 const MODAL = "st_fanwork_greenlight_v1_modal";
 const BOOK = "【同人图鉴_动态绿灯】";
@@ -181,15 +183,121 @@ export function initAtlasEggs(shortcut, options) {
   const lock = bar.querySelector(".ch-egg-lock");
   const details = shortcut.querySelector(".ch-egg-details");
   const castToggle = details.querySelector(".ch-egg-cast-toggle");
-  castToggle?.addEventListener("change", () => {
-    options.setCastRotation(castToggle.checked);
-    notify("success", castToggle.checked ? "已开启彩蛋主演轮换，下次生成标签生效" : "已关闭彩蛋主演轮换");
-  });
+  const castBox = details.querySelector(".ch-egg-cast-box");
+  const castInput = details.querySelector(".ch-egg-cast-input");
+  const castClear = details.querySelector(".ch-egg-cast-clear");
+  const castChips = details.querySelector(".ch-egg-cast-chips");
+  const castHint = details.querySelector(".ch-egg-cast-hint");
   let api, modal, unsubscribe, locked = null, busy = false;
+  let candidatePool = [], candidateSeq = 0;
   const getApi = () => window.FanworkAtlasAPI?.egg ?? null;
 
-  function renderDetails() {
-    if (castToggle) castToggle.checked = options.getCastRotation();
+  function updateCastHint(roster) {
+    if (castClear) castClear.hidden = !roster.length;
+    if (castHint) {
+      castHint.textContent = roster.length
+        ? `已指定 ${roster.length} 人轮换单人彩蛋（未出场也可作番外），多人彩蛋保留原规则。`
+        : "留空按本层出场轮换；指定后仅限单人彩蛋，未出场也可作番外。";
+    }
+  }
+
+  function renderCastChips(roster = options.getCastRoster?.() || []) {
+    if (!castChips) return;
+    const selected = new Set(roster);
+    const allNames = [...new Set([...candidatePool, ...roster])];
+    castChips.hidden = !allNames.length;
+    castChips.replaceChildren(...allNames.map(name => {
+      const label = document.createElement("label");
+      label.className = "ch-egg-cast-chip";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = selected.has(name);
+      const text = document.createElement("span");
+      text.textContent = name;
+      box.addEventListener("change", () => {
+        const cur = parseEggCastRoster(castInput ? castInput.value : options.getCastRoster?.());
+        const next = box.checked
+          ? (cur.includes(name) ? cur : [...cur, name])
+          : cur.filter(item => item !== name);
+        options.setCastRoster?.(next);
+        if (castInput) castInput.value = next.join("、");
+        updateCastHint(next);
+        renderCastChips(next);
+        options.onLayout?.();
+      });
+      label.append(box, text);
+      return label;
+    }));
+  }
+
+  function syncCastControls(refreshCandidates = false) {
+    const enabled = options.getCastRotation();
+    if (castToggle) castToggle.checked = enabled;
+    if (castBox) castBox.hidden = !enabled;
+    const roster = parseEggCastRoster(options.getCastRoster?.());
+    if (castInput && document.activeElement !== castInput) {
+      castInput.value = roster.join("、");
+    }
+    updateCastHint(roster);
+    if (!enabled) return;
+    renderCastChips(roster);
+    if (refreshCandidates && options.getCastCandidates) {
+      const seq = ++candidateSeq;
+      const chat = options.getChatKey?.();
+      Promise.resolve(options.getCastCandidates()).then(names => {
+        if (seq !== candidateSeq || options.getChatKey?.() !== chat) return;
+        candidatePool = parseEggCastRoster(names);
+        renderCastChips(parseEggCastRoster(options.getCastRoster?.()));
+        options.onLayout?.();
+      }).catch(() => {});
+    }
+  }
+
+  castToggle?.addEventListener("change", () => {
+    options.setCastRotation(castToggle.checked);
+    syncCastControls(castToggle.checked);
+    options.onLayout?.();
+    notify("success", castToggle.checked ? "已开启彩蛋主演轮换，下次生成标签生效" : "已关闭彩蛋主演轮换");
+  });
+  castInput?.addEventListener("input", () => {
+    const next = parseEggCastRoster(castInput.value);
+    options.setCastRoster?.(next);
+    updateCastHint(next);
+    if (castChips) {
+      const selected = new Set(next);
+      for (const chip of castChips.querySelectorAll(".ch-egg-cast-chip")) {
+        const box = chip.querySelector("input");
+        const name = chip.querySelector("span")?.textContent || "";
+        if (box) box.checked = selected.has(name);
+      }
+    }
+  });
+  castInput?.addEventListener("blur", () => {
+    const next = parseEggCastRoster(castInput.value);
+    castInput.value = next.join("、");
+    options.setCastRoster?.(next);
+    updateCastHint(next);
+    renderCastChips(next);
+    options.onLayout?.();
+  });
+  castInput?.addEventListener("keydown", event => {
+    if (event.key === "Escape") return;
+    event.stopPropagation();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      castInput.blur();
+    }
+  });
+  castClear?.addEventListener("click", () => {
+    options.setCastRoster?.([]);
+    if (castInput) castInput.value = "";
+    updateCastHint([]);
+    renderCastChips([]);
+    options.onLayout?.();
+  });
+
+  function renderDetails(refreshCandidates = false) {
+    syncCastControls(refreshCandidates);
     const list = api.getActiveBundle();
     const title = document.createElement("strong");
     title.textContent = list.length ? `当前彩蛋 · ${list.length} 条` : "尚未抽取彩蛋";
@@ -223,7 +331,7 @@ export function initAtlasEggs(shortcut, options) {
     lock.title = locked === null ? "锁定或解锁当前彩蛋" : locked ? "解锁当前彩蛋" : "锁定当前彩蛋";
     lock.setAttribute("aria-pressed", locked === null ? "mixed" : String(locked));
     lock.firstElementChild.className = "fa-solid " + (locked ? "fa-lock" : "fa-lock-open");
-    if (!details.hidden) renderDetails();
+    if (!details.hidden) renderDetails(false);
   }
 
   const panelObserver = new MutationObserver(update);
@@ -294,8 +402,9 @@ export function initAtlasEggs(shortcut, options) {
   let hold, suppressClick = false;
   function preview() {
     if (!api || busy) return;
-    renderDetails();
-    showPanel(details.hidden);
+    const opening = details.hidden;
+    if (opening) renderDetails(true);
+    showPanel(opening);
   }
   draw.addEventListener("pointerdown", event => {
     if (!event.isPrimary || event.button !== 0) return;

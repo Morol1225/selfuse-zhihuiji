@@ -88,8 +88,8 @@ test("details cover both multi-character and modifier-only eggs", () => {
 
 test("the Atlas 6.6.1 capture handler does not mistake shortcut clicks for image requests", () => {
   const html = readFileSync(new URL("../settings.html", import.meta.url), "utf8");
-  const buttons = html.match(/<button[^>]*class="ch-egg-(?:dice|lock)"[^>]*>/g);
-  assert.equal(buttons.length, 2);
+  const buttons = html.match(/<button[^>]*class="ch-egg-(?:dice|lock|cast-clear)"[^>]*>[\s\S]*?<\/button>/g);
+  assert.equal(buttons.length, 3);
   for (const button of buttons) {
     assert.doesNotMatch(button, /(draw|gen|redraw|regen|paint|img|生图|重画|画图|插图|刷新)/i);
   }

@@ -8,29 +8,72 @@ function roleName(value) {
   return name && name.length <= 80 && !/[\r\n<>]/.test(name) ? name : "";
 }
 
-function castNames(body, entries, roles) {
+export function parseEggCastRoster(value) {
+  const raw = Array.isArray(value) ? value : String(value ?? "").split(/[、,，;；/|｜\r\n\t]+|\s{2,}/);
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const name = roleName(item);
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+function greenlightName(row) {
+  const keys = Array.isArray(row?.key) ? row.key : [];
+  if (row?.disable || !row?.content || keys.some(k => String(k).startsWith("__同人图鉴_"))) return "";
+  const name = roleName(row.comment?.replace(/^\[手动\]\s*/, ""));
+  return name && !/^[【\[]/.test(name) ? name : "";
+}
+
+function roleIndex(entries = [], roles = []) {
   const owners = new Map();
   const canonical = new Set();
+  function bindAlias(alias, name) {
+    const key = roleName(alias);
+    if (key.length < 2) return;
+    if (!owners.has(key)) owners.set(key, name);
+    else if (owners.get(key) !== name) owners.set(key, "");
+  }
   function add(name, aliases = []) {
     name = roleName(name);
     if (!name) return;
     canonical.add(name);
-    for (const alias of aliases) {
-      const key = roleName(alias);
-      if (key.length < 2) continue;
-      if (!owners.has(key)) owners.set(key, name);
-      else if (owners.get(key) !== name) owners.set(key, "");
-    }
+    for (const alias of aliases) bindAlias(alias, name);
+    if (name.includes("·")) bindAlias(name.split("·")[0], name);
   }
-  for (const { name, aliases } of roles) add(name, aliases);
-  for (const row of entries) {
-    const keys = Array.isArray(row.key) ? row.key : [];
-    if (!row.content || keys.some(k => String(k).startsWith("__同人图鉴_"))) continue;
-    const name = row.comment?.replace(/^\[手动\]\s*/, "").trim();
-    if (!name || /^[【\[]/.test(name)) continue;
-    add(name, keys);
+  for (const role of roles || []) if (role) add(role.name, role.aliases);
+  for (const row of entries || []) {
+    const name = greenlightName(row);
+    if (name) add(name, Array.isArray(row.key) ? row.key : []);
   }
   for (const name of canonical) owners.set(name, name);
+  return { owners, canonical };
+}
+
+export function collectEggCandidateNames({ entries = [], roles = [], wardrobeRoles = [] } = {}) {
+  const { owners, canonical } = roleIndex(entries, roles);
+  const seen = new Set();
+  const out = [];
+  const push = raw => {
+    const key = roleName(raw);
+    if (!key) return;
+    const resolved = owners.has(key) ? owners.get(key) : key;
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  };
+  for (const name of canonical) push(name);
+  for (const name of wardrobeRoles || []) push(name);
+  return out;
+}
+
+function castNames(body, entries, roles) {
+  const { owners } = roleIndex(entries, roles);
   // Match long names first, including ambiguous aliases which must not select either role.
   const found = new Set();
   let rest = body;
@@ -44,6 +87,30 @@ function castNames(body, entries, roles) {
   return [...found].sort();
 }
 
+function resolveSpecified(customRaw, entries, roles) {
+  const { owners } = roleIndex(entries, roles);
+  const names = [];
+  const ambiguous = [];
+  const seen = new Set();
+  for (const token of customRaw) {
+    if (owners.has(token)) {
+      const target = owners.get(token);
+      if (!target) {
+        ambiguous.push(token);
+        continue;
+      }
+      if (!seen.has(target)) {
+        seen.add(target);
+        names.push(target);
+      }
+    } else if (!seen.has(token)) {
+      seen.add(token);
+      names.push(token);
+    }
+  }
+  return { names, ambiguous };
+}
+
 function isGroup(item) {
   if (item.targetCharCount > 1 || item.charSlots?.length > 1) return true;
   const tags = (item.title + " " + item.tags).toLowerCase()
@@ -52,11 +119,19 @@ function isGroup(item) {
     || (/\b1girl\b/.test(tags) && /\b1boy\b/.test(tags));
 }
 
+function rememberTurn(chatKey, roster, next, preview) {
+  if (preview) return;
+  turns.delete(chatKey);
+  turns.set(chatKey, { roster, next });
+  if (turns.size > 32) turns.delete(turns.keys().next().value);
+}
+
 // Create one plan per prompt, outside the retry loop. A preview never advances the queue.
-export function planEggCast({ books, api, body, prompt, chatKey, roles, preview }) {
+export function planEggCast({ books, api, body, prompt, chatKey, roles, allRoles, specified, preview }) {
   const entries = books.find(b => b.worldName === BOOK)?.entries;
   const relay = entries?.find(e => e.key?.includes(EGG))?.content?.trim();
-  if (!relay || !body || !api?.getActiveBundle || !api.buildPayload || api.getCfg?.()?.enabled === false) return;
+  const customRaw = parseEggCastRoster(specified);
+  if (!relay || (!body && !customRaw.length) || !api?.getActiveBundle || !api.buildPayload || api.getCfg?.()?.enabled === false) return;
   const items = api.getActiveBundle();
   if (!items?.length || items.length > 5) return;
   const header = relay.split("\n", 1)[0].trim();
@@ -73,24 +148,170 @@ export function planEggCast({ books, api, body, prompt, chatKey, roles, preview 
     if (!isGroup(item)) singles.push(i + 1);
   }
   if (!singles.length) return;
-  const names = castNames(body, entries, roles());
+  if (customRaw.length) {
+    const { names, ambiguous } = resolveSpecified(customRaw, entries, (allRoles || roles)?.() || []);
+    if (!names.length) {
+      return {
+        instruction: "",
+        summary: "指定名单存在重名（" + ambiguous.join("、") + "），请改填全名",
+        leads: [],
+        specified: true
+      };
+    }
+    const prev = turns.get(chatKey);
+    const roster = JSON.stringify(["specified", ...names]);
+    const start = names.length === 1 ? 0 : (prev?.roster === roster ? prev.next : Math.floor(Math.random() * names.length));
+    const picked = singles.map((id, i) => [id, names[(start + i) % names.length]]);
+    const leads = [...new Set(picked.map(([, name]) => name))];
+    const summary = picked.map(([id, name]) => "#" + id + " → " + name).join("、");
+    rememberTurn(chatKey, roster, (start + singles.length) % names.length, preview);
+    const rules = [
+      "【彩蛋主演轮换】仅作用于本轮已有彩蛋。正片、选区、总张数、彩蛋顺序和输出格式不变。",
+      "单人彩蛋仅从指定名单（" + names.join("、") + "）中轮换主演，禁止改用名单外的本层出场人物。指定主演本层未出场时，允许直接作为番外单独出镜，不改写正片人物与剧情。",
+      "沿用各自的外貌和衣柜设定，不混用他人特征。多人彩蛋不受此单人名单限制，保留原规则、原人数与互动，不占单人轮次。",
+      "单人彩蛋编号对应主演（编号从第一条彩蛋开始）：" + summary + "。"
+    ];
+    return { instruction: rules.join("\n"), summary, leads, specified: true };
+  }
+  const names = castNames(body || "", entries, roles?.() || []);
   const rules = [
     "【彩蛋主演轮换】仅作用于本轮已有彩蛋。正片、选区、总张数、彩蛋顺序和输出格式不变。",
     "单人彩蛋从本层实际出场人物中轮流选主演，原创与同人机会相同。每人一次后才可重复，不按资料顺序默认选第一人。",
     "沿用各自的外貌和衣柜设定，不混用他人特征。多人彩蛋保留原人数与互动，不占单人轮次。明确指定的角色或人数优先。"
   ];
   let summary = "由模型按正文分配";
+  let leads = [];
   if (names.length >= 2) {
     const prev = turns.get(chatKey);
     const roster = JSON.stringify(names);
     const start = prev?.roster === roster ? prev.next : Math.floor(Math.random() * names.length);
-    summary = singles.map((id, i) => "#" + id + " → " + names[(start + i) % names.length]).join("、");
+    const picked = singles.map((id, i) => [id, names[(start + i) % names.length]]);
+    leads = [...new Set(picked.map(([, name]) => name))];
+    summary = picked.map(([id, name]) => "#" + id + " → " + name).join("、");
     rules.push("单人彩蛋编号对应主演（编号从第一条彩蛋开始）：" + summary + "。");
-    if (!preview) {
-      turns.delete(chatKey);
-      turns.set(chatKey, { roster, next: (start + singles.length) % names.length });
-      if (turns.size > 32) turns.delete(turns.keys().next().value);
+    rememberTurn(chatKey, roster, (start + singles.length) % names.length, preview);
+  }
+  return { instruction: rules.join("\n"), summary, leads, specified: false };
+}
+
+function existingWardrobeNames(promptText) {
+  const found = new Set();
+  let inside = false;
+  for (const line of String(promptText || "").split(/\r?\n/)) {
+    if (line.includes("【剧组造型与衣柜锁定令")) { inside = true; continue; }
+    if (!inside || !line.trim()) continue;
+    const row = line.match(/^\s*-\s+(.+?)：/);
+    if (!row) { inside = false; continue; }
+    found.add(row[1].trim());
+  }
+  return found;
+}
+
+// Read-only supplement for specified single-egg leads absent from this floor's triggered data.
+export async function resolveEggCameoContext({
+  atlas,
+  leads = [],
+  books = [],
+  dnaRoles = [],
+  promptText = "",
+  extraWorldEntries = [],
+  extraCharacterTexts = []
+} = {}) {
+  if (!leads.length) return "";
+  const entries = books.find(b => b.worldName === BOOK)?.entries || [];
+  const inGreenlight = new Set();
+  for (const row of entries) {
+    const name = greenlightName(row);
+    if (name) inGreenlight.add(name);
+  }
+  const inWardrobe = existingWardrobeNames(promptText);
+  const { canonical: dnaNames } = roleIndex([], dnaRoles);
+  const wardrobeLines = [];
+  const charBlocks = [];
+
+  for (const text of extraCharacterTexts) if (text?.trim()) charBlocks.push(text.trim());
+  for (const row of extraWorldEntries) if (row?.content?.trim()) charBlocks.push(row.content.trim());
+
+  if (atlas && typeof atlas === "object") {
+    let store = null;
+    try { store = await atlas.wardrobe?.loadChatStore?.(); } catch {}
+    const activeWorks = new Set();
+    try {
+      for (const hit of atlas.wardrobe?.getCurrentHits?.() || []) if (hit?.wtag) activeWorks.add(hit.wtag);
+      for (const r of Object.values(store?.roles || {})) {
+        if (r?.castStatus === "canon" && r.boundCanonCid && typeof atlas.searchChars === "function") {
+          for (const h of atlas.searchChars(r.boundCanonCid, 5) || []) {
+            if (h.cid === r.boundCanonCid && h.wtag) activeWorks.add(h.wtag);
+          }
+        }
+      }
+    } catch {}
+    const ws = (() => { try { return atlas.getWardrobeSettings?.() || {}; } catch { return {}; } })();
+
+    for (const lead of leads) {
+      const role = store?.roles?.[lead];
+      if (role && !inWardrobe.has(lead)) {
+        const isCanon = role.castStatus === "canon" && Boolean(role.boundCanonCid);
+        const parts = [];
+        try {
+          if (isCanon && !inGreenlight.has(lead)) {
+            const detail = await atlas.getCharDetail?.(role.boundCanonCid);
+            if (detail?.content?.trim()) charBlocks.push(`▍${lead}\n${detail.content.trim()}`);
+          } else if (!isCanon && role.castingPrimaryCid) {
+            const detail = await atlas.getCharDetail?.(role.castingPrimaryCid);
+            let skinTag = "";
+            if (detail && typeof detail.idx === "number" && typeof atlas.wardrobe?.readSkins === "function" && typeof atlas.wardrobe?.faceFor === "function") {
+              const skins = await atlas.wardrobe.readSkins([detail.idx]);
+              const hints = atlas.wardrobe.getRoleTraitHints?.(role) || {};
+              const plan = atlas.wardrobe.faceFor(role, hints, skins?.get?.(detail.idx), false);
+              if (plan?.positive && !plan.suspended) {
+                skinTag = "[🎭皮套已锁定] " + plan.positive + (plan.negative ? " | uc:" + plan.negative : "");
+              }
+            }
+            if (!skinTag && detail?.content?.trim()) {
+              skinTag = "[🎭皮套已锁定] " + detail.content.trim().split(/\r?\n/, 1)[0];
+            }
+            if (skinTag) parts.push(skinTag);
+          }
+          const choice = atlas.wardrobe?.outfitChoice?.(role, isCanon, null, ws.mode || "原装", ws.gender || "仅女角", 0);
+          const slot = choice?.slot || "base";
+          const outfitPrompt = role[slot + "Prompt"] && (role.lockedSlots?.[slot] || !role[slot + "Dirty"])
+            ? String(role[slot + "Prompt"]).trim()
+            : "";
+          if (outfitPrompt) parts.push(`[👗衣柜已锁定(${slot})] ${outfitPrompt}`);
+        } catch {}
+        if (parts.length) wardrobeLines.push(`- ${lead}：${parts.join("｜")}`);
+        continue;
+      }
+      if (!role && !inGreenlight.has(lead) && !dnaNames.has(lead)
+          && typeof atlas.searchChars === "function" && typeof atlas.getCharDetail === "function") {
+        try {
+          const q = lead.toLowerCase();
+          const hits = (atlas.searchChars(lead, 30) || []).filter(r =>
+            (String(r.name || "").toLowerCase() === q || (r.keys || []).some(k => String(k).toLowerCase() === q))
+            && !store?.mutedGreenlightNames?.[lead]
+            && !store?.blockedMatches?.[lead + "::" + r.cid]);
+          if (hits.length) {
+            const inWork = hits.filter(h => h.wtag && activeWorks.has(h.wtag));
+            const pool = inWork.length ? inWork : hits;
+            const cids = [...new Set(pool.map(h => h.cid).filter(Boolean))];
+            if (cids.length === 1) {
+              const detail = await atlas.getCharDetail(cids[0]);
+              if (detail?.content?.trim()) charBlocks.push(`▍${lead}\n${detail.content.trim()}`);
+            }
+          }
+        } catch {}
+      }
     }
   }
-  return { instruction: rules.join("\n"), summary };
+
+  const sections = [];
+  if (wardrobeLines.length) {
+    sections.push("【剧组造型与衣柜锁定令（彩蛋番外主演补充）】\n" + wardrobeLines.join("\n"));
+  }
+  if (charBlocks.length) {
+    sections.push("【彩蛋番外主演资料（仅用于本轮指定单人彩蛋，严禁混入正片与多人彩蛋）】\n" + charBlocks.join("\n\n"));
+  }
+  return sections.join("\n\n");
 }
+
