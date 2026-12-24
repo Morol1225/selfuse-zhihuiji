@@ -1,5 +1,5 @@
 import { initAtlasEggs } from "./atlas-eggs.js";
-import { planEggCast } from "./egg-cast.js";
+import { collectEggCandidateNames, parseEggCastRoster, planEggCast, resolveEggCameoContext } from "./egg-cast.js";
 import { createNovelAIGuard, delayWithSignal, GUARD_KEY, submitNovelAI } from "./novelai-guard.js";
 import { allowPromptSize, applySize, estimateAnlas, populateSizes, quoteText, refreshSizeQuote } from "./novelai-resolution.js";
 import { bindSceneImages, chooseScenes, markedSceneBody, readSceneTotal, sceneInsertPosition, sceneInstructions } from "./scene-selection.js";
@@ -2451,6 +2451,7 @@ var init_config = __esm({
     defaultThemes = themePresets;
     defaultSettings = {
       eggCastRotation: false,
+      eggCastRosterByChat: {},
       theme_id: "\u9ED8\u8BA4-\u591C\u95F4",
       themes: defaultThemes,
       generate_btn_style: "\u9ED8\u8BA4",
@@ -17057,11 +17058,12 @@ function initFabPreciseReference(fab) {
     shortcut.style.top = `${top}px`;
     for (const panel of [popover, details]) {
       if (!panel || panel.hidden) continue;
+      const limit = panel === details ? 340 : 280;
       const above = top - edge - gap;
       const below = viewportHeight - top - height - edge - gap;
-      const openAbove = below < Math.min(panel.scrollHeight, 280) && above > below;
+      const openAbove = below < Math.min(panel.scrollHeight, limit) && above > below;
       panel.dataset.side = openAbove ? "above" : "below";
-      panel.style.maxHeight = `${Math.min(280, Math.max(0, openAbove ? above : below))}px`;
+      panel.style.maxHeight = `${Math.min(limit, Math.max(0, openAbove ? above : below))}px`;
       panel.style.left = `${clampToViewport(left, panel.offsetWidth, viewportWidth) - left}px`;
     }
   }
@@ -17159,7 +17161,7 @@ function initFabPreciseReference(fab) {
     }
   });
   shortcut.addEventListener("focusout", (event) => {
-    if (!shortcut.contains(event.relatedTarget)) {
+    if (event.relatedTarget && !shortcut.contains(event.relatedTarget)) {
       closeGroups();
       showEggPanel(false);
     }
@@ -17172,15 +17174,37 @@ function initFabPreciseReference(fab) {
   }
   window.addEventListener("resize", schedulePosition);
   if (eggBar && draw && details) initAtlasEggs(shortcut, {
-    refresh, showPanel: showEggPanel, getWorldBookConfig, getWorldEntries,
+    refresh, showPanel: showEggPanel, onLayout: schedulePosition, getWorldBookConfig, getWorldEntries,
     getCastRotation: () => getSettings().eggCastRotation === true,
     setCastRotation(enabled) {
       getSettings().eggCastRotation = enabled;
       saveSettingsDebounced6();
     },
+    getCastRoster: () => getEggCastRoster(getSettings(), getContext()),
+    setCastRoster(names) {
+      setEggCastRoster(getSettings(), names, getContext());
+      saveSettingsDebounced6();
+    },
+    async getCastCandidates() {
+      let entries = [];
+      let store = null;
+      try {
+        const raw = await getWorldEntries("【同人图鉴_动态绿灯】");
+        if (raw) entries = Object.values(raw);
+      } catch {}
+      try {
+        store = await window.FanworkAtlasAPI?.wardrobe?.loadChatStore?.();
+      } catch {}
+      const wardrobeRoles = store?.roles ? Object.keys(store.roles) : [];
+      const roles = [
+        ...(getDnaEggRoles?.(null, { requireSend: false }) || []),
+        ...getEnabledCharacterRoles(getSettings())
+      ];
+      return collectEggCandidateNames({ entries, roles, wardrobeRoles });
+    },
     getChatKey: () => {
       const ctx = getContext();
-      return JSON.stringify([ctx.groupId, ctx.characterId, ctx.chatId || ctx.getCurrentChatId?.()]);
+      return getEggCastStoreKey(ctx) || JSON.stringify([ctx.groupId, ctx.characterId, ctx.chatId || ctx.getCurrentChatId?.()]);
     },
     notify: (kind, message) => toastr[kind](message, undefined, {
       escapeHtml: true,
@@ -32764,12 +32788,12 @@ function inspectCharacterListTrigger(triggerText) {
     missing
   };
 }
-function generateCharacterListText(triggerText = null, roles = null) {
+function generateCharacterListText(triggerText = null, roles = null, excludeTriggerText = null) {
   const settings3 = extension_settings26[extensionName];
   const enablePresetId = settings3.characterEnablePresetId;
   const enablePreset = settings3.characterEnablePresets?.[enablePresetId];
   if (!enablePreset || !Array.isArray(enablePreset.characters) || enablePreset.characters.length === 0) {
-    return "\uFF08\u6682\u65E0\u542F\u7528\u7684\u89D2\u8272\uFF09";
+    return excludeTriggerText !== null ? "" : "\uFF08\u6682\u65E0\u542F\u7528\u7684\u89D2\u8272\uFF09";
   }
   const templates = getActiveInjectionTemplates();
   const characterList = [];
@@ -32782,6 +32806,9 @@ function generateCharacterListText(triggerText = null, roles = null) {
       if (!isCharacterTriggered(character, triggerText)) {
         continue;
       }
+    }
+    if (excludeTriggerText !== null && isCharacterTriggered(character, excludeTriggerText)) {
+      continue;
     }
     const outfitsText = renderCharacterOutfitsText(
       character,
@@ -32817,7 +32844,51 @@ function generateCharacterListText(triggerText = null, roles = null) {
       }
     }
   }
+  if (excludeTriggerText !== null) {
+    return characterList.join("\n\n");
+  }
   return characterList.length > 0 ? characterList.join("\n\n") : "\uFF08\u6682\u65E0\u88AB\u89E6\u53D1\u7684\u89D2\u8272\uFF09";
+}
+function getEggCastStoreKey(ctx = getContext()) {
+  const chatId = ctx?.chatId || ctx?.getCurrentChatId?.();
+  if (!chatId) return "";
+  const card = ctx?.groupId
+    ? `group:${ctx.groupId}`
+    : (ctx?.characters?.[ctx.characterId]?.avatar || ctx?.characters?.[ctx.characterId]?.name || String(ctx?.characterId ?? ""));
+  return JSON.stringify([card, chatId]);
+}
+function getEggCastRoster(settings3, ctx = getContext()) {
+  const key = getEggCastStoreKey(ctx);
+  const map = settings3?.eggCastRosterByChat;
+  return key && map && Object.hasOwn(map, key) ? parseEggCastRoster(map[key]) : [];
+}
+function setEggCastRoster(settings3, names, ctx = getContext()) {
+  const key = getEggCastStoreKey(ctx);
+  if (!key || !settings3) return;
+  const parsed = parseEggCastRoster(names);
+  const next = Object.create(null);
+  for (const [k, v] of Object.entries(settings3.eggCastRosterByChat || {})) {
+    if (k !== key && Array.isArray(v) && v.length) next[k] = v;
+  }
+  if (parsed.length) next[key] = parsed;
+  const keys = Object.keys(next);
+  while (keys.length > 64) delete next[keys.shift()];
+  settings3.eggCastRosterByChat = { ...next };
+}
+function getEnabledCharacterRoles(settings3 = extension_settings26[extensionName]) {
+  const enablePresetId = settings3?.characterEnablePresetId;
+  const enablePreset = settings3?.characterEnablePresets?.[enablePresetId];
+  if (!enablePreset || !Array.isArray(enablePreset.characters)) return [];
+  const out = [];
+  for (const rawEntry of enablePreset.characters) {
+    const entry = normalizeCharacterEnableEntry(rawEntry);
+    const character = settings3.characterPresets?.[entry.characterPresetName];
+    if (!character) continue;
+    const aliases = [character.nameCN, character.nameEN].filter(Boolean)
+      .flatMap(v => v.split("|")).map(v => v.trim()).filter(Boolean);
+    if (aliases.length) out.push({ name: aliases[0], aliases });
+  }
+  return out;
 }
 function generateOutfitEnableListText() {
   const settings3 = extension_settings26[extensionName];
@@ -40803,7 +40874,7 @@ function LLM_EXECUTE(prompt2, { timeoutMs = 6e5 } = {}) {
     }, timeoutMs);
   });
 }
-function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText } = {}) {
+function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText, eggDnaNames } = {}) {
   return new Promise((resolve, reject) => {
     const executeRequestId = generateRequestId7();
     const timer = debugTimer("llmRequest.LLM_IMAGE_GEN", "\u6B63\u6587\u56FE\u7247\u751F\u6210 LLM \u8BF7\u6C42");
@@ -40857,7 +40928,7 @@ function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText }
       }
     };
     eventSource18.on(eventNames.LLM_IMAGE_GEN_RESPONSE, executeResponseHandler);
-    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, { prompt: prompt2, id: executeRequestId, sceneDnaText, targetDnaText });
+    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, { prompt: prompt2, id: executeRequestId, sceneDnaText, targetDnaText, eggDnaNames });
     debugLog("llmRequest.LLM_IMAGE_GEN", "\u5DF2\u53D1\u9001\u8BF7\u6C42\u4E8B\u4EF6\uFF0C\u7B49\u5F85\u54CD\u5E94", {
       \u4E8B\u4EF6\u540D: eventNames.LLM_IMAGE_GEN_REQUEST
     });
@@ -42468,16 +42539,58 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     promt.push({ role: "user", content: instruction });
   }
   const isRegexTestMode = extension_settings41[extensionName]?.regexTestMode ?? false;
+  let eggDnaNames;
   if (rotateCast) {
     try {
+      const settingsNow = extension_settings41[extensionName];
+      const specified = getEggCastRoster(settingsNow, context);
+      const dnaAllRoles = () => getDnaEggRoles?.(null) || [];
       const plan = planEggCast({
         books, api: window.FanworkAtlasAPI?.egg, body: nowtxt, prompt: promt, preview: isRegexTestMode,
-        chatKey: JSON.stringify([context.groupId, context.characterId, context.chatId || context.getCurrentChatId?.()]),
+        chatKey: getEggCastStoreKey(context) || JSON.stringify([context.groupId, context.characterId, context.chatId || context.getCurrentChatId?.()]),
+        specified,
         roles: () => [...(getDnaEggRoles?.(nowtxt) || []),
-          ...(replacedVariables.has("{{角色启用列表}}") ? enabledRoles : [])]
+          ...(replacedVariables.has("{{角色启用列表}}") ? enabledRoles : [])],
+        allRoles: () => [...dnaAllRoles(),
+          ...(replacedVariables.has("{{角色启用列表}}") ? getEnabledCharacterRoles(settingsNow) : [])]
       });
       if (plan) {
-        promt.push({ role: "user", content: plan.instruction });
+        if (plan.instruction) {
+          let instruction = plan.instruction;
+          if (plan.specified && plan.leads?.length) {
+            eggDnaNames = plan.leads;
+            const triggerJoined = [userDemand, ...(contextElements || [])].filter(Boolean).join("\n");
+            const missingLeads = plan.leads.filter(name => !triggerJoined.includes(name));
+            let extraWorldEntries = [];
+            let extraCharacterTexts = [];
+            if (missingLeads.length) {
+              const existingKeys = new Set(
+                books.flatMap(b => (b.entries || []).map(e => `${b.worldName}::${e.selectionKey}`))
+              );
+              const extraBooks = await processWorldBooksWithTriggerStructured([missingLeads.join("\n")]);
+              extraWorldEntries = extraBooks.flatMap(b =>
+                (b.entries || []).filter(e => !e.constant && !existingKeys.has(`${b.worldName}::${e.selectionKey}`))
+              );
+              if (replacedVariables.has("{{角色启用列表}}")) {
+                const extraCharText = generateCharacterListText(missingLeads.join("\n"), null, characterTriggerText);
+                if (extraCharText) extraCharacterTexts.push(extraCharText);
+              }
+            }
+            const promptTextNow = promt.map(m => typeof m.content === "string" ? m.content
+              : Array.isArray(m.content) ? m.content.map(p => p.text || "").join("\n") : "").join("\n");
+            const cameoContext = await resolveEggCameoContext({
+              atlas: window.FanworkAtlasAPI,
+              leads: plan.leads,
+              books,
+              dnaRoles: dnaAllRoles(),
+              promptText: promptTextNow,
+              extraWorldEntries,
+              extraCharacterTexts
+            });
+            if (cameoContext) instruction += "\n\n" + cameoContext;
+          }
+          promt.push({ role: "user", content: instruction });
+        }
         addLog("[彩蛋主演轮换] " + plan.summary);
       }
     } catch (err) {
@@ -42525,7 +42638,8 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
       llmResponse = await llmFunction(promt, {
         timeoutMs: 6e5,
         sceneDnaText: scene?.texts.join("\n"),
-        targetDnaText: nowtxt
+        targetDnaText: nowtxt,
+        eggDnaNames
       });
     } catch (llmErr) {
       llmTimer.end("LLM \u8BF7\u6C42\u5F02\u5E38\u5931\u8D25");

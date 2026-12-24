@@ -320,15 +320,42 @@ test('same floor numbers cannot reuse DNA across chats or swipes', async () => {
     assert.equal(d.dnaMatchSource('image_gen', {}, '').text, '又改写了');
 });
 
-test('egg cast respects DNA aliases, send switch, sealed forms and unmentioned forced entries', () => {
+test('egg cast respects DNA aliases, send switch, sealed forms, unmentioned forced entries, and off-floor specified cameos', () => {
     const d = floorFixture();
     const rows = d.currentEntries();
     rows.白露._forceSend = true;
     rows['青云·旧装[永久封印]'] = { 姓名:'青云·旧装[永久封印]', 本名:'青云' };
+    rows.王大叔 = { 姓名:'王大叔', 核心DNA:'络腮胡{beard}' };
     const roles = d.dnaEggRoles('小岚去找青云');
     assert.equal(roles.length, 1);
     assert.equal(roles[0].name, '云岚');
     assert.ok(roles[0].aliases.includes('小岚'));
+
+    // Full library lookup lists all unsealed roles for specified cast selection, excluding sealed-only roles.
+    const allRoles = Array.from(d.dnaEggRoles(null), r => r.name).sort();
+    assert.deepEqual(allRoles, ['云岚', '王大叔', '白露']);
+
+    // Off-floor specified egg lead sends DNA marked as bonus cameo without affecting visual_mat_prep.
+    delete rows.白露._forceSend;
+    const imgReq = {
+        targetDnaText: '王大叔独自喝酒',
+        eggDnaNames: ['云岚'],
+        prompt: [{ role: 'user', content: '【剧组造型与衣柜锁定令（彩蛋番外主演补充）】\n- 云岚：[👗衣柜已锁定(swimsuit)] white bikini' }]
+    };
+    d.onSendData('image_gen', imgReq);
+    const sent = imgReq.prompt[0].content;
+    assert.match(sent, /▍王大叔\n[\s\S]*beard/);
+    assert.doesNotMatch(sent, /▍王大叔\n（本层正文未出场/);
+    assert.match(sent, /▍云岚\n（本层正文未出场，此档案仅供本轮指定单人彩蛋番外使用，正片插图勿画该角色）\n本轮服装按图鉴衣柜指令执行。\n[\s\S]*green eyes/);
+    assert.doesNotMatch(sent, /blue eyes/);
+    assert.match(d.LOG.at(-1), /目标楼层正文 \+ 彩蛋指定主演/);
+
+    const prepReq = { targetDnaText: '王大叔独自喝酒', eggDnaNames: ['云岚'], prompt: [{ role: 'user', content: '正文' }] };
+    d.onSendData('visual_mat_prep', prepReq);
+    assert.doesNotMatch(prepReq.prompt[0].content, /green eyes/);
+
     d.S.sendEnabled = false;
     assert.equal(d.dnaEggRoles('小岚').length, 0);
+    assert.equal(d.dnaEggRoles(null).length, 0);
+    assert.equal(d.dnaEggRoles(null, { requireSend: false }).length, 3);
 });

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planEggCast } from '../egg-cast.js';
+import { collectEggCandidateNames, parseEggCastRoster, planEggCast, resolveEggCameoContext } from '../egg-cast.js';
 
 const book = '【同人图鉴_动态绿灯】';
 const single = { title:'单人', tags:'solo', targetCharCount:1 };
@@ -48,6 +48,7 @@ test('one single slot per round does not starve other characters or advance anot
 test('all multiplayer, stale Atlas, inactive book and absent payload leave the request alone', () => {
   const all = [group,{charSlots:['a','b']},{tags:'1girl, 1boy'},{tags:'2girls'}];
   assert.equal(planEggCast(data(all)), undefined);
+  assert.equal(planEggCast({ ...data(all), specified: '云岚、林秋' }), undefined);
   const batch = data([single,single]);
   for (const override of [{books:[]},{api:null},{prompt:[{content:'没有绿灯'}]},{api:data([group,single]).api}]) {
     assert.equal(planEggCast({...batch,...override}), undefined);
@@ -69,3 +70,87 @@ test('disabled Atlas never injects old eggs, and furniture names do not make a s
   batch.api.getCfg = () => ({enabled:false});
   assert.equal(planEggCast(batch), undefined);
 });
+
+test('specified roster excludes floor NPCs, rotates even when absent as bonus cameos, and leaves group eggs untouched', () => {
+  const batch = data([single, group, single], 'specified-cameo');
+  batch.body = '王大叔独自在酒馆喝酒，窗外下着大雨。';
+  batch.roles = () => [{ name: '王大叔', aliases: ['大叔'] }];
+  batch.allRoles = () => [
+    { name: '王大叔', aliases: ['大叔'] },
+    { name: '云岚', aliases: ['小岚'] },
+    { name: '贝莉卡·格林', aliases: [] }
+  ];
+  batch.specified = '小岚、云岚, 贝莉卡·格林 / 卡芙卡';
+  const round1 = planEggCast(batch);
+  const round2 = planEggCast(batch);
+  const seen = [...leads(round1), ...leads(round2)];
+  assert.equal(round1.specified, true);
+  assert.doesNotMatch(round1.summary, /#2|王大叔|大叔/);
+  assert.deepEqual(new Set(seen.slice(0, 3)), new Set(['云岚', '贝莉卡·格林', '卡芙卡']));
+  assert.equal(seen[3], seen[0]);
+  assert.match(round1.instruction, /作为番外单独出镜/);
+  assert.match(round1.instruction, /多人彩蛋不受此单人名单限制/);
+
+  // Even a single specified heroine pins all single eggs without falling back to floor NPCs.
+  const soloPin = planEggCast({ ...batch, chatKey: 'solo-pin', specified: ['云岚'] });
+  assert.equal(soloPin.summary, '#1 → 云岚、#3 → 云岚');
+  assert.deepEqual(soloPin.leads, ['云岚']);
+
+  // Ambiguous short name refuses to guess when two dotted Western names share the given name.
+  const ambiguous = planEggCast({
+    ...batch,
+    chatKey: 'ambiguous-spec',
+    allRoles: () => [{ name: '贝莉卡·格林', aliases: [] }, { name: '贝莉卡·韦尔', aliases: [] }],
+    specified: '贝莉卡'
+  });
+  assert.equal(ambiguous.instruction, '');
+  assert.match(ambiguous.summary, /重名/);
+});
+
+test('roster parser, candidate collector, and read-only Atlas cameo supplement handle off-floor characters cleanly', async () => {
+  assert.deepEqual(parseEggCastRoster('贝莉卡·格林、Alice Margatroid, 云岚 / 云岚'), ['贝莉卡·格林', 'Alice Margatroid', '云岚']);
+  const candidates = collectEggCandidateNames({
+    entries: [{ comment: '[手动] 远山', key: ['远山'], content: 'tags' }, { comment: '[服饰] 旗袍', key: ['旗袍'], content: 'dress' }],
+    roles: [{ name: '云岚', aliases: ['小岚'] }],
+    wardrobeRoles: ['小岚', '卡芙卡']
+  });
+  assert.deepEqual(candidates, ['云岚', '远山', '卡芙卡']);
+
+  const atlas = {
+    getWardrobeSettings: () => ({ mode: '泳装', gender: '仅女角' }),
+    wardrobe: {
+      loadChatStore: async () => ({
+        roles: {
+          云岚: {
+            castStatus: 'bound',
+            castingPrimaryCid: 'skin_1',
+            swimsuitPrompt: 'white bikini',
+            lockedSlots: { swimsuit: true }
+          }
+        }
+      }),
+      outfitChoice: () => ({ slot: 'swimsuit' }),
+      readSkins: async () => new Map([[7, { ctag: 'lumine_(genshin_impact)' }]]),
+      faceFor: () => ({ positive: '1.0::lumine_(genshin_impact)::', suspended: false })
+    },
+    searchChars: q => q.toLowerCase() === '卡芙卡'
+      ? [{ idx: 3, cid: 'kafka_hsr', name: '卡芙卡', wtag: 'honkai:_star_rail', keys: ['卡芙卡'] }]
+      : [],
+    getCharDetail: async cid => cid === 'kafka_hsr'
+      ? { idx: 3, cid, content: 'kafka_(honkai:_star_rail), purple hair, purple eyes' }
+      : { idx: 7, cid, content: 'lumine_(genshin_impact), blonde hair' }
+  };
+
+  const note = await resolveEggCameoContext({
+    atlas,
+    leads: ['云岚', '卡芙卡', '林秋'],
+    books: [{ worldName: book, entries: [{ comment: '林秋', key: ['林秋'], content: 'already in greenlight' }] }],
+    dnaRoles: [{ name: '云岚', aliases: ['小岚'] }],
+    promptText: ''
+  });
+  assert.match(note, /【剧组造型与衣柜锁定令（彩蛋番外主演补充）】/);
+  assert.match(note, /- 云岚：\[🎭皮套已锁定\] 1\.0::lumine_\(genshin_impact\)::｜\[👗衣柜已锁定\(swimsuit\)\] white bikini/);
+  assert.match(note, /kafka_\(honkai:_star_rail\)/);
+  assert.doesNotMatch(note, /already in greenlight/);
+});
+

@@ -445,6 +445,14 @@
             <input type="checkbox" class="ch-egg-cast-toggle">
             <span>彩蛋主演轮换<small>单人彩蛋由本层原创与同人角色轮流主演，多人彩蛋保留互动。</small></span>
         </label>
+        <div class="ch-egg-cast-box" hidden>
+            <div class="ch-egg-cast-row">
+                <input type="text" class="ch-egg-cast-input" placeholder="指定单人主演（顿号分隔，留空按本层）" aria-label="指定单人彩蛋主演名单" autocomplete="off">
+                <button type="button" class="ch-egg-cast-clear" aria-label="清空指定名单" hidden>清空</button>
+            </div>
+            <div class="ch-egg-cast-chips" aria-label="可选角色" hidden></div>
+            <small class="ch-egg-cast-hint">留空按本层出场轮换；指定后仅限单人彩蛋，未出场也可作番外。</small>
+        </div>
         <div class="ch-egg-list"></div>
     </div>
     <div id="st-chatu8-precise-ref-popover" class="st-chatu8-precise-ref-popover" role="group" aria-label="精准角色组" hidden>

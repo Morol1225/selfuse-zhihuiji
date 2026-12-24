@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.3';
+const DNA_VERSION = '3.1.4';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -5419,31 +5419,44 @@ function bindAliasBan(tab) {
     renderAliasBan();
 }
 
-function pickSendRecords(text) {
+function pickGroupForms(list, formHits) {
+    if (formHits.length) return formHits;                   /* 正文点名了形态 */
+    const cur = list.find((x) => x.info.isCurrent);         /* 当前形态 */
+    if (cur) return [cur];
+    const plain = list.find((x) => !x.info.form);           /* 没有形态标记的老档案 */
+    return plain ? [plain] : list.slice(0, 1);
+}
+
+function pickSendRecords(text, extraText = '') {
     const entries = currentEntries();
     const out = [];
+    const pickedBases = new Set();
     /* 按「本名」分组判断，正文提到本名就算这个角色出场，
        然后只发一个形态：正文点名了某个形态就发那个，否则发 [当前] 那个。
        这样「日常黑发洋装」和「变身后粉发战斗服」不会同时塞给 AI 打架。 */
     for (const [base, list, formHits, mentioned] of mentionedGroups(String(text || ''), entries, true)) {
         const forced = list.filter(x => entries[x.name]._forceSend);
-        let pick;
-        if (!mentioned) pick = [];
-        else if (formHits.length) {
-            pick = formHits;                                   /* 正文点名了形态 */
-        } else {
-            const cur = list.find((x) => x.info.isCurrent);     /* 当前形态 */
-            if (cur) pick = [cur];
-            else {
-                const plain = list.find((x) => !x.info.form);   /* 没有形态标记的老档案 */
-                pick = plain ? [plain] : list.slice(0, 1);
-            }
-        }
+        const pick = mentioned ? [...pickGroupForms(list, formHits)] : [];
         /* 强制发送的形态：就算不是 [当前] 形态、正文也没提到，也一起发出去 */
         for (const x of forced) { if (pick.indexOf(x) < 0) pick.push(x); }
         for (const x of pick) {
             const content = buildContent(entries[x.name], true);
-            if (content) out.push({ name: x.name, content, form: x.info.form, base });
+            if (content) {
+                pickedBases.add(base);
+                out.push({ name: x.name, content, form: x.info.form, base });
+            }
+        }
+    }
+    if (String(extraText || '').trim()) {
+        for (const [base, list, formHits, mentioned] of mentionedGroups(String(extraText), entries, false)) {
+            if (!mentioned || pickedBases.has(base)) continue;
+            for (const x of pickGroupForms(list, formHits)) {
+                const content = buildContent(entries[x.name], true);
+                if (content) {
+                    pickedBases.add(base);
+                    out.push({ name: x.name, content, form: x.info.form, base, eggOnly: true });
+                }
+            }
         }
     }
     return out;
@@ -5497,10 +5510,11 @@ function buildSendBlock(recs, promptText = '', sent = []) {
     for (const r of recs) {
         const name = retagName(r.name, '');
         const change = clothes.has(name) || (clothes.has(r.base) && counts.get(r.base) === 1);
+        const cameo = r.eggOnly ? '（本层正文未出场，此档案仅供本轮指定单人彩蛋番外使用，正片插图勿画该角色）\n' : '';
         if (change && entries[r.name]) {
             const body = buildContent(entries[r.name], true, true);
-            sent.push({ ...r, content: '本轮服装按图鉴衣柜指令执行。' + (body ? '\n' + body : '') });
-        } else sent.push(r);
+            sent.push({ ...r, content: cameo + '本轮服装按图鉴衣柜指令执行。' + (body ? '\n' + body : '') });
+        } else sent.push(cameo ? { ...r, content: cameo + r.content } : r);
     }
     return header + '\n\n' +
         sent.map((r) => '▍' + r.name + '\n' + r.content).join('\n\n') +
@@ -5759,7 +5773,10 @@ function onSendData(kind, data) {
         /* 拆解要在追加 DNA 之前做，否则 DNA 会被算进「本层输入」里 */
         const parts = breakdownPrompt(data.prompt);
         const { text: bodyText, source } = dnaMatchSource(kind, data, baseText);
-        const recs = pickSendRecords(bodyText);
+        const extra = kind === 'image_gen' && Array.isArray(data.eggDnaNames)
+            ? data.eggDnaNames.filter(Boolean).join('\n')
+            : '';
+        const recs = pickSendRecords(bodyText, extra);
         if (!recs.length) return;
         const sent = [];
         const block = buildSendBlock(recs, baseText, sent);
@@ -5772,8 +5789,9 @@ function onSendData(kind, data) {
         if (!appendToPrompt(data.prompt, block)) return;
         sendStamp.add(data.prompt);
         const tokens = estimateTokens(block);
+        const sourceLabel = recs.some(r => r.eggOnly) ? (source + ' + 彩蛋指定主演') : source;
         log('发送数据 · ' + (SEND_LABELS[kind] || kind) + '：按' +
-            source + '（' + bodyText.length + ' 字）' +
+            sourceLabel + '（' + bodyText.length + ' 字）' +
             '匹配到 ' + recs.length + ' 份 DNA（' + recs.map((r) => r.name).join('、') + '），'
             + tokens + ' token；请求合计 ' + (baseTokens + tokens) + ' token');
         REQ_BREAK = {
@@ -11525,10 +11543,22 @@ function initDnaFloorButtons() {
     }).observe(chat, { childList: true, subtree: true });
 }
 
-// 未在目标正文出现的强制发送档案和封印形态不占彩蛋名额。
-function dnaEggRoles(body) {
-    if (!S.enabled || !S.sendEnabled) return [];
+// 未在目标正文出现的强制发送档案和封印形态不占彩蛋名额；body 为空值时返回当前库全部未封印角色供指定名单选角与别称消歧。
+function dnaEggRoles(body = null, { requireSend = true } = {}) {
+    if (!S.enabled || (requireSend && !S.sendEnabled)) return [];
     const entries = currentEntries();
+    if (body === null || body === undefined) {
+        const out = [];
+        for (const [base, group] of formGroups(entries)) {
+            const list = group.filter(x => !x.info.isSealed);
+            if (!list.length) continue;
+            out.push({
+                name: base,
+                aliases: list.flatMap(x => [retagName(x.name, ''), ...aliasSplit(entries[x.name]?.[ALIAS_FIELD])])
+            });
+        }
+        return out;
+    }
     return mentionedGroups(body, entries).map(([base, list]) => ({
         name: base,
         aliases: list.flatMap(x => [retagName(x.name, ''), ...aliasSplit(entries[x.name]?.[ALIAS_FIELD])])
