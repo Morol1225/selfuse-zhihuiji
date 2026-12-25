@@ -247,6 +247,16 @@ export async function resolveEggCameoContext({
       }
     } catch {}
     const ws = (() => { try { return atlas.getWardrobeSettings?.() || {}; } catch { return {}; } })();
+    const effMode = store?.globalHangerMode || ws.wardrobeMode || ws.mode || "原装";
+    const effGender = store?.globalWardrobeGender || ws.wardrobeGender || ws.gender || "仅女角";
+    const formatHanger = hanger => {
+      if (!hanger || typeof hanger !== "object") return "";
+      const upper = String(hanger.upper || "").trim();
+      const lower = String(hanger.lower || "").trim();
+      const details = String(hanger.details || "").trim();
+      if (!lower && !details) return upper;
+      return [upper, lower, details].join("; ").replace(/(?:;\s*)+$/, "").trim();
+    };
 
     for (const lead of leads) {
       const role = store?.roles?.[lead];
@@ -273,12 +283,15 @@ export async function resolveEggCameoContext({
             }
             if (skinTag) parts.push(skinTag);
           }
-          const choice = atlas.wardrobe?.outfitChoice?.(role, isCanon, null, ws.mode || "原装", ws.gender || "仅女角", 0);
-          const slot = choice?.slot || "base";
-          const outfitPrompt = role[slot + "Prompt"] && (role.lockedSlots?.[slot] || !role[slot + "Dirty"])
-            ? String(role[slot + "Prompt"]).trim()
-            : "";
-          if (outfitPrompt) parts.push(`[👗衣柜已锁定(${slot})] ${outfitPrompt}`);
+          const choice = atlas.wardrobe?.outfitChoice?.(role, isCanon, null, effMode, effGender, 0);
+          const hk = choice?.hangerKey || choice?.slot || "base";
+          const slot = choice?.slot || (hk === "theme:swimsuit" ? "swimsuit" : hk);
+          const hanger = role.hangers?.[hk];
+          const rawOutfit = formatHanger(hanger) || (role[slot + "Prompt"] ? String(role[slot + "Prompt"]).trim() : "");
+          const dirty = hanger ? Boolean(hanger.dirty) : Boolean(role[slot + "Dirty"]);
+          const locked = Boolean(role.lockedSlots?.[hk] || role.lockedSlots?.[slot]);
+          const outfitPrompt = rawOutfit && (locked || !dirty) ? rawOutfit : "";
+          if (outfitPrompt) parts.push(`[👗衣柜已锁定(${hk})] ${outfitPrompt}`);
         } catch {}
         if (parts.length) wardrobeLines.push(`- ${lead}：${parts.join("｜")}`);
         continue;

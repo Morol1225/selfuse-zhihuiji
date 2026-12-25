@@ -202,7 +202,13 @@ test('Atlas changes only the named wardrobe for this request and the send log mi
     });
     const records = d.pickSendRecords('林秋与林秋雨');
     const header = '【剧组造型与衣柜锁定令（优先级高于末尾原始DNA）】\n- 林秋：';
-    for (const directive of ['[👙待定妆泳装] @need_wardrobe_save=swimsuit', '@need_wardrobe_save=erotic', '[👗衣柜已锁定(base)] uniform']) {
+    for (const directive of [
+        '[👙待定妆泳装] @need_wardrobe_save=swimsuit',
+        '@need_wardrobe_save=erotic',
+        '@need_wardrobe_save=lingerie_peek',
+        '[✨待定妆主题] @need_wardrobe_save=theme:qipao',
+        '[👗衣柜已锁定(base)] uniform'
+    ]) {
         const log = [];
         const text = d.buildSendBlock(records, header + directive, log);
         assert.doesNotMatch(text, /白衬衣|white shirt|银色背心/);
@@ -214,6 +220,11 @@ test('Atlas changes only the named wardrobe for this request and the send log mi
         assert.match(d.buildSendBlock(records, header + directive), /white shirt/);
     }
     assert.match(d.buildSendBlock(records, '普通正文\n- 林秋：@need_wardrobe_save=swimsuit'), /white shirt/);
+    // Standby manually-bound section triggers Atlas deference header only when a sent character is in that section.
+    const unrelatedStandby = '【剧组造型与衣柜锁定令】\n【🏞️场景场记】室内\n【📌本聊天手动绑脸角色备查】\n- 其他人：[🎭皮套已锁定] foo';
+    assert.match(d.buildSendBlock(records, unrelatedStandby), /严格照此设定/);
+    const matchedStandby = '【剧组造型与衣柜锁定令】\n【🏞️场景场记】室内\n【📌本聊天手动绑脸角色备查】\n- 林秋：[🎭皮套已锁定] foo';
+    assert.match(d.buildSendBlock(records, matchedStandby), /按本轮图鉴指令执行/);
     assert.equal(d.currentEntries().林秋.服装串, 'white shirt');
 });
 
