@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.4';
+const DNA_VERSION = '3.1.5';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -5480,31 +5480,39 @@ function recordFloor(floor) {
 
 // 只识别图鉴中转书的逐人指令。首轮待定妆时还没有「衣柜已锁定」标志。
 function atlasWardrobe(promptText) {
-    const clothes = new Set();
-    let inside = false, hasFace = false;
-    for (const line of promptText.split(/\r?\n/)) {
-        if (line.includes('【剧组造型与衣柜锁定令')) { inside = true; continue; }
-        if (!inside || !line.trim()) continue;
+    const clothes = new Set(), standbyFaces = new Set();
+    let mode = '', hasFace = false;
+    for (const line of String(promptText || '').split(/\r?\n/)) {
+        if (line.includes('【剧组造型与衣柜锁定令')) { mode = 'active'; continue; }
+        if (line.includes('【📌本聊天手动绑脸角色备查')) { mode = 'standby'; continue; }
+        if (!mode || !line.trim()) continue;
         const row = line.match(/^\s*-\s+(.+?)：(.+)$/);
-        if (!row) { inside = false; continue; }
-        const instruction = row[2];
-        if (/皮套已锁定|真同人本尊/.test(instruction)) hasFace = true;
-        // 「锁原装」和首次记录原装仍需原始服装资料；图鉴已有固定套装时以固定套装为准。
+        if (!row) { mode = ''; continue; }
+        const role = row[1].trim(), instruction = row[2];
+        if (/皮套已锁定|真同人本尊/.test(instruction)) {
+            if (mode === 'active') hasFace = true;
+            else standbyFaces.add(role);
+        }
+        // 「锁原装」和首次记录原装仍需原始服装资料；图鉴已有固定套装或待定妆换装时以图鉴指令为准。
         if (instruction.includes('衣柜已锁定') ||
-            (!instruction.includes('锁原装') && /@need_wardrobe_save=(?:swimsuit|erotic)\b/.test(instruction))) {
-            clothes.add(row[1].trim());
+            (!instruction.includes('锁原装') && /@need_wardrobe_save=(?:swimsuit|erotic|lingerie_peek|theme:[a-z0-9_]+)\b/i.test(instruction))) {
+            clothes.add(role);
         }
     }
-    return { clothes, hasFace };
+    return { clothes, hasFace, standbyFaces };
 }
 
 function buildSendBlock(recs, promptText = '', sent = []) {
     if (!recs.length) return '';
-    const { clothes, hasFace } = atlasWardrobe(promptText);
+    const { clothes, hasFace, standbyFaces } = atlasWardrobe(promptText);
     const entries = clothes.size ? currentEntries() : {};
     const counts = new Map();
     for (const r of recs) counts.set(r.base, (counts.get(r.base) || 0) + 1);
-    const header = hasFace || clothes.size
+    const matchedStandbyFace = standbyFaces.size > 0 && recs.some((r) => {
+        const name = retagName(r.name, '');
+        return standbyFaces.has(name) || (standbyFaces.has(r.base) && counts.get(r.base) === 1);
+    });
+    const header = hasFace || matchedStandbyFace || clothes.size
         ? '【角色 DNA 档案】同名角色已锁定的皮套或本尊外貌、已锁定或待定妆的换装按本轮图鉴指令执行，相应部分不叠加原始外貌或服装。其余特征和未指定换装角色的服装严格遵循以下档案。'
         : '【以下角色已登记 DNA 档案，写这一段时必须严格照此设定，不得改写】';
     for (const r of recs) {

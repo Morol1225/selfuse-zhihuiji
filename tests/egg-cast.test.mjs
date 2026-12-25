@@ -152,5 +152,60 @@ test('roster parser, candidate collector, and read-only Atlas cameo supplement h
   assert.match(note, /- 云岚：\[🎭皮套已锁定\] 1\.0::lumine_\(genshin_impact\)::｜\[👗衣柜已锁定\(swimsuit\)\] white bikini/);
   assert.match(note, /kafka_\(honkai:_star_rail\)/);
   assert.doesNotMatch(note, /already in greenlight/);
+
+  // Atlas 6.10+/6.11+ globalHangerMode + three-part hangers[hk] + entry-bound recommended carrier lines.
+  const themeAtlas = {
+    getWardrobeSettings: () => ({ wardrobeMode: '原装', wardrobeGender: '仅女角' }),
+    wardrobe: {
+      loadChatStore: async () => ({
+        globalHangerMode: 'theme:qipao',
+        globalWardrobeGender: '男女全员',
+        roles: {
+          云岚: {
+            castStatus: 'bound',
+            castingPrimaryCid: 'skin_1',
+            hangers: {
+              'theme:qipao': { upper: 'blue qipao', lower: 'side slit', details: 'floral print', dirty: false }
+            },
+            lockedSlots: {}
+          },
+          白露: {
+            castStatus: 'original',
+            hangers: {
+              'theme:qipao': { upper: 'stale draft', lower: '', details: '', dirty: true }
+            },
+            lockedSlots: {}
+          }
+        }
+      }),
+      outfitChoice: (_role, _canon, _dna, mode) => ({ hangerKey: mode, slot: mode }),
+      readSkins: async () => new Map([[7, { ctag: 'lumine_(genshin_impact)' }]]),
+      faceFor: () => ({ positive: '1.0::lumine_(genshin_impact)::', suspended: false })
+    },
+    getCharDetail: async () => ({ idx: 7, content: 'lumine_(genshin_impact)' })
+  };
+  const themeNote = await resolveEggCameoContext({
+    atlas: themeAtlas,
+    leads: ['云岚', '白露'],
+    books: [],
+    dnaRoles: [{ name: '云岚', aliases: [] }, { name: '白露', aliases: [] }],
+    promptText: '【📌本聊天手动绑脸角色备查】\n- 云岚：[🎭皮套已锁定] 1.0::lumine_(genshin_impact)::'
+  });
+  assert.match(themeNote, /- 云岚：\[🎭皮套已锁定\] 1\.0::lumine_\(genshin_impact\)::｜\[👗衣柜已锁定\(theme:qipao\)\] blue qipao; side slit; floral print/);
+  assert.doesNotMatch(themeNote, /stale draft/);
+
+  const carrierEgg = { title: '街拍', tags: 'solo', targetCharCount: 1, text: '【推荐专属载体：📸 拍立得九宫格】\n【主题内容】街拍：solo' };
+  const carrierContent = '【本轮彩蛋灵感（仅用于最后一张彩蛋图，不回流正文）】\n使用说明：引导\n' + carrierEgg.text;
+  const carrierPlan = planEggCast({
+    api: { getActiveBundle: () => [carrierEgg], buildPayload: egg => '标题\n使用说明\n' + egg.text },
+    books: [{ worldName: book, entries: [{ comment: '彩蛋', key: ['__同人图鉴_生图彩蛋__'], content: carrierContent }] }],
+    body: '',
+    prompt: [{ role: 'user', content: carrierContent }],
+    allRoles: () => [{ name: '云岚', aliases: [] }],
+    specified: '云岚',
+    chatKey: 'carrier-single'
+  });
+  assert.equal(carrierPlan.summary, '#1 → 云岚');
 });
+
 
