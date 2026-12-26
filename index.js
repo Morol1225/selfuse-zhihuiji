@@ -40874,7 +40874,7 @@ function LLM_EXECUTE(prompt2, { timeoutMs = 6e5 } = {}) {
     }, timeoutMs);
   });
 }
-function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText, eggDnaNames } = {}) {
+function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText, eggDnaNames, floorId } = {}) {
   return new Promise((resolve, reject) => {
     const executeRequestId = generateRequestId7();
     const timer = debugTimer("llmRequest.LLM_IMAGE_GEN", "\u6B63\u6587\u56FE\u7247\u751F\u6210 LLM \u8BF7\u6C42");
@@ -40928,7 +40928,14 @@ function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText, 
       }
     };
     eventSource18.on(eventNames.LLM_IMAGE_GEN_RESPONSE, executeResponseHandler);
-    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, { prompt: prompt2, id: executeRequestId, sceneDnaText, targetDnaText, eggDnaNames });
+    eventSource18.emit(eventNames.LLM_IMAGE_GEN_REQUEST, {
+      prompt: prompt2,
+      id: executeRequestId,
+      sceneDnaText,
+      targetDnaText,
+      eggDnaNames,
+      ...(Number.isSafeInteger(floorId) && floorId >= 0 ? { floorId } : {})
+    });
     debugLog("llmRequest.LLM_IMAGE_GEN", "\u5DF2\u53D1\u9001\u8BF7\u6C42\u4E8B\u4EF6\uFF0C\u7B49\u5F85\u54CD\u5E94", {
       \u4E8B\u4EF6\u540D: eventNames.LLM_IMAGE_GEN_REQUEST
     });
@@ -40944,7 +40951,7 @@ function LLM_IMAGE_GEN(prompt2, { timeoutMs = 6e5, sceneDnaText, targetDnaText, 
     }, timeoutMs);
   });
 }
-function LLM_VISUAL_MAT_PREP(prompt2, { timeoutMs = 6e5, targetDnaText } = {}) {
+function LLM_VISUAL_MAT_PREP(prompt2, { timeoutMs = 6e5, targetDnaText, floorId } = {}) {
   return new Promise((resolve, reject) => {
     const executeRequestId = generateRequestId7();
     const timer = debugTimer("llmRequest.LLM_VISUAL_MAT_PREP", "\u89C6\u6750\u51C6\u5907 LLM \u8BF7\u6C42");
@@ -40978,7 +40985,12 @@ function LLM_VISUAL_MAT_PREP(prompt2, { timeoutMs = 6e5, targetDnaText } = {}) {
       }
     };
     eventSource18.on(eventNames.LLM_VISUAL_MAT_PREP_RESPONSE, executeResponseHandler);
-    eventSource18.emit(eventNames.LLM_VISUAL_MAT_PREP_REQUEST, { prompt: prompt2, id: executeRequestId, targetDnaText });
+    eventSource18.emit(eventNames.LLM_VISUAL_MAT_PREP_REQUEST, {
+      prompt: prompt2,
+      id: executeRequestId,
+      targetDnaText,
+      ...(Number.isSafeInteger(floorId) && floorId >= 0 ? { floorId } : {})
+    });
     timeoutTimer = setTimeout(() => {
       cleanup();
       eventSource18.emit("st_chatu8_cancel_llm_request_by_id", { id: executeRequestId, reason: "timeout" });
@@ -41862,6 +41874,26 @@ function showUserDemandPopup2(options = {}) {
     setTimeout(() => textarea.focus(), 100);
   });
 }
+function resolveElementFloorId(el) {
+  if (!el) return void 0;
+  let host = el;
+  if (el.ownerDocument && el.ownerDocument !== document) {
+    const iframes = document.querySelectorAll("iframe");
+    for (const iframe of iframes) {
+      try {
+        if (iframe.contentDocument === el.ownerDocument || iframe.contentWindow?.document === el.ownerDocument) {
+          host = iframe;
+          break;
+        }
+      } catch {}
+    }
+  }
+  const mesEl = host?.closest?.(".mes[mesid]");
+  const raw = mesEl?.getAttribute?.("mesid")?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return void 0;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id >= 0 ? id : void 0;
+}
 async function handleSceneRequest(target) {
   try {
     const el = findMesTextFromElement(target);
@@ -41890,7 +41922,7 @@ async function handleSceneRequest(target) {
     const ranges = await chooseScenes(body);
     if (!ranges) return;
     assertCurrent();
-    await handlePromptRequest(el, "gesture1", { scene: { texts, ranges, assertCurrent, currentFloor } });
+    await handlePromptRequest(el, "gesture1", { scene: { floorId: floor, texts, ranges, assertCurrent, currentFloor } });
   } catch (error) {
     toastr.error("选区生图：" + (error.message || error));
   }
@@ -42331,6 +42363,7 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
   const contextTimer = debugTimer("getElContext", "\u83B7\u53D6\u5143\u7D20\u4E0A\u4E0B\u6587\u6D88\u606F");
   const scene = options.scene;
   scene?.assertCurrent();
+  const floorId = Number.isSafeInteger(scene?.floorId) && scene.floorId >= 0 ? scene.floorId : resolveElementFloorId(el);
   const contextElements = scene?.texts ?? await getElContext(el, historyDepth, { keepImageTagInHistory });
   contextTimer.end(`\u83B7\u53D6\u5230 ${contextElements?.length || 0} \u6761\u4E0A\u4E0B\u6587`);
   const nowtxt = contextElements[contextElements.length - 1];
@@ -42639,7 +42672,8 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
         timeoutMs: 6e5,
         sceneDnaText: scene?.texts.join("\n"),
         targetDnaText: nowtxt,
-        eggDnaNames
+        eggDnaNames,
+        floorId
       });
     } catch (llmErr) {
       llmTimer.end("LLM \u8BF7\u6C42\u5F02\u5E38\u5931\u8D25");

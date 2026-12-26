@@ -64,3 +64,56 @@ test("a stale render cannot access the cache or dispatch an image or video reque
   assert.equal(events.listenerCount("response"), 0);
   assert.deepEqual(log, []);
 });
+
+test("resolveElementFloorId and LLM request emitters forward valid floorId including floor zero", async () => {
+  const floorFn = source.slice(source.indexOf("function resolveElementFloorId("), source.indexOf("async function handleSceneRequest("));
+  const llmFns = source.slice(source.indexOf("function LLM_IMAGE_GEN("), source.indexOf("function LLM_VIDEO_GEN("));
+  const events = new EventEmitter();
+  const emitted = [];
+  const iframeDoc = {};
+  const iframeHost = { closest: sel => sel === ".mes[mesid]" ? { getAttribute: () => "7" } : null };
+  const mainDoc = { querySelectorAll: sel => sel === "iframe" ? [{ contentDocument: iframeDoc, closest: iframeHost.closest }] : [] };
+  const ctx = {
+    document: mainDoc,
+    eventSource18: events,
+    eventNames: {
+      LLM_IMAGE_GEN_REQUEST: "ch-llm-image-gen-request",
+      LLM_IMAGE_GEN_RESPONSE: "ch-llm-image-gen-response",
+      LLM_VISUAL_MAT_PREP_REQUEST: "ch-llm-visual-mat-prep-request",
+      LLM_VISUAL_MAT_PREP_RESPONSE: "ch-llm-visual-mat-prep-response"
+    },
+    generateRequestId7: () => "req-1",
+    debugTimer: () => ({ end() {} }),
+    debugLog() {},
+    debugBranch() {},
+    console: { log() {} },
+    setTimeout,
+    clearTimeout
+  };
+  runInNewContext(floorFn + "\n" + llmFns, ctx);
+
+  assert.equal(ctx.resolveElementFloorId({ ownerDocument: mainDoc, closest: () => ({ getAttribute: () => "0" }) }), 0);
+  assert.equal(ctx.resolveElementFloorId({ ownerDocument: mainDoc, closest: () => ({ getAttribute: () => "12" }) }), 12);
+  assert.equal(ctx.resolveElementFloorId({ ownerDocument: iframeDoc }), 7);
+  assert.equal(ctx.resolveElementFloorId({ ownerDocument: mainDoc, closest: () => ({ getAttribute: () => "" }) }), undefined);
+  assert.equal(ctx.resolveElementFloorId({ ownerDocument: mainDoc, closest: () => ({ getAttribute: () => "-1" }) }), undefined);
+  assert.equal(ctx.resolveElementFloorId(null), undefined);
+
+  events.on("ch-llm-image-gen-request", payload => {
+    emitted.push(payload);
+    queueMicrotask(() => events.emit("ch-llm-image-gen-response", { id: payload.id, success: true, result: "ok" }));
+  });
+  events.on("ch-llm-visual-mat-prep-request", payload => {
+    emitted.push(payload);
+    queueMicrotask(() => events.emit("ch-llm-visual-mat-prep-response", { id: payload.id, success: true, result: "ok" }));
+  });
+
+  await ctx.LLM_IMAGE_GEN([{ role: "user", content: "hi" }], { timeoutMs: 1000, targetDnaText: "hi", floorId: 0 });
+  await ctx.LLM_IMAGE_GEN([{ role: "user", content: "hi" }], { timeoutMs: 1000, targetDnaText: "hi", floorId: undefined });
+  await ctx.LLM_VISUAL_MAT_PREP([{ role: "user", content: "hi" }], { timeoutMs: 1000, targetDnaText: "hi", floorId: 5 });
+
+  assert.equal(emitted[0].floorId, 0);
+  assert.equal("floorId" in emitted[1], false);
+  assert.equal(emitted[2].floorId, 5);
+});
+
