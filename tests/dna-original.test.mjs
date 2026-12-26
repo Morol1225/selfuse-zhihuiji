@@ -18,7 +18,7 @@ function fixture(saved = {}) {
     };
     return runInNewContext(source + '\n({S,document,LOG,onSendData,dnaMatchSource,refreshLastBody,dnaEggRoles,renderPhotoChars,ctx:getContext(),settings:extension_settings, tplFields, tplDetailFields, ' +
         'buildContent,buildRecordPrompt,buildSendBlock,parseProfileList,normalizeProfile,hasFanworkSource,' +
-        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,pickOldRecords,formGroups,autoSwitchForms,normalizeFormName,buildGenPrompt,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
+        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,pickOldRecords,formGroups,autoSwitchForms,setCurrentForm,enforceOneCurrent,saveRecord,setFieldLock,getSelected:()=>selected,setSelected:(v)=>{selected=v;},normalizeFormName,buildGenPrompt,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
 }
 
 test('original-only defaults and existing presets preserve card locks and import names', async () => {
@@ -370,3 +370,163 @@ test('egg cast respects DNA aliases, send switch, sealed forms, unmentioned forc
     assert.equal(d.dnaEggRoles(null).length, 0);
     assert.equal(d.dnaEggRoles(null, { requireSend: false }).length, 3);
 });
+
+test('form switching syncs internal name, locks, selected item and timestamps across local and global libraries', () => {
+    const d = fixture({
+        followMode: 'card',
+        records: {
+            'A.png': {
+                updated: 10,
+                entries: {
+                    叶秋: { 姓名: '叶秋', 本名: '叶秋', 核心DNA: '银发' },
+                    '叶秋·冬装[非当前]': { 姓名: '叶秋·冬装[非当前]', 本名: '', 核心DNA: '黑发' },
+                },
+            },
+            __shared__: {
+                updated: 20,
+                entries: {
+                    '云岚·便服[当前]': { _global: true, _fieldLocks: { 核心DNA: true }, 姓名: '云岚·便服[当前]', 本名: '云岚', 核心DNA: '金发' },
+                    '云岚·战斗[非当前]': { _global: true, 姓名: '云岚·战斗[非当前]', 本名: '', 核心DNA: '红发' },
+                    '云岚·常服[当前]': { 姓名: '云岚·常服[当前]', 本名: '云岚', 核心DNA: '非全局' },
+                },
+            },
+        },
+    });
+    d.setFieldLock('叶秋', '核心DNA', true);
+    d.setSelected('叶秋·冬装[非当前]');
+    const switched = d.autoSwitchForms('叶秋·冬装走进大厅。');
+    assert.equal(switched.length, 1);
+    const local = d.S.records['A.png'];
+    assert.equal(local.entries['叶秋'], undefined);
+    assert.equal(local.entries['叶秋·原形[非当前]'].姓名, '叶秋·原形[非当前]');
+    assert.equal(local.entries['叶秋·原形[非当前]'].本名, '');
+    assert.equal(local.entries['叶秋·冬装[当前]'].姓名, '叶秋·冬装[当前]');
+    assert.equal(local.entries['叶秋·冬装[当前]'].本名, '叶秋');
+    assert.equal(d.S.fieldLocks['叶秋·原形[非当前]\u0001核心DNA'], true);
+    assert.equal(d.S.fieldLocks['叶秋\u0001核心DNA'], undefined);
+    assert.equal(d.getSelected(), '叶秋·冬装[当前]');
+    assert.ok(local.updated > 10);
+
+    // Passing shared entries isolates _global records from non-global entries in the same bucket.
+    const shared = d.S.records.__shared__;
+    d.setSelected('云岚·便服[当前]');
+    const gChanged = d.setCurrentForm('云岚', '云岚·战斗[非当前]', shared.entries);
+    assert.equal(gChanged.length, 2);
+    assert.equal(shared.entries['云岚·便服[当前]'], undefined);
+    assert.equal(shared.entries['云岚·便服[非当前]'].姓名, '云岚·便服[非当前]');
+    assert.equal(shared.entries['云岚·便服[非当前]'].本名, '');
+    assert.deepEqual(shared.entries['云岚·便服[非当前]']._fieldLocks, { 核心DNA: true });
+    assert.equal(shared.entries['云岚·战斗[当前]'].姓名, '云岚·战斗[当前]');
+    assert.equal(shared.entries['云岚·战斗[当前]'].本名, '云岚');
+    assert.equal(shared.entries['云岚·常服[当前]'].核心DNA, '非全局');
+    assert.equal(d.getSelected(), '云岚·便服[非当前]');
+    assert.ok(shared.updated > 20);
+});
+
+test('form switching preflight blocks locked forms, name/base field locks, and duplicate conflicts without partial writes', () => {
+    const d1 = archive({
+        '林秋·常服[当前]': { _locked: true, 姓名: '林秋·常服[当前]', 本名: '林秋' },
+        '林秋·冬装[非当前]': { 姓名: '林秋·冬装[非当前]', 本名: '' },
+    });
+    assert.equal(d1.setCurrentForm('林秋', '林秋·冬装[非当前]').length, 0);
+    assert.ok(d1.S.records['A.png'].entries['林秋·常服[当前]']);
+    assert.ok(d1.S.records['A.png'].entries['林秋·冬装[非当前]']);
+    assert.match(d1.LOG.at(-1), /锁定/);
+
+    // S.fieldLocks blocks rename on 姓名 and base update on 本名.
+    const d2 = archive({
+        '林秋·常服[当前]': { 姓名: '林秋·常服[当前]', 本名: '林秋' },
+        '林秋·冬装[非当前]': { 姓名: '林秋·冬装[非当前]', 本名: '' },
+    });
+    d2.setFieldLock('林秋·常服[当前]', '姓名', true);
+    assert.equal(d2.setCurrentForm('林秋', '林秋·冬装[非当前]').length, 0);
+    assert.ok(d2.S.records['A.png'].entries['林秋·常服[当前]']);
+    assert.ok(d2.S.records['A.png'].entries['林秋·冬装[非当前]']);
+
+    const d3 = archive({
+        '林秋·常服[当前]': { 姓名: '林秋·常服[当前]', 本名: '林秋' },
+        '林秋·冬装[非当前]': { 姓名: '林秋·冬装[非当前]', 本名: '' },
+    });
+    d3.setFieldLock('林秋·冬装[非当前]', '本名', true);
+    assert.equal(d3.setCurrentForm('林秋', '林秋·冬装[非当前]').length, 0);
+    assert.ok(d3.S.records['A.png'].entries['林秋·常服[当前]']);
+
+    // Embedded rec._fieldLocks also blocks global form switching.
+    const d4 = fixture({
+        followMode: 'card',
+        records: {
+            __shared__: {
+                entries: {
+                    '云岚·便服[当前]': { _global: true, _fieldLocks: { 姓名: true }, 姓名: '云岚·便服[当前]', 本名: '云岚' },
+                    '云岚·战斗[非当前]': { _global: true, 姓名: '云岚·战斗[非当前]', 本名: '' },
+                },
+            },
+        },
+    });
+    assert.equal(d4.setCurrentForm('云岚', '云岚·战斗[非当前]', d4.S.records.__shared__.entries).length, 0);
+    assert.ok(d4.S.records.__shared__.entries['云岚·便服[当前]']);
+    assert.ok(d4.S.records.__shared__.entries['云岚·战斗[非当前]']);
+
+    // Name collision aborts the entire group switch instead of overwriting.
+    const d5 = archive({
+        '林秋·常服[当前]': { 姓名: '林秋·常服[当前]', 本名: '林秋', 核心DNA: '旧常服' },
+        '林秋·常服[非当前]': { 姓名: '林秋·常服[非当前]', 本名: '', 核心DNA: '冲突旧档' },
+        '林秋·冬装[非当前]': { 姓名: '林秋·冬装[非当前]', 本名: '', 核心DNA: '冬装' },
+    });
+    assert.equal(d5.setCurrentForm('林秋', '林秋·冬装[非当前]').length, 0);
+    assert.equal(d5.S.records['A.png'].entries['林秋·常服[非当前]'].核心DNA, '冲突旧档');
+    assert.ok(d5.S.records['A.png'].entries['林秋·常服[当前]']);
+    assert.match(d5.LOG.at(-1), /冲突/);
+});
+
+test('enforceOneCurrent updates global records cleanly and preserves conflicting or field-locked forms', () => {
+    const d = fixture({
+        followMode: 'card',
+        records: {
+            'A.png': {
+                updated: 10,
+                entries: {},
+            },
+            __shared__: {
+                updated: 10,
+                entries: {
+                    '云岚·日常[当前]': { _global: true, 姓名: '云岚·日常[当前]', 本名: '云岚', 核心DNA: '银发' },
+                },
+            },
+        },
+    });
+    d.setSelected('云岚·日常[当前]');
+    const res = d.saveRecord({ 姓名: '云岚·觉醒[当前]', 本名: '', 核心DNA: '金发' }, '2');
+    assert.equal(res, 'created');
+    const shared = d.S.records.__shared__;
+    assert.equal(shared.entries['云岚·日常[当前]'], undefined);
+    assert.equal(shared.entries['云岚·日常[非当前]'].姓名, '云岚·日常[非当前]');
+    assert.equal(shared.entries['云岚·日常[非当前]'].本名, '');
+    assert.equal(d.S.records['A.png'].entries['云岚·觉醒[当前]'].本名, '云岚');
+    assert.equal(d.getSelected(), '云岚·日常[非当前]');
+    assert.ok(shared.updated > 10);
+
+    // Conflicting non-current entry keeps both records and logs warning.
+    const dConflict = archive({
+        '林秋·日常[当前]': { 姓名: '林秋·日常[当前]', 本名: '林秋', 核心DNA: '旧当前' },
+        '林秋·日常[非当前]': { 姓名: '林秋·日常[非当前]', 本名: '', 核心DNA: '已有非当前' },
+        '林秋·战斗[当前]': { 姓名: '林秋·战斗[当前]', 本名: '', 核心DNA: '新当前' },
+    });
+    dConflict.enforceOneCurrent('林秋', '林秋·战斗[当前]');
+    const entries = dConflict.S.records['A.png'].entries;
+    assert.equal(entries['林秋·战斗[当前]'].本名, '林秋');
+    assert.equal(entries['林秋·日常[当前]'].核心DNA, '旧当前');
+    assert.equal(entries['林秋·日常[非当前]'].核心DNA, '已有非当前');
+    assert.match(dConflict.LOG.at(-1), /形态改名冲突/);
+
+    // Field lock on 姓名 or 本名 skips demotion without deleting the old form.
+    const dLock = archive({
+        '林秋·日常[当前]': { _fieldLocks: { 姓名: true }, 姓名: '林秋·日常[当前]', 本名: '林秋' },
+        '林秋·战斗[当前]': { 姓名: '林秋·战斗[当前]', 本名: '林秋' },
+    });
+    dLock.enforceOneCurrent('林秋', '林秋·战斗[当前]');
+    assert.ok(dLock.S.records['A.png'].entries['林秋·日常[当前]']);
+    assert.equal(dLock.S.records['A.png'].entries['林秋·日常[非当前]'], undefined);
+});
+
+

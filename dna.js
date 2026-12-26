@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.5';
+const DNA_VERSION = '3.1.6';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -4976,41 +4976,87 @@ function retagName(name, tag) {
     return body + (tag ? '[' + tag + ']' : '');
 }
 
-/* 把某个形态设为 [当前]：目标打 [当前] 并填本名，同组其它改 [非当前] 并清空本名。
-   锁定的档案一律不动（锁就是「AI 别碰这条」）。返回改动列表。 */
-function setCurrentForm(base, targetName, libraryEntries) {
+/* 把某个形态设为 [当前]：先对整组做冲突与锁预检，再落盘改键并同步内部姓名、本名、选中项与时间戳。
+   锁定的当前形态或姓名/本名字段锁会阻止切换，避免出现双 [当前] 或半成品。返回改动列表。 */
+function planCurrentForm(base, targetName, libraryEntries) {
     const entries = libraryEntries || currentEntries();
-    const list = formGroups(entries).get(base) || [];
-    if (!list.some((x) => x.name === targetName)) return [];
-    /* 目标这条锁着 → 整个切换都不做。只改别人的话，会变成「一个 [当前] 都没有」。 */
-    if (!entries[targetName] || entries[targetName]._locked) return [];
-    const globalTarget = !!entries[targetName]._global;
-    const changed = [];
-    for (const x of list) {
-        const rec = entries[x.name];
-        if (!rec || rec._locked) continue;
-        if (libraryEntries && libraryEntries === S.records[SHARED]?.entries && !!rec._global !== globalTarget) continue;
-        const isTarget = (x.name === targetName);
-        if (!isTarget && x.info.isSealed) continue;   /* 永久封印保持原样 */
-        const tag = isTarget ? '当前' : '非当前';
-        const nn = retagName(x.name, tag);
-        const target = libraryEntries || libOfName(x.name).entries;
-        if (nn !== x.name) {
-            delete target[x.name];
-            if (!rec._fieldLocks) moveFieldLocks(x.name, nn);
-            if (target[nn]) {
-                /* 目标名上已经有一条（AI 刚写的新版）→ 旧这条退场，别覆盖新版 */
-                target[nn]['本名'] = isTarget ? base : '';
-            } else {
-                target[nn] = rec;
-                rec['本名'] = isTarget ? base : '';
-            }
-        } else {
-            rec['本名'] = isTarget ? base : '';
+    const targetRec = entries && entries[targetName];
+    if (!targetRec) return { reason: 'not_found' };
+    const fixedLib = libraryEntries
+        ? (Object.values(S.records || {}).find((b) => b && b.entries === libraryEntries) || { entries: libraryEntries })
+        : null;
+    const globalTarget = !!targetRec._global;
+    const rawList = formGroups(entries).get(base) || [];
+    const list = (libraryEntries && libraryEntries === S.records[SHARED]?.entries)
+        ? rawList.filter((x) => entries[x.name] && !!entries[x.name]._global === globalTarget)
+        : rawList;
+    const target = list.find((x) => x.name === targetName);
+    if (!target) return { reason: 'not_found' };
+    if (target.info.isSealed) return { reason: 'sealed' };
+    const unsealedCount = list.filter((x) => !x.info.isSealed).length;
+    const moves = [], destinations = new Set();
+    let fullKey = targetName;
+    for (const { name, info } of list) {
+        if (info.isSealed) continue;
+        const current = (name === targetName);
+        const rec = entries[name];
+        const lib = fixedLib || libOfName(name);
+        if (!rec || !lib || !lib.entries || lib.entries[name] !== rec) return { reason: 'not_found' };
+        const tag = current ? '当前' : '非当前';
+        const effForm = info.form || (unsealedCount > 1 ? '原形' : '');
+        const to = info.form
+            ? retagName(name, tag)
+            : (unsealedCount > 1 ? `${base}·原形[${tag}]` : (info.tag ? retagName(name, tag) : name));
+        const real = current ? base : '';
+        if (current) fullKey = to;
+        if ((effForm && destinations.has('form:' + effForm)) || destinations.has('key:' + to) ||
+            (to !== name && (entries[to] || lib.entries[to]))) {
+            return { reason: 'conflict' };
         }
-        changed.push({ from: x.name, to: nn, form: x.info.form });
+        if (effForm) destinations.add('form:' + effForm);
+        destinations.add('key:' + to);
+        const rename = to !== name;
+        const updateNameField = rec['姓名'] !== undefined && rec['姓名'] !== to;
+        const updateBase = String(rec['本名'] || '') !== real;
+        if (rec._locked && (current || rename || info.isCurrent)) return { reason: 'locked' };
+        if (rec._locked || (!rename && !updateNameField && !updateBase)) continue;
+        if (((rename || rec['姓名'] !== to) && fieldLocked(name, '姓名', rec)) ||
+            (updateBase && fieldLocked(name, '本名', rec))) {
+            return { reason: 'locked' };
+        }
+        moves.push({ from: name, to, form: effForm, lib, real });
+    }
+    return { moves, fullKey };
+}
+
+function applyCurrentForm(plan) {
+    const now = Date.now();
+    const changed = [];
+    for (const { from, to, form, lib, real } of plan.moves) {
+        const rec = lib.entries[from];
+        if (!rec) continue;
+        if (from !== to) {
+            delete lib.entries[from];
+            lib.entries[to] = rec;
+            if (!rec._fieldLocks) moveFieldLocks(from, to);
+            if (selected === from) selected = to;
+        }
+        rec['姓名'] = to;
+        rec['本名'] = real;
+        lib.updated = now;
+        changed.push({ from, to, form });
     }
     return changed;
+}
+
+function setCurrentForm(base, targetName, libraryEntries) {
+    const plan = planCurrentForm(base, targetName, libraryEntries);
+    if (plan.reason) {
+        if (plan.reason === 'locked') log('形态切换未执行：「' + base + '」存在已锁定形态或姓名/本名字段锁', 'warn');
+        else if (plan.reason === 'conflict') log('形态切换未执行：「' + base + '」存在同名形态冲突，请手动核对', 'warn');
+        return [];
+    }
+    return applyCurrentForm(plan);
 }
 
 /* 正文里点名了某个形态 → 把 [当前] 移过去。
@@ -5034,22 +5080,29 @@ function enforceOneCurrent(base, keepName) {
     const entries = currentEntries();
     /* [当前] 形态的本名必须是原名：AI 偶尔漏填，这里补上 */
     const keep = entries[keepName];
-    if (keep && !keep._locked && !String(keep['本名'] || '').trim()) keep['本名'] = base;
+    const keepLib = keep ? libOfName(keepName) : null;
+    if (keep && keepLib?.entries?.[keepName] === keep && !keep._locked && !fieldLocked(keepName, '本名', keep) && !String(keep['本名'] || '').trim()) {
+        keep['本名'] = base;
+    }
     const list = formGroups().get(base) || [];
     const others = list.filter((x) => x.info.isCurrent && x.name !== keepName);
     for (const x of others) {
-        const rec = entries[x.name];
+        const lib = libOfName(x.name);
+        const rec = lib && lib.entries && lib.entries[x.name];
         if (!rec || rec._locked) continue;
         const nn = retagName(x.name, '非当前');
-        const target = libOfName(x.name).entries;
-        delete target[x.name];
-        if (!rec._fieldLocks) moveFieldLocks(x.name, nn);
-        if (target[nn]) {
-            target[nn]['本名'] = '';
-        } else {
-            target[nn] = rec;
-            rec['本名'] = '';
+        if (lib.entries[nn] || entries[nn]) {
+            log('形态改名冲突，已保留两条档案，请手动核对：' + nn, 'warn');
+            continue;
         }
+        if (fieldLocked(x.name, '姓名', rec) || fieldLocked(x.name, '本名', rec)) continue;
+        delete lib.entries[x.name];
+        lib.entries[nn] = rec;
+        rec['姓名'] = nn;
+        rec['本名'] = '';
+        if (!rec._fieldLocks) moveFieldLocks(x.name, nn);
+        if (selected === x.name) selected = nn;
+        lib.updated = Date.now();
     }
 }
 
