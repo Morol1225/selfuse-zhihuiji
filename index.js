@@ -17192,15 +17192,20 @@ function initFabPreciseReference(fab) {
         const raw = await getWorldEntries("【同人图鉴_动态绿灯】");
         if (raw) entries = Object.values(raw);
       } catch {}
+      const wardrobeApi = window.FanworkAtlasAPI?.wardrobe;
       try {
-        store = await window.FanworkAtlasAPI?.wardrobe?.loadChatStore?.();
+        store = await wardrobeApi?.loadChatStore?.();
       } catch {}
       const wardrobeRoles = store?.roles ? Object.keys(store.roles) : [];
+      const activeDnaForms = store?.activeDnaForms || null;
+      const isRetiredPureBaseKey = typeof wardrobeApi?.isRetiredPureBaseKey === "function"
+        ? name => wardrobeApi.isRetiredPureBaseKey(name, store?.roles, activeDnaForms)
+        : null;
       const roles = [
         ...(getDnaEggRoles?.(null, { requireSend: false }) || []),
         ...getEnabledCharacterRoles(getSettings())
       ];
-      return collectEggCandidateNames({ entries, roles, wardrobeRoles });
+      return collectEggCandidateNames({ entries, roles, wardrobeRoles, activeDnaForms, isRetiredPureBaseKey });
     },
     getChatKey: () => {
       const ctx = getContext();

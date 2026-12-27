@@ -529,4 +529,24 @@ test('enforceOneCurrent updates global records cleanly and preserves conflicting
     assert.equal(dLock.S.records['A.png'].entries['林秋·日常[非当前]'], undefined);
 });
 
+test('dnaEggRoles exposes activeForm and a cloned DNA snapshot for multi-form characters', () => {
+    const d = floorFixture();
+    const rows = d.currentEntries();
+    rows['阿璃·常服[非当前]'] = { 姓名: '阿璃·常服[非当前]', 本名: '', 别称: '璃儿', '性别/年龄': '女/18', 核心DNA: '短发' };
+    rows['阿璃·冬装[当前]'] = { 姓名: '阿璃·冬装[当前]', 本名: '阿璃', 别称: '阿璃姐', '性别/年龄': '男/21', 核心DNA: '围巾' };
 
+    const all = Array.from(d.dnaEggRoles(null));
+    const currentHit = all.find(r => r.name === '阿璃');
+    assert.ok(currentHit);
+    assert.equal(currentHit.activeForm, '冬装');
+    assert.equal(currentHit.dna['性别/年龄'], '男/21');
+
+    currentHit.dna['性别/年龄'] = '外部修改';
+    assert.equal(rows['阿璃·冬装[当前]']['性别/年龄'], '男/21');
+
+    const mentioned = Array.from(d.dnaEggRoles('阿璃换上常服'));
+    const formHit = mentioned.find(r => r.name === '阿璃');
+    assert.ok(formHit);
+    assert.equal(formHit.activeForm, '常服');
+    assert.equal(formHit.dna['性别/年龄'], '女/18');
+});

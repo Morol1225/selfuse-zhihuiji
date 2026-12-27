@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.6';
+const DNA_VERSION = '3.1.7';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -11608,22 +11608,26 @@ function initDnaFloorButtons() {
 function dnaEggRoles(body = null, { requireSend = true } = {}) {
     if (!S.enabled || (requireSend && !S.sendEnabled)) return [];
     const entries = currentEntries();
+    const pack = (base, list, hits = []) => {
+        const active = pickGroupForms(list, hits).at(-1) || list[0];
+        const rec = active ? entries[active.name] : null;
+        return {
+            name: base,
+            aliases: list.flatMap(x => [retagName(x.name, ''), ...aliasSplit(entries[x.name]?.[ALIAS_FIELD])]),
+            activeForm: active?.info?.form || '',
+            dna: rec && typeof rec === 'object' ? { ...rec } : null
+        };
+    };
     if (body === null || body === undefined) {
         const out = [];
         for (const [base, group] of formGroups(entries)) {
             const list = group.filter(x => !x.info.isSealed);
             if (!list.length) continue;
-            out.push({
-                name: base,
-                aliases: list.flatMap(x => [retagName(x.name, ''), ...aliasSplit(entries[x.name]?.[ALIAS_FIELD])])
-            });
+            out.push(pack(base, list, []));
         }
         return out;
     }
-    return mentionedGroups(body, entries).map(([base, list]) => ({
-        name: base,
-        aliases: list.flatMap(x => [retagName(x.name, ''), ...aliasSplit(entries[x.name]?.[ALIAS_FIELD])])
-    }));
+    return mentionedGroups(body, entries).map(([base, list, hits]) => pack(base, list, hits));
 }
 
 export function initializeDna(adapters) {

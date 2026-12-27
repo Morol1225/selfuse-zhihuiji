@@ -208,4 +208,108 @@ test('roster parser, candidate collector, and read-only Atlas cameo supplement h
   assert.equal(carrierPlan.summary, '#1 → 云岚');
 });
 
+test('collectEggCandidateNames filters retired pure-base wardrobe keys while keeping dotted names and DNA bases', () => {
+  // Callback path: filters retired key reported by external API, but never drops dotted Western names.
+  const viaCallback = collectEggCandidateNames({
+    entries: [],
+    roles: [{ name: '林秋', aliases: [] }],
+    wardrobeRoles: ['林秋', '旧壳A', '贝莉卡·格林', '旧壳A·战斗'],
+    isRetiredPureBaseKey: name => name === '旧壳A' || name === '贝莉卡·格林'
+  });
+  assert.deepEqual(viaCallback, ['林秋', '贝莉卡·格林', '旧壳A·战斗']);
 
+  // Fallback path: ·原形 and activeDnaForms filter retired wardrobe shells without hiding DNA base names.
+  const viaFallback = collectEggCandidateNames({
+    entries: [],
+    roles: [{ name: '云岚', aliases: [] }],
+    wardrobeRoles: ['云岚', '青叶', '青叶·原形', '赤羽', '赤羽·冬装', '贝莉卡·韦尔'],
+    activeDnaForms: { 云岚: '便服', 赤羽: '冬装' }
+  });
+  assert.deepEqual(viaFallback, ['云岚', '青叶·原形', '赤羽·冬装', '贝莉卡·韦尔']);
+});
+
+test('resolveEggCameoContext forwards DNA records, skin trait, and active multi-form wardrobe records', async () => {
+  const hintCalls = [];
+  const choiceCalls = [];
+  const atlas = {
+    getWardrobeSettings: () => ({ wardrobeMode: '原装', wardrobeGender: '仅女角' }),
+    wardrobe: {
+      loadChatStore: async () => ({
+        globalHangerMode: 'theme:qipao',
+        globalWardrobeGender: '仅女角',
+        activeDnaForms: { 云岚: '冬装' },
+        roles: {
+          周舟: {
+            castStatus: 'original',
+            hangers: {
+              'theme:qipao': { upper: 'male qipao', lower: '', details: '', dirty: false }
+            },
+            lockedSlots: {}
+          },
+          云岚: {
+            castStatus: 'original',
+            hangers: {
+              'theme:qipao': { upper: 'retired shell qipao', lower: '', details: '', dirty: false }
+            },
+            lockedSlots: {}
+          },
+          '云岚·冬装': {
+            castStatus: 'bound',
+            castingPrimaryCid: 'skin_f',
+            hangers: {
+              'theme:qipao': { upper: 'winter qipao', lower: 'fur trim', details: '', dirty: false }
+            },
+            lockedSlots: {}
+          }
+        }
+      }),
+      readSkins: async () => new Map([[9, { ctag: 'f_skin', trait: 1 }]]),
+      getRoleTraitHints: (role, dna) => {
+        hintCalls.push({ role, dna });
+        return { genderMask: 1 };
+      },
+      faceFor: () => ({ positive: '1.0::f_skin::', suspended: false }),
+      outfitChoice: (_role, _isCanon, dna, mode, gender, trait) => {
+        choiceCalls.push({ dna, mode, gender, trait });
+        const isMale = /男/.test(String(dna?.['性别/年龄'] || ''));
+        const applies = gender === '男女全员' || (gender === '仅女角' ? (trait === 1 || /女/.test(String(dna?.['性别/年龄'] || ''))) : isMale);
+        const hk = applies && !isMale ? mode : 'base';
+        return { hangerKey: hk, slot: hk };
+      }
+    },
+    getCharDetail: async () => ({ idx: 9, content: 'f_skin' })
+  };
+
+  const maleDna = { 姓名: '周舟', '性别/年龄': '男/25' };
+  const femaleDna = { 姓名: '云岚·冬装[当前]', 本名: '云岚', '性别/年龄': '女/20' };
+  const dnaRoles = [
+    { name: '周舟', aliases: [], activeForm: '', dna: maleDna },
+    { name: '云岚', aliases: ['小岚'], activeForm: '冬装', dna: femaleDna }
+  ];
+
+  const note = await resolveEggCameoContext({
+    atlas,
+    leads: ['周舟', '云岚'],
+    books: [],
+    dnaRoles,
+    promptText: ''
+  });
+  assert.equal(hintCalls.length, 1);
+  assert.deepEqual(hintCalls[0].dna, femaleDna);
+  assert.equal(choiceCalls.length, 2);
+  assert.deepEqual(choiceCalls[0], { dna: maleDna, mode: 'theme:qipao', gender: '仅女角', trait: 0 });
+  assert.deepEqual(choiceCalls[1], { dna: femaleDna, mode: 'theme:qipao', gender: '仅女角', trait: 1 });
+  assert.doesNotMatch(note, /male qipao/);
+  assert.doesNotMatch(note, /retired shell qipao/);
+  assert.match(note, /- 云岚：\[🎭皮套已锁定\] 1\.0::f_skin::｜\[👗衣柜已锁定\(theme:qipao\)\] winter qipao; fur trim/);
+
+  // Existing active form line in wardrobe relay suppresses duplicate cameo supplement.
+  const deduped = await resolveEggCameoContext({
+    atlas,
+    leads: ['云岚'],
+    books: [],
+    dnaRoles,
+    promptText: '【剧组造型与衣柜锁定令】\n- 云岚·冬装：[👗衣柜已锁定(theme:qipao)] winter qipao; fur trim'
+  });
+  assert.equal(deduped, '');
+});

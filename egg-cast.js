@@ -54,8 +54,39 @@ function roleIndex(entries = [], roles = []) {
   return { owners, canonical };
 }
 
-export function collectEggCandidateNames({ entries = [], roles = [], wardrobeRoles = [] } = {}) {
+function isRetiredWardrobeBaseKey(name, rolesMapOrSet, activeDnaForms = null, externalCheck = null) {
+  if (!name || name.includes("·")) return false;
+  if (typeof externalCheck === "function") {
+    try {
+      if (externalCheck(name)) return true;
+    } catch {}
+  }
+  const hasOrig = rolesMapOrSet instanceof Set
+    ? rolesMapOrSet.has(`${name}·原形`)
+    : Boolean(rolesMapOrSet && typeof rolesMapOrSet === "object" && Object.hasOwn(rolesMapOrSet, `${name}·原形`));
+  if (hasOrig) return true;
+  if (activeDnaForms && typeof activeDnaForms === "object" && Object.hasOwn(activeDnaForms, name) && activeDnaForms[name]) {
+    return true;
+  }
+  return false;
+}
+
+export function collectEggCandidateNames({
+  entries = [],
+  roles = [],
+  wardrobeRoles = [],
+  activeDnaForms = null,
+  isRetiredPureBaseKey = null
+} = {}) {
   const { owners, canonical } = roleIndex(entries, roles);
+  const normalizedWardrobe = [];
+  const wardrobeSet = new Set();
+  for (const raw of wardrobeRoles || []) {
+    const key = roleName(raw);
+    if (!key) continue;
+    normalizedWardrobe.push(key);
+    wardrobeSet.add(key);
+  }
   const seen = new Set();
   const out = [];
   const push = raw => {
@@ -68,7 +99,10 @@ export function collectEggCandidateNames({ entries = [], roles = [], wardrobeRol
     }
   };
   for (const name of canonical) push(name);
-  for (const name of wardrobeRoles || []) push(name);
+  for (const name of normalizedWardrobe) {
+    if (isRetiredWardrobeBaseKey(name, wardrobeSet, activeDnaForms, isRetiredPureBaseKey)) continue;
+    push(name);
+  }
   return out;
 }
 
@@ -225,7 +259,17 @@ export async function resolveEggCameoContext({
     if (name) inGreenlight.add(name);
   }
   const inWardrobe = existingWardrobeNames(promptText);
-  const { canonical: dnaNames } = roleIndex([], dnaRoles);
+  const { owners: dnaOwners, canonical: dnaNames } = roleIndex([], dnaRoles);
+  const dnaByCanonical = new Map();
+  for (const item of dnaRoles || []) {
+    const key = roleName(item?.name);
+    if (key && !dnaByCanonical.has(key)) dnaByCanonical.set(key, item);
+  }
+  const resolveDnaMeta = lead => {
+    if (dnaByCanonical.has(lead)) return dnaByCanonical.get(lead);
+    const mapped = dnaOwners.get(lead);
+    return mapped ? dnaByCanonical.get(mapped) || null : null;
+  };
   const wardrobeLines = [];
   const charBlocks = [];
 
@@ -235,10 +279,15 @@ export async function resolveEggCameoContext({
   if (atlas && typeof atlas === "object") {
     let store = null;
     try { store = await atlas.wardrobe?.loadChatStore?.(); } catch {}
+    const storeRoles = store?.roles && typeof store.roles === "object" ? store.roles : null;
+    const externalRetiredCheck = typeof atlas.wardrobe?.isRetiredPureBaseKey === "function"
+      ? name => atlas.wardrobe.isRetiredPureBaseKey(name, storeRoles, store?.activeDnaForms)
+      : null;
+    const checkRetired = name => isRetiredWardrobeBaseKey(name, storeRoles, store?.activeDnaForms, externalRetiredCheck);
     const activeWorks = new Set();
     try {
       for (const hit of atlas.wardrobe?.getCurrentHits?.() || []) if (hit?.wtag) activeWorks.add(hit.wtag);
-      for (const r of Object.values(store?.roles || {})) {
+      for (const r of Object.values(storeRoles || {})) {
         if (r?.castStatus === "canon" && r.boundCanonCid && typeof atlas.searchChars === "function") {
           for (const h of atlas.searchChars(r.boundCanonCid, 5) || []) {
             if (h.cid === r.boundCanonCid && h.wtag) activeWorks.add(h.wtag);
@@ -257,14 +306,27 @@ export async function resolveEggCameoContext({
       if (!lower && !details) return upper;
       return [upper, lower, details].join("; ").replace(/(?:;\s*)+$/, "").trim();
     };
+    const ownRole = key => (key && storeRoles && Object.hasOwn(storeRoles, key) ? storeRoles[key] : null);
 
     for (const lead of leads) {
-      const role = store?.roles?.[lead];
-      if (role && !inWardrobe.has(lead)) {
+      const dnaMeta = resolveDnaMeta(lead);
+      const dnaRec = dnaMeta?.dna && typeof dnaMeta.dna === "object" ? dnaMeta.dna : null;
+      const activeForm = (!lead.includes("·") && (store?.activeDnaForms?.[lead] || dnaMeta?.activeForm)) || "";
+      const activeFormKey = activeForm ? `${lead}·${activeForm}` : "";
+      const alreadyInWardrobe = inWardrobe.has(lead) || Boolean(activeFormKey && inWardrobe.has(activeFormKey));
+      const role = storeRoles
+        ? (ownRole(activeFormKey) ||
+          (!checkRetired(lead) && ownRole(lead)) ||
+          (!lead.includes("·") && ownRole(`${lead}·原形`)) ||
+          ownRole(lead) ||
+          null)
+        : null;
+      if (role && !alreadyInWardrobe) {
         const isCanon = role.castStatus === "canon" && Boolean(role.boundCanonCid);
         const parts = [];
+        let skinTrait = Number(role.skinMetaSnap?.trait) || 0;
         try {
-          if (isCanon && !inGreenlight.has(lead)) {
+          if (isCanon && !inGreenlight.has(lead) && !(activeFormKey && inGreenlight.has(activeFormKey))) {
             const detail = await atlas.getCharDetail?.(role.boundCanonCid);
             if (detail?.content?.trim()) charBlocks.push(`▍${lead}\n${detail.content.trim()}`);
           } else if (!isCanon && role.castingPrimaryCid) {
@@ -272,8 +334,10 @@ export async function resolveEggCameoContext({
             let skinTag = "";
             if (detail && typeof detail.idx === "number" && typeof atlas.wardrobe?.readSkins === "function" && typeof atlas.wardrobe?.faceFor === "function") {
               const skins = await atlas.wardrobe.readSkins([detail.idx]);
-              const hints = atlas.wardrobe.getRoleTraitHints?.(role) || {};
-              const plan = atlas.wardrobe.faceFor(role, hints, skins?.get?.(detail.idx), false);
+              const skin = skins?.get?.(detail.idx);
+              if (Number(skin?.trait)) skinTrait = Number(skin.trait);
+              const hints = atlas.wardrobe.getRoleTraitHints?.(role, dnaRec) || {};
+              const plan = atlas.wardrobe.faceFor(role, hints, skin, false);
               if (plan?.positive && !plan.suspended) {
                 skinTag = "[🎭皮套已锁定] " + plan.positive + (plan.negative ? " | uc:" + plan.negative : "");
               }
@@ -283,7 +347,7 @@ export async function resolveEggCameoContext({
             }
             if (skinTag) parts.push(skinTag);
           }
-          const choice = atlas.wardrobe?.outfitChoice?.(role, isCanon, null, effMode, effGender, 0);
+          const choice = atlas.wardrobe?.outfitChoice?.(role, isCanon, dnaRec, effMode, effGender, skinTrait);
           const hk = choice?.hangerKey || choice?.slot || "base";
           const slot = choice?.slot || (hk === "theme:swimsuit" ? "swimsuit" : hk);
           const hanger = role.hangers?.[hk];
@@ -296,7 +360,7 @@ export async function resolveEggCameoContext({
         if (parts.length) wardrobeLines.push(`- ${lead}：${parts.join("｜")}`);
         continue;
       }
-      if (!role && !inGreenlight.has(lead) && !dnaNames.has(lead)
+      if (!role && !alreadyInWardrobe && !inGreenlight.has(lead) && !dnaNames.has(lead)
           && typeof atlas.searchChars === "function" && typeof atlas.getCharDetail === "function") {
         try {
           const q = lead.toLowerCase();
