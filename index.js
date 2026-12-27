@@ -1,4 +1,5 @@
 import { initAtlasEggs } from "./atlas-eggs.js";
+import { applyCharacterHighlightToButton, buildCharacterButtonColorCSS, normalizeButtonColor, resolveCharacterButtonHighlight } from "./char-btn-color.js";
 import { collectEggCandidateNames, parseEggCastRoster, planEggCast, resolveEggCameoContext } from "./egg-cast.js";
 import { createNovelAIGuard, delayWithSignal, GUARD_KEY, submitNovelAI } from "./novelai-guard.js";
 import { allowPromptSize, applySize, estimateAnlas, populateSizes, quoteText, refreshSizeQuote } from "./novelai-resolution.js";
@@ -15658,8 +15659,55 @@ function applyGenerateButtonStyle(styleName, isDark = true) {
       css += "";
       break;
   }
+  css += buildCharacterButtonColorCSS(styleName, isDark);
   styleEl.textContent = css;
   currentButtonStyleCSS = css;
+  const visitedDocs = /* @__PURE__ */ new Set();
+  const syncStyleDocs = (doc) => {
+    if (!doc || visitedDocs.has(doc)) return;
+    visitedDocs.add(doc);
+    if (doc !== document) injectButtonStyleToDocument(doc);
+    try {
+      doc.querySelectorAll("iframe").forEach((iframe) => {
+        try {
+          if (iframe.contentDocument) syncStyleDocs(iframe.contentDocument);
+        } catch (_) {
+        }
+      });
+    } catch (_) {
+    }
+  };
+  syncStyleDocs(document);
+}
+function syncButtonCharacterHighlight(button, settings3 = extension_settings[extensionName]) {
+  if (!button) return;
+  try {
+    const text = button.dataset?.change || button.dataset?.link || "";
+    const match = resolveCharacterButtonHighlight(text, settings3);
+    applyCharacterHighlightToButton(button, match);
+  } catch (err) {
+    console.warn("[CharacterButtonColor] 刷新按钮高亮失败:", err);
+  }
+}
+function refreshAllCharacterButtonHighlights(settings3 = extension_settings[extensionName]) {
+  const visitedDocs = /* @__PURE__ */ new Set();
+  const visitDoc = (doc) => {
+    if (!doc || visitedDocs.has(doc)) return;
+    visitedDocs.add(doc);
+    try {
+      doc.querySelectorAll("button.st-chatu8-image-button").forEach((btn) => {
+        syncButtonCharacterHighlight(btn, settings3);
+      });
+      doc.querySelectorAll("iframe").forEach((iframe) => {
+        try {
+          if (iframe.contentDocument) visitDoc(iframe.contentDocument);
+        } catch (_) {
+        }
+      });
+    } catch (_) {
+    }
+  };
+  visitDoc(document);
 }
 var currentButtonStyleCSS;
 var init_buttonstyle = __esm({
@@ -28222,6 +28270,7 @@ var init_character_config = __esm({
         "\u9ED8\u8BA4\u89D2\u8272": {
           nameCN: "",
           nameEN: "",
+          buttonColor: "",
           characterTraits: "",
           // 角色特征
           facialFeatures: "",
@@ -34330,6 +34379,31 @@ function setupCharacterControls(container) {
       console.log("[characterPreset] \u5DF2\u4FDD\u5B58\u89D2\u8272\u53D1\u9001\u56FE\u7247\u8BBE\u7F6E:", this.checked);
     }
   });
+  const applyColorChoice = (rawColor, enabled) => {
+    const presetId = extension_settings29[extensionName].characterPresetId;
+    const normalized = enabled ? normalizeButtonColor(rawColor) : "";
+    const enabledEl = document.getElementById("char_buttonColor_enabled");
+    const pickerEl = document.getElementById("char_buttonColor_picker");
+    if (enabledEl) enabledEl.checked = Boolean(normalized);
+    if (pickerEl && normalized) pickerEl.value = normalized;
+    updateCharacterButtonColorUI(normalized);
+    if (presetId && extension_settings29[extensionName].characterPresets?.[presetId]) {
+      saveCurrentCharacterData(presetId);
+    }
+  };
+  container.find("#char_buttonColor_enabled").on("change", function() {
+    const pickerEl = document.getElementById("char_buttonColor_picker");
+    applyColorChoice(pickerEl?.value || "#e53935", this.checked);
+  });
+  container.find("#char_buttonColor_picker").on("input change", function() {
+    applyColorChoice(this.value, true);
+  });
+  container.find(".ch-char-color-swatch").on("click", function() {
+    applyColorChoice(this.dataset.color || "#e53935", true);
+  });
+  container.find("#char_buttonColor_clear").on("click", function() {
+    applyColorChoice("", false);
+  });
   bindCharacterFieldListeners();
   loadCharacterPreset();
 }
@@ -34382,6 +34456,17 @@ function loadCharacterPreset() {
   loadCharacterPresetData(newPresetId);
   saveSettingsDebounced21();
 }
+function updateCharacterButtonColorUI(color = "") {
+  const normalized = normalizeButtonColor(color);
+  const enabledEl = document.getElementById("char_buttonColor_enabled");
+  const pickerEl = document.getElementById("char_buttonColor_picker");
+  const labelEl = document.getElementById("char_buttonColor_label");
+  const clearEl = document.getElementById("char_buttonColor_clear");
+  if (enabledEl) enabledEl.checked = Boolean(normalized);
+  if (pickerEl) pickerEl.value = normalized || "#e53935";
+  if (labelEl) labelEl.textContent = normalized ? `已启用：${normalized}` : "未启用（沿用按钮默认色）";
+  if (clearEl) clearEl.disabled = !normalized;
+}
 function loadCharacterPresetData(presetId) {
   const settings3 = extension_settings29[extensionName];
   const preset = settings3.characterPresets[presetId];
@@ -34402,6 +34487,7 @@ function loadCharacterPresetData(presetId) {
   if (sendPhotoElement) sendPhotoElement.checked = preset.sendPhoto === true;
   const sendAudioElement = document.getElementById("char_send_audio");
   if (sendAudioElement) sendAudioElement.checked = preset.sendAudio === true;
+  updateCharacterButtonColorUI(preset.buttonColor || "");
   loadCharacterPhoto(preset);
   loadCharacterAudio(preset);
   loadCharacterOutfitSelector();
@@ -34462,6 +34548,7 @@ function createNewCharacterPreset() {
       emptyPreset.photoPrompt = "";
       emptyPreset.sendPhoto = false;
       emptyPreset.sendAudio = false;
+      emptyPreset.buttonColor = "";
       emptyPreset.generationContext = "";
       emptyPreset.generationWorldBook = "";
       emptyPreset.generationVariables = {};
@@ -34551,6 +34638,13 @@ function saveCurrentCharacterData(presetId) {
   }
   const existingPreset = settings3.characterPresets[presetId] || {};
   normalizeCharacterPreset(existingPreset);
+  const btnColorEnabledEl = document.getElementById("char_buttonColor_enabled");
+  const btnColorPickerEl = document.getElementById("char_buttonColor_picker");
+  if (btnColorEnabledEl) {
+    preset.buttonColor = btnColorEnabledEl.checked ? normalizeButtonColor(btnColorPickerEl?.value || "") : "";
+  } else {
+    preset.buttonColor = normalizeButtonColor(existingPreset.buttonColor || "");
+  }
   preset.photoMedia = existingPreset.photoMedia || [];
   preset.audioMedia = existingPreset.audioMedia || [];
   preset.selectedPhotoId = existingPreset.selectedPhotoId || null;
@@ -34568,6 +34662,7 @@ function saveCurrentCharacterData(presetId) {
   preset.generationVariables = existingPreset.generationVariables || {};
   settings3.characterPresets[presetId] = preset;
   saveSettingsDebounced21();
+  refreshAllCharacterButtonHighlights(settings3);
 }
 function deleteCharacterPreset() {
   const settings3 = extension_settings29[extensionName];
@@ -34583,6 +34678,7 @@ function deleteCharacterPreset() {
       loadCharacterPresetList();
       loadCharacterPreset();
       saveSettingsDebounced21();
+      refreshAllCharacterButtonHighlights(settings3);
     }
   });
 }
@@ -34905,6 +35001,7 @@ function importCharacterPreset() {
           if (select) select.value = firstImportedKey;
           loadCharacterPresetData(firstImportedKey);
         }
+        refreshAllCharacterButtonHighlights(settings3);
         let message = `\u6210\u529F\u5BFC\u5165 ${Object.keys(charactersToImport).length} \u4E2A\u89D2\u8272\u9884\u8BBE\uFF0C\u5176\u4E2D ${newCharactersCount} \u4E2A\u662F\u5168\u65B0\u7684\u3002`;
         if (importOutfits) {
           message += `
@@ -36948,6 +37045,7 @@ function loadCharacterEnablePreset() {
     bindChatInput.value = preset.bindChatId || "";
   }
   saveSettingsDebounced22();
+  refreshAllCharacterButtonHighlights(settings3);
 }
 function updateCharacterEnablePreset() {
   const settings3 = extension_settings31[extensionName];
@@ -38200,6 +38298,7 @@ function loadCharacterCommonPreset() {
     textarea.value = (preset.characters || []).join("\n");
   }
   saveSettingsDebounced24();
+  refreshAllCharacterButtonHighlights(settings3);
 }
 function updateCharacterCommonPreset() {
   const settings3 = extension_settings33[extensionName];
@@ -39683,9 +39782,11 @@ async function handleExtractedData(extracted, metadata = {}) {
         }
       }
     }
+    const prevButtonColor = normalizeButtonColor(settings3.characterPresets[presetName]?.buttonColor || "");
     settings3.characterPresets[presetName] = {
       nameCN: charData.nameCN,
       nameEN: charData.nameEN,
+      buttonColor: prevButtonColor,
       characterTraits: charData.characterTraits,
       // 角色特征
       facialFeatures: charData.facialFeatures,
@@ -43349,6 +43450,7 @@ async function handleTagModifyRequest(el, currentTag, inputEl, originalTag = nul
       }
       if (button) {
         button.dataset.change = formatted;
+        syncButtonCharacterHighlight(button);
       }
       if (inputEl) {
         inputEl.value = newTag;
@@ -46326,6 +46428,7 @@ function showEditDialog(img, button) {
     if (currentMode2 === "image") {
       imageText = input.value;
       button.dataset.change = formatted;
+      syncButtonCharacterHighlight(button);
       if (button.dataset.link) {
         updateItemImgChange(button.dataset.link, formatted);
       }
@@ -46505,6 +46608,7 @@ function showEditDialog(img, button) {
         imageText = input.value;
         const formatted = input.value.trim().replace(/\n/g, "\\n");
         button.dataset.change = formatted;
+        syncButtonCharacterHighlight(button);
         if (button.dataset.link) {
           updateItemImgChange(button.dataset.link, formatted);
         }
@@ -46529,6 +46633,7 @@ function showEditDialog(img, button) {
       } else {
         imageText = displayContent;
         button.dataset.change = formatted;
+        syncButtonCharacterHighlight(button);
         if (button.dataset.link) {
           updateItemImgChange(button.dataset.link, formatted);
         }
@@ -46579,6 +46684,7 @@ function showEditDialog(img, button) {
       imageText = input.value;
       const formatted = input.value.trim().replace(/\n/g, "\\n");
       button.dataset.change = formatted;
+      syncButtonCharacterHighlight(button);
       if (button.dataset.link) {
         updateItemImgChange(button.dataset.link, formatted);
       }
@@ -46598,6 +46704,7 @@ function showEditDialog(img, button) {
         }
         if (meta.change && !button.dataset.change) {
           button.dataset.change = meta.change;
+          syncButtonCharacterHighlight(button);
           imageText = meta.change.replace(/\\n/g, "\n");
           updated = true;
         }
@@ -46686,6 +46793,7 @@ function showEditDialog(img, button) {
     const originalLink = button.dataset.link || "";
     imageText = originalLink.replace(/\\n/g, "\n");
     button.dataset.change = originalLink;
+    syncButtonCharacterHighlight(button);
     if (button.dataset.link) {
       updateItemImgChange(button.dataset.link, originalLink);
     }
@@ -47041,6 +47149,7 @@ ${p1}`;
     updateBackdrop();
     const newTag = cleanedImageValue.replace(/\n/g, "\\n");
     button.dataset.change = newTag;
+    syncButtonCharacterHighlight(button);
     button.dataset.activeMode = "image";
     button.textContent = "\u751F\u6210\u56FE\u7247";
     if (button.dataset.link) {
@@ -56809,6 +56918,7 @@ async function createButtonAtPosition(insertPosition, tag, nodeInfos, doc, rootE
   button.dataset.requestId = requestId;
   button.dataset.imageTag = link;
   button.dataset.createdAt = String(Date.now());
+  syncButtonCharacterHighlight(button, settings3);
   let pressTimer = null;
   let isLongPress2 = false;
   const longPressThreshold = 1200;
@@ -56876,6 +56986,7 @@ async function createButtonAtPosition(insertPosition, tag, nodeInfos, doc, rootE
   if (change) {
     button.dataset.change = change;
   }
+  syncButtonCharacterHighlight(button, settings3);
   if (video) {
     button.dataset.video = video;
   }
@@ -56987,6 +57098,7 @@ async function tryMountImageFromDB(button, span, settings3, imageAlt = "Generate
     if (change) {
       button.dataset.change = change;
     }
+    syncButtonCharacterHighlight(button, settings3);
     if (video) {
       button.dataset.video = video;
     }
@@ -57273,6 +57385,7 @@ async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image"
     button.dataset.requestId = requestId;
     button.dataset.imageTag = link;
     button.dataset.createdAt = String(Date.now());
+    syncButtonCharacterHighlight(button, extension_settings56[extensionName]);
     let pressTimer = null;
     let isLongPress2 = false;
     const longPressThreshold = 1200;
@@ -57319,6 +57432,7 @@ async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image"
       if (change) {
         button.dataset.change = change;
       }
+      syncButtonCharacterHighlight(button, extension_settings56[extensionName]);
       if (video) {
         button.dataset.video = video;
       }
@@ -61308,6 +61422,7 @@ function initSendData(settingsModal) {
             select.value = matchedPresetId;
             $(select).trigger("change");
           }
+          refreshAllCharacterButtonHighlights(settings3);
         }
       }
       await saveMetadata();

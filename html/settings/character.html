@@ -138,6 +138,26 @@
                 <label for="char_nameEN">角色英文名称</label>
                 <input type="text" id="char_nameEN" class="st-chatu8-text-input" />
             </div>
+            <div class="st-chatu8-field-col" style="margin-top: 8px;">
+                <label>生图按钮高亮颜色（单人命中）</label>
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer;">
+                        <input type="checkbox" id="char_buttonColor_enabled" class="st-chatu8-checkbox">
+                        <span>单人命中时按钮变色</span>
+                    </label>
+                    <input type="color" id="char_buttonColor_picker" value="#e53935" title="选择按钮高亮颜色" style="width: 34px; height: 28px; padding: 1px; border-radius: 4px; border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.25)); background: transparent; cursor: pointer;">
+                    <div style="display: inline-flex; align-items: center; gap: 4px;">
+                        <button type="button" class="ch-char-color-swatch" data-color="#e53935" title="绯红 (#e53935)" style="width: 20px; height: 20px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.5); background: #e53935; cursor: pointer; padding: 0;"></button>
+                        <button type="button" class="ch-char-color-swatch" data-color="#ec4899" title="玫粉 (#ec4899)" style="width: 20px; height: 20px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.5); background: #ec4899; cursor: pointer; padding: 0;"></button>
+                        <button type="button" class="ch-char-color-swatch" data-color="#f59e0b" title="琥珀 (#f59e0b)" style="width: 20px; height: 20px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.5); background: #f59e0b; cursor: pointer; padding: 0;"></button>
+                        <button type="button" class="ch-char-color-swatch" data-color="#10b981" title="翠绿 (#10b981)" style="width: 20px; height: 20px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.5); background: #10b981; cursor: pointer; padding: 0;"></button>
+                        <button type="button" class="ch-char-color-swatch" data-color="#0ea5e9" title="冰蓝 (#0ea5e9)" style="width: 20px; height: 20px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.5); background: #0ea5e9; cursor: pointer; padding: 0;"></button>
+                    </div>
+                    <button type="button" class="st-chatu8-btn" id="char_buttonColor_clear" style="padding: 3px 8px; font-size: 12px;">恢复默认</button>
+                    <span id="char_buttonColor_label" style="font-size: 12px; opacity: 0.85;">未启用（沿用按钮默认色）</span>
+                </div>
+                <small style="opacity: 0.72; margin-top: 4px;">仅当生图提示词检测到该角色单人出场（含服装变量）时，保留当前按钮样式并替换为绑定颜色；多人画面保持原色。</small>
+            </div>
 
             <!-- 全身组合 Token 统计 -->
             <div class="st-chatu8-settings-section" style="background: var(--SmartThemeBlurTintColor); padding: 10px; border-radius: 8px; margin-top: 10px; margin-bottom: 10px;">
