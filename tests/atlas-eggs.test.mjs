@@ -192,3 +192,46 @@ test("empty pool and disabled weights have different diagnostics", async () => {
     await assert.rejects(draw(), missing ? /云端资源中心/ : /权重与分类管理/);
   }
 });
+
+test("bundleSnapshot restores exact multi-egg and single-egg history and reports auto-lock", async () => {
+  for (const mode of ["multi-ok", "multi-count-mismatch", "multi-tampered-item", "multi-tampered-payload", "single-bundle"]) {
+    const { api, modal, draw, calls } = fixture();
+    const [first, second] = api.getActiveBundle();
+    const before = mode === "single-bundle" ? [first] : [first, second];
+    let active = before.slice();
+    const multiPayload = "【本轮彩蛋灵感（共 2 条）】\n使用说明：引导\n\n=== 彩蛋 #1 ===\n"
+      + first.title + "\n\n=== 彩蛋 #2 ===\n" + second.title;
+    const last = {
+      id: first.id,
+      snapshot: first,
+      bundleSnapshot: mode === "multi-tampered-item" ? [first, { ...second, title: "Moon" }] : before.slice(),
+      payload: mode === "single-bundle"
+        ? api.buildPayload(first)
+        : (mode === "multi-tampered-payload" ? multiPayload.replace(second.title, "Moon") : multiPayload)
+    };
+    let reuse = 0, attempts = 0;
+    api.getHistory = () => [last];
+    api.getActiveBundle = () => active;
+    api.rollBatch = async () => { attempts++; return active = []; };
+    const query = modal.querySelector;
+    const tab = { classList: { contains: () => true } };
+    modal.querySelector = selector => {
+      switch (selector) {
+        case '.fg-tab[data-tab="eggs"]':
+        case ".fg-tab.active": return tab;
+        case "#fg_egg_history_toggle":
+        case "#fg_egg_history_panel": return {};
+        case `[data-egg-bundle-cnt="${before.length}"].is-picked`:
+          return mode === "multi-count-mismatch" ? null : {};
+        case '.fg-egg-hist-reuse[data-hidx="0"]':
+          return { click() { reuse++; active = last.bundleSnapshot.slice(); } };
+        default: return query(selector);
+      }
+    };
+    const expectReuse = mode === "multi-ok" || mode === "single-bundle";
+    await assert.rejects(draw(), expectReuse ? /已复用上次彩蛋并自动锁定/ : /未覆盖/);
+    assert.equal(reuse, expectReuse ? 1 : 0);
+    assert.equal(attempts, 5);
+    assert.deepEqual(calls, ["config"]);
+  }
+});

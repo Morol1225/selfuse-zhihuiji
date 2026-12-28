@@ -226,6 +226,24 @@ test('collectEggCandidateNames filters retired pure-base wardrobe keys while kee
     activeDnaForms: { 云岚: '便服', 赤羽: '冬装' }
   });
   assert.deepEqual(viaFallback, ['云岚', '青叶·原形', '赤羽·冬装', '贝莉卡·韦尔']);
+
+  // Fallback path also retires any pure base key that has a middot-prefixed form, even without ·原形 or activeDnaForms.
+  const viaPrefixAndMonster = collectEggCandidateNames({
+    entries: [{ comment: '白石', key: ['白石'], content: 'tags' }],
+    roles: [{ name: '白石', aliases: [] }],
+    wardrobeRoles: ['白石', '青叶', '青叶·战斗', '贝莉卡', '贝莉卡·格林', '深渊魔龙', '巨岩兽', '巨岩兽·狂化'],
+    wardrobeStoreRoles: {
+      白石: { isNonHumanMonster: false },
+      青叶: {},
+      '青叶·战斗': {},
+      贝莉卡: {},
+      '贝莉卡·格林': {},
+      深渊魔龙: { isNonHumanMonster: true },
+      巨岩兽: {},
+      '巨岩兽·狂化': { isNonHumanMonster: true }
+    }
+  });
+  assert.deepEqual(viaPrefixAndMonster, ['白石', '青叶·战斗', '贝莉卡·格林']);
 });
 
 test('resolveEggCameoContext forwards DNA records, skin trait, and active multi-form wardrobe records', async () => {

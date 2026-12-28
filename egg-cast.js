@@ -61,10 +61,14 @@ function isRetiredWardrobeBaseKey(name, rolesMapOrSet, activeDnaForms = null, ex
       if (externalCheck(name)) return true;
     } catch {}
   }
-  const hasOrig = rolesMapOrSet instanceof Set
-    ? rolesMapOrSet.has(`${name}·原形`)
-    : Boolean(rolesMapOrSet && typeof rolesMapOrSet === "object" && Object.hasOwn(rolesMapOrSet, `${name}·原形`));
-  if (hasOrig) return true;
+  const prefix = `${name}·`;
+  if (rolesMapOrSet instanceof Set) {
+    for (const key of rolesMapOrSet) {
+      if (typeof key === "string" && key.startsWith(prefix)) return true;
+    }
+  } else if (rolesMapOrSet && typeof rolesMapOrSet === "object") {
+    if (Object.keys(rolesMapOrSet).some(key => key.startsWith(prefix))) return true;
+  }
   if (activeDnaForms && typeof activeDnaForms === "object" && Object.hasOwn(activeDnaForms, name) && activeDnaForms[name]) {
     return true;
   }
@@ -75,18 +79,23 @@ export function collectEggCandidateNames({
   entries = [],
   roles = [],
   wardrobeRoles = [],
+  wardrobeStoreRoles = null,
   activeDnaForms = null,
   isRetiredPureBaseKey = null
 } = {}) {
   const { owners, canonical } = roleIndex(entries, roles);
+  const rawWardrobe = wardrobeRoles?.length
+    ? wardrobeRoles
+    : (wardrobeStoreRoles && typeof wardrobeStoreRoles === "object" ? Object.keys(wardrobeStoreRoles) : []);
   const normalizedWardrobe = [];
   const wardrobeSet = new Set();
-  for (const raw of wardrobeRoles || []) {
+  for (const raw of rawWardrobe) {
     const key = roleName(raw);
     if (!key) continue;
     normalizedWardrobe.push(key);
     wardrobeSet.add(key);
   }
+  const retirementSource = wardrobeStoreRoles && typeof wardrobeStoreRoles === "object" ? wardrobeStoreRoles : wardrobeSet;
   const seen = new Set();
   const out = [];
   const push = raw => {
@@ -100,7 +109,8 @@ export function collectEggCandidateNames({
   };
   for (const name of canonical) push(name);
   for (const name of normalizedWardrobe) {
-    if (isRetiredWardrobeBaseKey(name, wardrobeSet, activeDnaForms, isRetiredPureBaseKey)) continue;
+    if (wardrobeStoreRoles && Object.hasOwn(wardrobeStoreRoles, name) && wardrobeStoreRoles[name]?.isNonHumanMonster === true) continue;
+    if (isRetiredWardrobeBaseKey(name, retirementSource, activeDnaForms, isRetiredPureBaseKey)) continue;
     push(name);
   }
   return out;

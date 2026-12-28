@@ -17253,7 +17253,14 @@ function initFabPreciseReference(fab) {
         ...(getDnaEggRoles?.(null, { requireSend: false }) || []),
         ...getEnabledCharacterRoles(getSettings())
       ];
-      return collectEggCandidateNames({ entries, roles, wardrobeRoles, activeDnaForms, isRetiredPureBaseKey });
+      return collectEggCandidateNames({
+        entries,
+        roles,
+        wardrobeRoles,
+        wardrobeStoreRoles: store?.roles || null,
+        activeDnaForms,
+        isRetiredPureBaseKey
+      });
     },
     getChatKey: () => {
       const ctx = getContext();

@@ -69,24 +69,48 @@ export function eggChanceText(cfg) {
   return `主题 ${content}% · 服装 ${outfit}% · 人设 ${persona}%` + (cfg.onlyNew ? " · 仅抽新增" : "");
 }
 
-// Atlas 6.8.4 clears its active bundle on an empty roll. Its history can
-// restore one snapshot only. Never replace a multi-egg bundle with its head.
+function eggPayloadBody(api, item) {
+  return api.buildPayload(item).split("\n").slice(2).join("\n").trim();
+}
+
+function bundleMatches(api, actual, expected) {
+  return Array.isArray(actual) && Array.isArray(expected) && expected.length > 0
+    && actual.length === expected.length
+    && expected.every((item, i) => String(actual[i]?.id) === String(item?.id)
+      && api.buildPayload(actual[i]).trim() === api.buildPayload(item).trim());
+}
+
+// Atlas 6.8.4 clears its active bundle on an empty roll and only stores one
+// snapshot. Atlas 6.14.3+ adds bundleSnapshot for 1-5 eggs and auto-locks reuse.
 async function reuseLastEgg(api, modal, before, stillCurrent) {
-  if (before.length !== 1) return false;
+  const none = { restored: false, autoLocked: false };
+  if (!before.length || before.length > 5) return none;
   const last = api.getHistory()[0];
-  const payload = api.buildPayload(before[0]).trim();
-  if (!last?.snapshot || last.payload !== payload || String(last.id) !== String(before[0].id)
-      || api.buildPayload(last.snapshot).trim() !== payload) return false;
+  if (!last || String(last.id) !== String(before[0]?.id)) return none;
+  const hasBundleSnapshot = Array.isArray(last.bundleSnapshot) && last.bundleSnapshot.length > 0;
+  const saved = hasBundleSnapshot ? last.bundleSnapshot : (before.length === 1 && last.snapshot ? [last.snapshot] : null);
+  if (!saved || !bundleMatches(api, saved, before)) return none;
+  const rawPayload = String(last.payload || "").trim();
+  if (before.length === 1) {
+    if (rawPayload !== api.buildPayload(before[0]).trim()) return none;
+  } else {
+    const sections = rawPayload.split(/^=== 彩蛋 #\d+ ===\s*$/m).slice(1);
+    const expectedBodies = before.map(item => eggPayloadBody(api, item));
+    if (sections.length !== before.length || !expectedBodies.every((body, i) => body && sections[i].trim() === body)) return none;
+  }
   const toggle = () => modal.querySelector("#fg_egg_history_toggle");
   const openedHere = !modal.querySelector("#fg_egg_history_panel");
   if (openedHere) toggle()?.click();
   try {
     const button = await waitFor(() => !stillCurrent() || modal.querySelector('.fg-egg-hist-reuse[data-hidx="0"]'), 1500);
     if (!button || !stillCurrent() || api.getHistory()[0] !== last || api.getActiveBundle().length
-        || !api.getCfg().enabled || !modal.querySelector('[data-egg-bundle-cnt="1"].is-picked')) return false;
+        || !api.getCfg().enabled || !modal.querySelector(`[data-egg-bundle-cnt="${before.length}"].is-picked`)) return none;
     button.click();
-    const current = api.getActiveBundle();
-    return current.length === 1 && api.buildPayload(current[0]).trim() === payload;
+    const restored = bundleMatches(api, api.getActiveBundle(), before)
+      || Boolean(await waitFor(() => !stillCurrent() || bundleMatches(api, api.getActiveBundle(), before), 500));
+    if (!restored || !stillCurrent() || !bundleMatches(api, api.getActiveBundle(), before)) return none;
+    const autoLocked = readEggLock(modal.querySelector("#fg_egg_lock_btn")) === true || hasBundleSnapshot;
+    return { restored: true, autoLocked };
   } finally {
     if (openedHere && stillCurrent() && modal.querySelector("#fg_egg_history_panel")) toggle()?.click();
   }
@@ -98,7 +122,7 @@ async function emptyDrawMessage(api, modal, before, stillCurrent) {
   let hint = chances.includes(100)
     ? "请检查参与抽取的素材包、分类权重和屏蔽项"
     : "可能是本轮概率未命中，建议把主题内容调至 100% 并检查参与抽取的素材";
-  let restored = false;
+  let reuse = { restored: false, autoLocked: false };
   // The public API has no pool counts. Read Atlas's own distribution on
   // failure only, without accessing its database or modifying its weights.
   const tab = modal.querySelector('.fg-tab[data-tab="eggs"]');
@@ -112,14 +136,16 @@ async function emptyDrawMessage(api, modal, before, stillCurrent) {
         const dist = modal.querySelector(".fg-egg-dist-card");
         if (dist && !dist.querySelector(".fg-egg-dist-seg")) hint = "图鉴彩蛋包没有参与抽取的条目，请检查「权重与分类管理」";
         else if (!dist && modal.querySelector("#fg_pane_eggs [data-goto-cloud-center]")) hint = "本地彩蛋包不可用，请在图鉴「云端资源中心」同步";
-        restored = await reuseLastEgg(api, modal, before, active);
+        reuse = await reuseLastEgg(api, modal, before, active);
       }
     } finally {
       if (tab !== previous && previous.isConnected && active()) previous.click();
     }
   }
   if (!stillCurrent()) return "图鉴或聊天已切换，已停止抽取";
-  const result = restored ? "，已复用上次彩蛋" : before.length && !api.getActiveBundle().length ? "，未覆盖原世界书，图鉴待命彩蛋已清空" : "";
+  const result = reuse.restored
+    ? (reuse.autoLocked ? "，已复用上次彩蛋并自动锁定（如需继续轮换请先解锁）" : "，已复用上次彩蛋")
+    : before.length && !api.getActiveBundle().length ? "，未覆盖原世界书，图鉴待命彩蛋已清空" : "";
   return `连续 ${MAX_DRAWS} 次未抽到彩蛋${result}。${hint}${cfg.onlyNew ? "，可尝试关闭「仅抽新增」" : ""}。`;
 }
 
