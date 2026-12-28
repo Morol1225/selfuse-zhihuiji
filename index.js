@@ -32900,8 +32900,9 @@ function generateCharacterListText(triggerText = null, roles = null, excludeTrig
     if (rendered.trim()) {
       characterList.push(rendered);
       if (roles) {
-        const aliases = [character.nameCN, character.nameEN].filter(Boolean).flatMap(v => v.split("|"));
-        if (aliases.length) roles.push({ name: aliases[0], aliases });
+        const aliases = [character.nameCN, character.nameEN].filter(Boolean).flatMap(v => v.split("|")).map(v => v.trim()).filter(Boolean);
+        const varName = (character.nameEN ? character.nameEN.split("|")[0].trim() : "") || (character.nameCN ? character.nameCN.split("|")[0].trim() : "");
+        if (aliases.length) roles.push({ name: aliases[0], aliases, varName });
       }
     }
   }
@@ -32947,7 +32948,24 @@ function getEnabledCharacterRoles(settings3 = extension_settings26[extensionName
     if (!character) continue;
     const aliases = [character.nameCN, character.nameEN].filter(Boolean)
       .flatMap(v => v.split("|")).map(v => v.trim()).filter(Boolean);
-    if (aliases.length) out.push({ name: aliases[0], aliases });
+    const varName = (character.nameEN ? character.nameEN.split("|")[0].trim() : "") || (character.nameCN ? character.nameCN.split("|")[0].trim() : "");
+    if (aliases.length) out.push({ name: aliases[0], aliases, varName });
+  }
+  return out;
+}
+function getCommonCharacterRoles(settings3 = extension_settings26[extensionName]) {
+  const enablePresetId = settings3?.characterCommonPresetId;
+  const enablePreset = settings3?.characterCommonPresets?.[enablePresetId];
+  if (!enablePreset || !Array.isArray(enablePreset.characters)) return [];
+  const out = [];
+  for (const rawEntry of enablePreset.characters) {
+    const entry = normalizeCharacterEnableEntry(rawEntry);
+    const character = settings3.characterPresets?.[entry.characterPresetName];
+    if (!character) continue;
+    const aliases = [character.nameCN, character.nameEN].filter(Boolean)
+      .flatMap(v => v.split("|")).map(v => v.trim()).filter(Boolean);
+    const varName = (character.nameEN ? character.nameEN.split("|")[0].trim() : "") || (character.nameCN ? character.nameCN.split("|")[0].trim() : "");
+    if (aliases.length) out.push({ name: aliases[0], aliases, varName });
   }
   return out;
 }
@@ -42691,14 +42709,18 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
       const settingsNow = extension_settings41[extensionName];
       const specified = getEggCastRoster(settingsNow, context);
       const dnaAllRoles = () => getDnaEggRoles?.(null) || [];
+      const characterVarRoles = [
+        ...(replacedVariables.has("{{角色启用列表}}") ? getEnabledCharacterRoles(settingsNow) : []),
+        ...(replacedVariables.has("{{通用角色启用列表}}") ? getCommonCharacterRoles(settingsNow) : [])
+      ];
       const plan = planEggCast({
         books, api: window.FanworkAtlasAPI?.egg, body: nowtxt, prompt: promt, preview: isRegexTestMode,
         chatKey: getEggCastStoreKey(context) || JSON.stringify([context.groupId, context.characterId, context.chatId || context.getCurrentChatId?.()]),
         specified,
+        characterVarRoles,
         roles: () => [...(getDnaEggRoles?.(nowtxt) || []),
           ...(replacedVariables.has("{{角色启用列表}}") ? enabledRoles : [])],
-        allRoles: () => [...dnaAllRoles(),
-          ...(replacedVariables.has("{{角色启用列表}}") ? getEnabledCharacterRoles(settingsNow) : [])]
+        allRoles: () => [...dnaAllRoles(), ...characterVarRoles]
       });
       if (plan) {
         if (plan.instruction) {

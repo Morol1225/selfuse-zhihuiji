@@ -155,12 +155,90 @@ function resolveSpecified(customRaw, entries, roles) {
   return { names, ambiguous };
 }
 
+const EGG_HUMAN_SLOT_RE = /\b(?:[1-9]\+?\s*)?(?:girls?|boys?|women|woman|men|man|futanari|femboy|loli|shota|humanoid|anthro|person|people)\b|女|男|少女|少年|人类|人形|双人|两人|三人|多人/i;
+const EGG_NON_HUMAN_SLOT_RE = /\b(?:other|1\s*other|[2-9]\+?\s*others|no\s+humans?|non[- ]?human|monster|creature|beast|animal|dragon|fox|wolf|dog|cat|horse|tentacles?|slime|golem|mecha|robot|demon\s+beast|mythical\s+creature|feral)\b|非人|魔兽|怪物|巨兽|触手|史莱姆|巨龙|魔龙|妖兽|异兽/i;
+
+function isNonHumanEggSlot(slotText) {
+  const raw = String(slotText || "");
+  if (!raw.trim()) return false;
+  const cleaned = raw.replace(/\b(?:no\s+humans?|non[- ]?human)\b|非人/gi, " ");
+  if (EGG_HUMAN_SLOT_RE.test(cleaned)) return false;
+  const explicitOther = /\b(?:no\s+humans?|non[- ]?human)\b|非人/i.test(raw) || /^\s*(?:1\s*)?other\b/i.test(raw);
+  if (!explicitOther && /\b(?:male|female)s?\b/i.test(cleaned)) return false;
+  return EGG_NON_HUMAN_SLOT_RE.test(raw);
+}
+
 function isGroup(item) {
-  if (item.targetCharCount > 1 || item.charSlots?.length > 1) return true;
-  const tags = (item.title + " " + item.tags).toLowerCase()
+  const tags = ((item.title || "") + " " + (item.tags || "")).toLowerCase()
     .replace(/(?:双人|两人|三人|[2-9]人)(?:床|沙发|座|椅|桌|房|间|浴缸|伞|秋千|帐篷|车|套餐|份)/g, "");
-  return /\b(?:[2-9]\s*(?:girls?|boys?|people)|multiple[ _](?:girls|boys)|couple)\b|双人|两人|多人|三人|[2-9]人/.test(tags)
-    || (/\b1girl\b/.test(tags) && /\b1boy\b/.test(tags));
+  const explicitMultiHuman = /\b(?:[2-9]\s*(?:girls?|boys?|people)|multiple[ _](?:girls|boys)|couple)\b|双人|两人|多人|三人|[2-9]人/.test(tags)
+    || (/\b1\s*girl\b/.test(tags) && /\b1\s*boy\b/.test(tags));
+  if (explicitMultiHuman) return true;
+  if (Array.isArray(item.charSlots) && item.charSlots.length > 0) {
+    const humanCount = item.charSlots.filter(slot => !isNonHumanEggSlot(slot)).length;
+    return humanCount !== 1;
+  }
+  if (item.targetCharCount > 1) {
+    const singleHumanWithNonHuman = (/\b1\s*girl\b/.test(tags) !== /\b1\s*boy\b/.test(tags)) && EGG_NON_HUMAN_SLOT_RE.test(tags);
+    if (!singleHumanWithNonHuman) return true;
+  }
+  return false;
+}
+
+function normalizeRoleToken(value) {
+  return String(value || "").replace(/\[(?:当前|非当前)\]\s*$/, "").trim().toLowerCase();
+}
+
+function resolveCharacterVarBindings(leads, varRoles) {
+  if (!Array.isArray(leads) || !leads.length || !Array.isArray(varRoles) || !varRoles.length) return [];
+  const entries = [];
+  const seenEntries = new Set();
+  for (const role of varRoles) {
+    const varName = typeof role?.varName === "string" ? role.varName.trim() : "";
+    if (!varName) continue;
+    const rawAliases = [role.name, ...(Array.isArray(role.aliases) ? role.aliases : []), varName];
+    const aliases = [...new Set(rawAliases.map(normalizeRoleToken).filter(Boolean))];
+    const dedupeKey = JSON.stringify([varName, aliases]);
+    if (seenEntries.has(dedupeKey)) continue;
+    seenEntries.add(dedupeKey);
+    entries.push({ varName, aliases });
+  }
+  const bindings = [];
+  for (const lead of leads) {
+    const cleanLead = String(lead || "").replace(/\[(?:当前|非当前)\]\s*$/, "").trim();
+    const q = cleanLead.toLowerCase();
+    if (!q) continue;
+    const exact = new Set();
+    for (const entry of entries) {
+      if (entry.aliases.includes(q)) exact.add(entry.varName);
+    }
+    if (exact.size === 1) {
+      bindings.push([cleanLead, [...exact][0]]);
+      continue;
+    }
+    if (exact.size === 0 && /[·.]/.test(q)) {
+      const head = q.split(/[·.]/)[0].trim();
+      const prefixMatches = new Set();
+      for (const entry of entries) {
+        if ((head && entry.aliases.includes(head))
+            || entry.aliases.some(alias => alias.startsWith(`${q}.`) || alias.startsWith(`${q}·`))) {
+          prefixMatches.add(entry.varName);
+        }
+      }
+      if (prefixMatches.size === 1) {
+        bindings.push([cleanLead, [...prefixMatches][0]]);
+      }
+    }
+  }
+  return bindings;
+}
+
+function formatCharacterVarRule(bindings) {
+  if (!bindings.length) return "";
+  const formatted = bindings
+    .map(([lead, varName]) => `${lead} → \${"name":${JSON.stringify(varName)}, "angle":"from front", "upperBody":"sfw", "lowerBody":"sfw"}\$`)
+    .join("；");
+  return "【智绘姬角色变量格式铁律】以下彩蛋主演已绑定智绘姬角色预设，其角色槽位必须保留原变量调用格式（按画面视角与着装填写 angle/upperBody/lowerBody，服装魔改、闭眼、表情或形态变化词直接追加在变量之后，严禁因微调擅自拆散变量改写为纯手写外貌标签）：" + formatted + "。";
 }
 
 function rememberTurn(chatKey, roster, next, preview) {
@@ -171,7 +249,7 @@ function rememberTurn(chatKey, roster, next, preview) {
 }
 
 // Create one plan per prompt, outside the retry loop. A preview never advances the queue.
-export function planEggCast({ books, api, body, prompt, chatKey, roles, allRoles, specified, preview }) {
+export function planEggCast({ books, api, body, prompt, chatKey, roles, allRoles, characterVarRoles = [], specified, preview }) {
   const entries = books.find(b => b.worldName === BOOK)?.entries;
   const relay = entries?.find(e => e.key?.includes(EGG))?.content?.trim();
   const customRaw = parseEggCastRoster(specified);
@@ -192,8 +270,11 @@ export function planEggCast({ books, api, body, prompt, chatKey, roles, allRoles
     if (!isGroup(item)) singles.push(i + 1);
   }
   if (!singles.length) return;
+  const resolvedAllRoles = (allRoles || roles)?.() || [];
+  const varRolePool = [...(characterVarRoles || []), ...resolvedAllRoles]
+    .filter(r => r && typeof r.varName === "string" && r.varName.trim());
   if (customRaw.length) {
-    const { names, ambiguous } = resolveSpecified(customRaw, entries, (allRoles || roles)?.() || []);
+    const { names, ambiguous } = resolveSpecified(customRaw, entries, resolvedAllRoles);
     if (!names.length) {
       return {
         instruction: "",
@@ -209,18 +290,27 @@ export function planEggCast({ books, api, body, prompt, chatKey, roles, allRoles
     const leads = [...new Set(picked.map(([, name]) => name))];
     const summary = picked.map(([id, name]) => "#" + id + " → " + name).join("、");
     rememberTurn(chatKey, roster, (start + singles.length) % names.length, preview);
-    const rules = [
-      "【彩蛋主演轮换】仅作用于本轮已有彩蛋。正片、选区、总张数、彩蛋顺序和输出格式不变。",
-      "单人彩蛋仅从指定名单（" + names.join("、") + "）中轮换主演，禁止改用名单外的本层出场人物。指定主演本层未出场时，允许直接作为番外单独出镜，不改写正片人物与剧情。",
-      "沿用各自的外貌和衣柜设定，不混用他人特征。多人彩蛋不受此单人名单限制，保留原规则、原人数与互动，不占单人轮次。",
-      "单人彩蛋编号对应主演（编号从第一条彩蛋开始）：" + summary + "。"
-    ];
+    const rules = names.length === 1
+      ? [
+        "【彩蛋主演指定】仅作用于本轮彩蛋。正片、选区、总张数、彩蛋顺序和输出格式不变。",
+        "所有单人彩蛋（含仅 1 名人类角色搭配 1other/魔兽的彩蛋，以及绿灯条数不足时额外自拟的彩蛋）固定由「" + names[0] + "」担任唯一人类主演，禁止改用或擅自加入其他人类角色。本层未出场时允许直接作为番外单独出镜，不改写正片人物与剧情。",
+        "沿用其外貌和衣柜设定，不混用他人特征；若含非人生物/魔兽槽位，仅将人类主角槽代入「" + names[0] + "」，非人槽位保留原魔兽设定。双人及以上人类互动的多人彩蛋不受此单人名单限制，保留原规则、原人数与互动，不占单人轮次。",
+        "单人彩蛋编号对应主演（编号从第一条彩蛋开始）：" + summary + "。"
+      ]
+      : [
+        "【彩蛋主演轮换】仅作用于本轮彩蛋。正片、选区、总张数、彩蛋顺序和输出格式不变。",
+        "单人彩蛋（含仅 1 名人类角色搭配 1other/魔兽的彩蛋，以及绿灯条数不足时额外自拟的单人彩蛋）仅从指定名单（" + names.join("、") + "）中轮换主演，禁止改用名单外的本层出场人物。指定主演本层未出场时，允许直接作为番外单独出镜，不改写正片人物与剧情。",
+        "沿用各自的外貌和衣柜设定，不混用他人特征；若含非人生物/魔兽槽位，仅将人类主角槽代入对应主演，非人槽位保留原魔兽设定。双人及以上人类互动的多人彩蛋不受此单人名单限制，保留原规则、原人数与互动，不占单人轮次。",
+        "单人彩蛋编号对应主演（编号从第一条彩蛋开始）：" + summary + "。"
+      ];
+    const varRule = formatCharacterVarRule(resolveCharacterVarBindings(leads, varRolePool));
+    if (varRule) rules.push(varRule);
     return { instruction: rules.join("\n"), summary, leads, specified: true };
   }
   const names = castNames(body || "", entries, roles?.() || []);
   const rules = [
     "【彩蛋主演轮换】仅作用于本轮已有彩蛋。正片、选区、总张数、彩蛋顺序和输出格式不变。",
-    "单人彩蛋从本层实际出场人物中轮流选主演，原创与同人机会相同。每人一次后才可重复，不按资料顺序默认选第一人。",
+    "单人彩蛋（含仅 1 名人类角色搭配 1other/魔兽的彩蛋，非人槽位保留原魔兽设定）从本层实际出场人物中轮流选主演，原创与同人机会相同。每人一次后才可重复，不按资料顺序默认选第一人。",
     "沿用各自的外貌和衣柜设定，不混用他人特征。多人彩蛋保留原人数与互动，不占单人轮次。明确指定的角色或人数优先。"
   ];
   let summary = "由模型按正文分配";
@@ -234,6 +324,8 @@ export function planEggCast({ books, api, body, prompt, chatKey, roles, allRoles
     summary = picked.map(([id, name]) => "#" + id + " → " + name).join("、");
     rules.push("单人彩蛋编号对应主演（编号从第一条彩蛋开始）：" + summary + "。");
     rememberTurn(chatKey, roster, (start + singles.length) % names.length, preview);
+    const varRule = formatCharacterVarRule(resolveCharacterVarBindings(leads, varRolePool));
+    if (varRule) rules.push(varRule);
   }
   return { instruction: rules.join("\n"), summary, leads, specified: false };
 }

@@ -331,3 +331,53 @@ test('resolveEggCameoContext forwards DNA records, skin trait, and active multi-
   });
   assert.equal(deduped, '');
 });
+
+test('non-human companion egg slots count as single-human eggs and single-lead rules enforce variable format', () => {
+  const humanAndMonster = {
+    title: '异兽伴行',
+    tags: '1girl, 1other, monster',
+    targetCharCount: 2,
+    charSlots: ['1girl, solo focus, cape', 'no humans, fox, white fur, monster']
+  };
+  const twoHumans = {
+    title: '双人同行',
+    tags: '1girl, 1boy',
+    targetCharCount: 2,
+    charSlots: ['1girl, cape', '1boy, coat']
+  };
+  const monsterOnly = {
+    title: '巨兽独照',
+    tags: 'no humans, monster',
+    targetCharCount: 2,
+    charSlots: ['no humans, fox, monster', 'no humans, dragon, beast']
+  };
+  const batch = data([humanAndMonster, twoHumans, monsterOnly], 'monster-companion');
+  batch.allRoles = () => [
+    { name: '青叶.星', aliases: ['青叶'] },
+    { name: '云岚', aliases: [] }
+  ];
+  batch.characterVarRoles = [
+    { name: '青叶', aliases: ['青叶', 'Aoba'], varName: 'Aoba' }
+  ];
+  batch.specified = '青叶.星';
+  const plan = planEggCast(batch);
+  assert.equal(plan.summary, '#1 → 青叶.星');
+  assert.match(plan.instruction, /【彩蛋主演指定】/);
+  assert.match(plan.instruction, /固定由「青叶\.星」担任唯一人类主演/);
+  assert.match(plan.instruction, /绿灯条数不足时额外自拟的彩蛋/);
+  assert.match(plan.instruction, /非人槽位保留原魔兽设定/);
+  assert.match(plan.instruction, /【智绘姬角色变量格式铁律】/);
+  assert.ok(plan.instruction.includes('青叶.星 → ${"name":"Aoba", "angle":"from front", "upperBody":"sfw", "lowerBody":"sfw"}$'));
+
+  // Ambiguous prefix across two distinct varNames refuses to emit a guessed variable format rule.
+  const ambiguousVar = planEggCast({
+    ...batch,
+    chatKey: 'monster-ambiguous-var',
+    characterVarRoles: [
+      { name: '青叶', aliases: ['青叶', 'AobaA'], varName: 'AobaA' },
+      { name: '青叶', aliases: ['青叶', 'AobaB'], varName: 'AobaB' }
+    ]
+  });
+  assert.equal(ambiguousVar.summary, '#1 → 青叶.星');
+  assert.doesNotMatch(ambiguousVar.instruction, /【智绘姬角色变量格式铁律】/);
+});

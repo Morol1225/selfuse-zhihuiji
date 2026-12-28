@@ -16,7 +16,9 @@ const LEGACY_CHARACTER_SUFFIXES = [
   "-nsfw-lowerbody"
 ];
 
-const MULTI_CHAR_TAG_RE = /\b(?:[2-9]\+?\s*(?:girls?|boys?|others?|people|persons|characters|women|men)|multiple\s+(?:girls|boys|others|people|persons|characters)|crowd|group\s+shot)\b/i;
+const MULTI_CHAR_TAG_RE = /\b(?:[2-9]\+?\s*(?:girls?|boys?|people|persons|characters|women|men)|multiple\s+(?:girls|boys|people|persons|characters)|crowd|group\s+shot)\b/i;
+const HUMAN_SLOT_RE = /\b(?:[1-9]\+?\s*)?(?:girls?|boys?|women|woman|men|man|futanari|femboy|loli|shota|humanoid|anthro|bystander|crowd|person|people)\b/i;
+const NON_HUMAN_SLOT_RE = /\b(?:other|1\s*other|[2-9]\+?\s*others|no\s+humans?|non[- ]?human|monster|creature|beast|animal|dragon|fox|wolf|dog|cat|horse|tentacles?|slime|golem|mecha|robot|demon\s+beast|mythical\s+creature|feral)\b/i;
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -414,27 +416,11 @@ export function buildCharacterButtonColorCSS(styleName, _isDark = true) {
   }
 }
 
-export function resolveCharacterButtonHighlight(promptText, settings) {
-  const cleaned = String(promptText || "").replace(/\\n/g, "\n").trim();
-  if (!cleaned || !settings || typeof settings !== "object") return null;
-
-  const withoutUc = cleaned.replace(/Character\s+\d+\s+UC:[\s\S]*?(?:;|$)/gi, " ");
-  const charSlots = new Set();
-  const charSlotRe = /Character\s+(\d+)\s+Prompt:([\s\S]*?)(?:\s*\|\s*centers\s*:[^;]+)?\s*(?:;|$)/gi;
-  let slotMatch;
-  while ((slotMatch = charSlotRe.exec(withoutUc)) !== null) {
-    if (String(slotMatch[2] || "").trim()) charSlots.add(parseInt(slotMatch[1], 10));
-  }
-  if (charSlots.size > 1) return null;
-
-  const tagText = withoutUc.replace(/\$[^$]+\$/g, " ");
-  const soloKinds = [/\b1\s*girl\b/i, /\b1\s*boy\b/i, /\b1\s*other\b/i].filter((re) => re.test(tagText)).length;
-  if (MULTI_CHAR_TAG_RE.test(tagText) || soloKinds >= 2) return null;
-
+function extractCharacterNamesFromText(text) {
   const extractedNames = [];
   const tokenRe = /\$([^$]+)\$/g;
   let tokenMatch;
-  while ((tokenMatch = tokenRe.exec(withoutUc)) !== null) {
+  while ((tokenMatch = tokenRe.exec(text)) !== null) {
     const trimmed = String(tokenMatch[1] || "").trim();
     if (!trimmed) continue;
     if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
@@ -459,6 +445,40 @@ export function resolveCharacterButtonHighlight(promptText, settings) {
       }
     }
   }
+  return extractedNames;
+}
+
+function isNonHumanCharacterSlot(slotText) {
+  if (!slotText || extractCharacterNamesFromText(slotText).length > 0) return false;
+  const plain = String(slotText).replace(/\$[^$]+\$/g, " ");
+  const forHumanCheck = plain.replace(/\b(?:no\s+humans?|non[- ]?human)\b/gi, " ");
+  if (HUMAN_SLOT_RE.test(forHumanCheck)) return false;
+  const explicitOther = /\b(?:no\s+humans?|non[- ]?human)\b/i.test(plain) || /^\s*(?:1\s*)?other\b/i.test(plain);
+  if (!explicitOther && /\b(?:male|female)s?\b/i.test(forHumanCheck)) return false;
+  return NON_HUMAN_SLOT_RE.test(plain);
+}
+
+export function resolveCharacterButtonHighlight(promptText, settings) {
+  const cleaned = String(promptText || "").replace(/\\n/g, "\n").trim();
+  if (!cleaned || !settings || typeof settings !== "object") return null;
+
+  const withoutUc = cleaned.replace(/Character\s+\d+\s+UC:[\s\S]*?(?:;|$)/gi, " ");
+  const humanCharSlots = new Set();
+  const charSlotRe = /Character\s+(\d+)\s+Prompt:([\s\S]*?)(?:\s*\|\s*centers\s*:[^;]+)?\s*(?:;|$)/gi;
+  let slotMatch;
+  while ((slotMatch = charSlotRe.exec(withoutUc)) !== null) {
+    const slotBody = String(slotMatch[2] || "").trim();
+    if (slotBody && !isNonHumanCharacterSlot(slotBody)) {
+      humanCharSlots.add(parseInt(slotMatch[1], 10));
+    }
+  }
+  if (humanCharSlots.size > 1) return null;
+
+  const tagText = withoutUc.replace(/\$[^$]+\$/g, " ");
+  const humanSoloKinds = [/\b1\s*girl\b/i, /\b1\s*boy\b/i].filter((re) => re.test(tagText)).length;
+  if (MULTI_CHAR_TAG_RE.test(tagText) || humanSoloKinds >= 2) return null;
+
+  const extractedNames = extractCharacterNamesFromText(withoutUc);
   if (extractedNames.length === 0) return null;
 
   const characterPresets = settings.characterPresets || {};

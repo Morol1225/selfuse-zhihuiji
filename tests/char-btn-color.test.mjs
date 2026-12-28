@@ -91,6 +91,35 @@ test('multi-character mode (1A): ignores UC tags, rejects >=2 slots/counts/roles
   assert.equal(resolveCharacterButtonHighlight(duplicated, settings)?.presetId, 'Sin');
 });
 
+test('non-human 1other and monster companion slots still highlight the solo human character', () => {
+  const settings = createSettings();
+
+  // 1girl/1boy paired with 1other or 2others keeps single-character highlight.
+  assert.equal(resolveCharacterButtonHighlight('1girl, 1other, ${"name":"Sin", "angle":"from front"}$', settings)?.presetId, 'Sin');
+  assert.equal(resolveCharacterButtonHighlight('1boy, 1other, ${"name":"Sin", "angle":"from front"}$', settings)?.presetId, 'Sin');
+  assert.equal(resolveCharacterButtonHighlight('1girl, 2others, ${"name":"Sin", "angle":"from front"}$', settings)?.presetId, 'Sin');
+
+  // Non-human Character 2 Prompt slots are exempted.
+  const withFoxMonster = 'Scene Composition: 1girl, 1other; Character 1 Prompt: ${"name":"Sin", "angle":"from front", "upperBody":"sfw", "lowerBody":"sfw"}$; Character 2 Prompt: no humans, fox, white fur, monster, multiple eyes, 2::huge monster::;';
+  assert.equal(resolveCharacterButtonHighlight(withFoxMonster, settings)?.presetId, 'Sin');
+
+  const withOtherBeast = 'Scene Composition: outdoors; Character 1 Prompt: ${"name":"Sin", "angle":"from front"}$; Character 2 Prompt: other, dragon, beast;';
+  assert.equal(resolveCharacterButtonHighlight(withOtherBeast, settings)?.presetId, 'Sin');
+
+  // Humanoid monster girl, untagged human NPC, or 2 humans + 1 monster still return null.
+  const withMonsterGirl = 'Scene Composition: outdoors; Character 1 Prompt: ${"name":"Sin", "angle":"from front"}$; Character 2 Prompt: 1girl, fox girl;';
+  assert.equal(resolveCharacterButtonHighlight(withMonsterGirl, settings), null);
+
+  const withUntaggedNpc = 'Scene Composition: outdoors; Character 1 Prompt: ${"name":"Sin", "angle":"from front"}$; Character 2 Prompt: white hair, red eyes, standing;';
+  assert.equal(resolveCharacterButtonHighlight(withUntaggedNpc, settings), null);
+
+  const twoHumansAndMonster = 'Scene Composition: outdoors; Character 1 Prompt: ${"name":"Sin", "angle":"from front"}$; Character 2 Prompt: no humans, monster; Character 3 Prompt: 1boy, sword;';
+  assert.equal(resolveCharacterButtonHighlight(twoHumansAndMonster, settings), null);
+
+  // Rule 2A: plain prompt without $...$ variable still never matches even with 1other.
+  assert.equal(resolveCharacterButtonHighlight('Sin, 1girl, 1other, monster', settings), null);
+});
+
 test('variable-only matching (2A), legacy syntax, priority order, and color normalization', () => {
   const settings = createSettings({
     characterEnablePresets: {
