@@ -67,7 +67,7 @@ test("a stale render cannot access the cache or dispatch an image or video reque
 
 test("resolveElementFloorId and LLM request emitters forward valid floorId including floor zero", async () => {
   const floorFn = source.slice(source.indexOf("function resolveElementFloorId("), source.indexOf("async function handleSceneRequest("));
-  const llmFns = source.slice(source.indexOf("function LLM_IMAGE_GEN("), source.indexOf("function LLM_VIDEO_GEN("));
+  const llmFns = source.slice(source.indexOf("function createLLMAbortError("), source.indexOf("function LLM_VIDEO_GEN("));
   const events = new EventEmitter();
   const emitted = [];
   const iframeDoc = {};
@@ -116,4 +116,80 @@ test("resolveElementFloorId and LLM request emitters forward valid floorId inclu
   assert.equal("floorId" in emitted[1], false);
   assert.equal(emitted[2].floorId, 5);
 });
+
+test("LLM_IMAGE_GEN and LLM_VISUAL_MAT_PREP respect external AbortSignal and ignore late responses", async () => {
+  const llmFns = source.slice(source.indexOf("function createLLMAbortError("), source.indexOf("function LLM_VIDEO_GEN("));
+  const events = new EventEmitter();
+  let seq = 0;
+  const requests = [];
+  const cancels = [];
+  events.on("ch-llm-image-gen-request", payload => requests.push(payload));
+  events.on("ch-llm-visual-mat-prep-request", payload => requests.push(payload));
+  events.on("st_chatu8_cancel_llm_request_by_id", payload => cancels.push(payload));
+  const ctx = {
+    eventSource18: events,
+    eventNames: {
+      LLM_IMAGE_GEN_REQUEST: "ch-llm-image-gen-request",
+      LLM_IMAGE_GEN_RESPONSE: "ch-llm-image-gen-response",
+      LLM_VISUAL_MAT_PREP_REQUEST: "ch-llm-visual-mat-prep-request",
+      LLM_VISUAL_MAT_PREP_RESPONSE: "ch-llm-visual-mat-prep-response"
+    },
+    generateRequestId7: () => `req-${++seq}`,
+    debugTimer: () => ({ end() {} }),
+    debugLog() {},
+    debugBranch() {},
+    console: { log() {} },
+    setTimeout,
+    clearTimeout
+  };
+  runInNewContext(llmFns, ctx);
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    ctx.LLM_IMAGE_GEN([{ role: "user", content: "hi" }], { timeoutMs: 1000, signal: preAborted.signal }),
+    err => err?.name === "AbortError"
+  );
+  await assert.rejects(
+    ctx.LLM_VISUAL_MAT_PREP([{ role: "user", content: "hi" }], { timeoutMs: 1000, signal: preAborted.signal }),
+    err => err?.name === "AbortError"
+  );
+  assert.equal(requests.length, 0);
+  assert.equal(cancels.length, 0);
+
+  const imgController = new AbortController();
+  const imgPromise = ctx.LLM_IMAGE_GEN([{ role: "user", content: "hi" }], {
+    timeoutMs: 1000,
+    sceneDnaText: "scene",
+    targetDnaText: "target",
+    eggDnaNames: ["alice"],
+    floorId: 2,
+    signal: imgController.signal
+  });
+  assert.equal(requests[0].sceneDnaText, "scene");
+  assert.equal(requests[0].targetDnaText, "target");
+  assert.deepEqual(requests[0].eggDnaNames, ["alice"]);
+  assert.equal(requests[0].floorId, 2);
+  imgController.abort();
+  await assert.rejects(imgPromise, err => err?.name === "AbortError");
+  events.emit("ch-llm-image-gen-response", { id: requests[0].id, success: true, result: "late" });
+  assert.equal(events.listenerCount("ch-llm-image-gen-response"), 0);
+  assert.deepEqual({ ...cancels[0] }, { id: requests[0].id, reason: "cancelled" });
+
+  const matController = new AbortController();
+  const matPromise = ctx.LLM_VISUAL_MAT_PREP([{ role: "user", content: "hi" }], {
+    timeoutMs: 1000,
+    targetDnaText: "mat-target",
+    floorId: 3,
+    signal: matController.signal
+  });
+  assert.equal(requests[1].targetDnaText, "mat-target");
+  assert.equal(requests[1].floorId, 3);
+  matController.abort();
+  await assert.rejects(matPromise, err => err?.name === "AbortError");
+  events.emit("ch-llm-visual-mat-prep-response", { id: requests[1].id, success: true, result: "late" });
+  assert.equal(events.listenerCount("ch-llm-visual-mat-prep-response"), 0);
+  assert.deepEqual({ ...cancels[1] }, { id: requests[1].id, reason: "cancelled" });
+});
+
 
