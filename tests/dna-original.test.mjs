@@ -17,8 +17,8 @@ function fixture(saved = {}) {
         fetch: async path => ({ ok: true, json: async () => JSON.parse(readFileSync(new URL(path), 'utf8')) }),
     };
     return runInNewContext(source + '\n({S,document,LOG,onSendData,dnaMatchSource,refreshLastBody,dnaEggRoles,renderPhotoChars,ctx:getContext(),settings:extension_settings, tplFields, tplDetailFields, ' +
-        'buildContent,buildRecordPrompt,buildSendBlock,parseProfileList,normalizeProfile,hasFanworkSource,' +
-        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,pickOldRecords,formGroups,autoSwitchForms,setCurrentForm,enforceOneCurrent,saveRecord,setFieldLock,getSelected:()=>selected,setSelected:(v)=>{selected=v;},normalizeFormName,buildGenPrompt,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
+        'buildContent,buildRecordPrompt,buildSendBlock,parseProfileList,normalizeProfile,normalizeTemplate,hasFanworkSource,' +
+        'ensureDefaultPreset,ensureDefaultGenPreset,archiveGuard,currentEntries,pickSendRecords,pickOldRecords,formGroups,autoSwitchForms,setCurrentForm,enforceOneCurrent,saveRecord,restoreHistory,sanitizeAliases,mergeEntries,setFieldLock,getSelected:()=>selected,setSelected:(v)=>{selected=v;},normalizeFormName,buildGenPrompt,sendSelOf,saveSendSel,sendWorldDataText,stWorldEntries,photoPromptFor})', env);
 }
 
 test('original-only defaults and existing presets preserve card locks and import names', async () => {
@@ -43,21 +43,26 @@ test('original-only defaults and existing presets preserve card locks and import
     assert.equal(Object.keys(d.S.presetsGen).length, 2);
 });
 
-test('both installed prompts and the fallback request only original characters with eleven fields', async () => {
+test('both installed prompts and the fallback request only original characters with twelve fields including weapon equipment DNA', async () => {
     const d = fixture();
     await d.ensureDefaultPreset();
     await d.ensureDefaultGenPreset();
-    assert.equal(d.tplFields().length, 11);
+    assert.equal(d.tplFields().length, 12);
+    assert.ok(d.tplFields().includes('武器装备DNA'));
     for (const scope of ['lib', 'gen']) {
         const messages = d.buildRecordPrompt('示例正文', {}, scope);
         assert.ok(Array.isArray(messages));
         const text = messages.map(m => m.content).join('\n');
         assert.match(text, /只收录原创角色/);
-        assert.match(text, /11 个字段/);
-        assert.doesNotMatch(text, /同人标签|作品tag|十二段|12 个字段/);
+        assert.match(text, /12 个字段/);
+        assert.match(text, /武器装备DNA/);
+        assert.doesNotMatch(text, /同人标签|作品tag|十一段|11 个字段|上半身服装|下半身服装/);
     }
     d.S.presetEnabled = false;
-    assert.match(d.buildRecordPrompt('示例正文', {}), /只收录原创角色/);
+    const fallback = d.buildRecordPrompt('示例正文', {});
+    assert.match(fallback, /只收录原创角色/);
+    assert.match(fallback, /12 个字段/);
+    assert.match(fallback, /武器装备DNA/);
     assert.equal(d.parseProfileList('<dna_archives>[]</dna_archives>').length, 0);
     assert.equal(d.hasFanworkSource({ 姓名: '云岚', 同人标签: '无' }), false);
     assert.equal(d.hasFanworkSource({ 姓名: '云岚', ip: 'example' }), true);
@@ -550,3 +555,155 @@ test('dnaEggRoles exposes activeForm and a cloned DNA snapshot for multi-form ch
     assert.equal(formHit.activeForm, '常服');
     assert.equal(formHit.dna['性别/年龄'], '女/18');
 });
+
+test('weapon equipment DNA preserves old values when omitted, clears on explicit empty string, and stays when outfits change', () => {
+    const d = archive({
+        林秋: {
+            姓名: '林秋', 核心DNA: '银发', 服装DNA: '白衬衣', 服装串: 'white shirt',
+            武器装备DNA: '武器1{ownership:signature | type:longsword | state:sheathed}',
+        },
+    });
+    const omitted = d.normalizeProfile({ 姓名: '林秋', 核心DNA: '银发', 服装DNA: '风衣' });
+    assert.equal(Object.hasOwn(omitted, '武器装备DNA'), false);
+    assert.equal(d.saveRecord(omitted, '3'), 'updated');
+    assert.match(d.currentEntries().林秋.武器装备DNA, /longsword/);
+
+    const lowered = d.normalizeProfile({ 姓名: '林秋', 核心DNA: '银发', 武器装备dna: '武器1{ownership:regular | type:dagger | state:equipped}' });
+    assert.equal(d.saveRecord(lowered, '4'), 'updated');
+    assert.match(d.currentEntries().林秋.武器装备DNA, /dagger/);
+
+    const cleared = d.normalizeProfile({ 姓名: '林秋', 核心DNA: '银发', 武器装备DNA: '' });
+    assert.equal(Object.hasOwn(cleared, '武器装备DNA'), true);
+    assert.equal(d.saveRecord(cleared, '5'), 'updated');
+    assert.equal(d.currentEntries().林秋.武器装备DNA, '');
+    assert.doesNotMatch(d.buildContent(d.currentEntries().林秋, true), /武器装备DNA/);
+
+    const withGear = { 姓名: '林秋', 核心DNA: '银发', 服装DNA: '白衬衣', 武器装备DNA: '装备1{ownership:regular | type:shield}' };
+    const noClothes = d.buildContent(withGear, true, true);
+    assert.match(noClothes, /武器装备DNA：装备1/);
+    assert.doesNotMatch(noClothes, /白衬衣/);
+
+    const tpl = d.normalizeTemplate({ name: '自定义', fields: ['姓名', '武器装备dna', '核心DNA', '武器装备DNA'] });
+    assert.deepEqual(Array.from(tpl.fields), ['姓名', '武器装备DNA', '核心DNA']);
+});
+
+test('restoreHistory blocks locked records, preserves field locks, and rebuilds form base name', () => {
+    const d = archive({
+        '林秋·常服[当前]': {
+            姓名: '林秋·常服[当前]',
+            本名: '林秋',
+            核心DNA: '当前银发',
+            服装DNA: '当前大衣',
+            _hist: [{ 姓名: '林秋·常服[非当前]', 本名: '', 核心DNA: '旧版黑发', 服装DNA: '旧版衬衣' }],
+        },
+        锁档: {
+            _locked: true,
+            姓名: '锁档',
+            核心DNA: '锁住的值',
+            _hist: [{ 姓名: '锁档', 核心DNA: '旧值' }],
+        },
+    });
+    assert.equal(d.restoreHistory('锁档', 0), false);
+    assert.equal(d.currentEntries().锁档.核心DNA, '锁住的值');
+
+    d.setFieldLock('林秋·常服[当前]', '核心DNA', true);
+    assert.equal(d.restoreHistory('林秋·常服[当前]', 0), true);
+    const cur = d.currentEntries()['林秋·常服[当前]'];
+    assert.equal(cur.核心DNA, '当前银发');
+    assert.equal(cur.服装DNA, '旧版衬衣');
+    assert.equal(cur.本名, '林秋');
+});
+
+test('saveRecord blocks unsealing sealed forms, enforces locked current preflight, and syncs selected on rename', () => {
+    const d = fixture({
+        followMode: 'card',
+        records: {
+            'A.png': {
+                entries: {
+                    '青云·旧态[永久封印]': { 姓名: '青云·旧态[永久封印]', 本名: '', 核心DNA: '封印内容' },
+                    '林秋·常服[当前]': { _locked: true, 姓名: '林秋·常服[当前]', 本名: '林秋', 核心DNA: '锁定常服' },
+                    '叶秋·常服[非当前]': { 姓名: '叶秋·常服[非当前]', 本名: '', 核心DNA: '旧常服' },
+                },
+            },
+            __shared__: {
+                entries: {
+                    '白露·旧态[永久封印]': { _global: true, 姓名: '白露·旧态[永久封印]', 本名: '', 核心DNA: '全局封印' },
+                },
+            },
+        },
+    });
+    // Cannot unseal local or global sealed forms by changing tag.
+    assert.equal(d.saveRecord({ 姓名: '青云·旧态[当前]', 本名: '青云', 核心DNA: '企图解封' }, '1'), 'locked');
+    assert.equal(d.saveRecord({ 姓名: '白露·旧态[当前]', 本名: '白露', 核心DNA: '企图解封' }, '1'), 'locked');
+    assert.equal(d.S.records['A.png'].entries['青云·旧态[当前]'], undefined);
+    assert.equal(d.S.records['A.png'].entries['白露·旧态[当前]'], undefined);
+
+    // Locked current form blocks creating a competing [当前] form before any write happens.
+    assert.equal(d.saveRecord({ 姓名: '林秋·战斗[当前]', 本名: '林秋', 核心DNA: '新战斗' }, '2'), 'locked');
+    assert.equal(d.S.records['A.png'].entries['林秋·战斗[当前]'], undefined);
+
+    // Renaming via saveRecord syncs selected and sets 本名 properly; field-locked 姓名 blocks rename.
+    d.setSelected('叶秋·常服[非当前]');
+    assert.equal(d.saveRecord({ 姓名: '叶秋·常服[当前]', 本名: '', 核心DNA: '新常服' }, '3'), 'updated');
+    assert.equal(d.getSelected(), '叶秋·常服[当前]');
+    assert.equal(d.S.records['A.png'].entries['叶秋·常服[当前]'].本名, '叶秋');
+
+    d.setFieldLock('叶秋·常服[当前]', '姓名', true);
+    assert.equal(d.saveRecord({ 姓名: '叶秋·常服[非当前]', 本名: '', 核心DNA: '不应改名' }, '4'), 'locked');
+    assert.ok(d.S.records['A.png'].entries['叶秋·常服[当前]']);
+});
+
+test('sanitizeAliases skips locked and sealed records while cleaning unlocked entries', () => {
+    const d = archive({
+        锁档: { _locked: true, 姓名: '锁档', 别称: '老板、阿锁' },
+        '封印·旧态[永久封印]': { 姓名: '封印·旧态[永久封印]', 别称: '老板、阿封' },
+        普通: { 姓名: '普通', 别称: '老板、小普' },
+    });
+    assert.equal(d.sanitizeAliases(), 1);
+    assert.equal(d.currentEntries().锁档.别称, '老板、阿锁');
+    assert.equal(d.currentEntries()['封印·旧态[永久封印]'].别称, '老板、阿封');
+    assert.equal(d.currentEntries().普通.别称, '小普');
+});
+
+test('mergeEntries protects locked, sealed, field-locked, global-shadow, and dual-current records on import', () => {
+    const d = fixture({
+        followMode: 'card',
+        records: {
+            'A.png': {
+                entries: {
+                    锁档: { _locked: true, 姓名: '锁档', 核心DNA: '本地锁住' },
+                    '封印·旧态[永久封印]': { 姓名: '封印·旧态[永久封印]', 本名: '', 核心DNA: '本地封印' },
+                    '林秋·常服[当前]': { 姓名: '林秋·常服[当前]', 本名: '林秋', 核心DNA: '锁定银发', 服装DNA: '旧衣' },
+                },
+            },
+            __shared__: {
+                entries: {
+                    全局角色: { _global: true, 姓名: '全局角色', 核心DNA: '全局设定' },
+                },
+            },
+        },
+    });
+    d.setFieldLock('林秋·常服[当前]', '核心DNA', true);
+    const localLib = d.S.records['A.png'];
+    const res = d.mergeEntries(localLib, {
+        锁档: { 姓名: '锁档', 核心DNA: '外来覆盖' },
+        '封印·旧态[当前]': { 姓名: '封印·旧态[当前]', 本名: '封印', 核心DNA: '绕过封印' },
+        全局角色: { 姓名: '全局角色', 核心DNA: '影子副本' },
+        '林秋·战斗[当前]': { 姓名: '林秋·战斗[当前]', 本名: '林秋', 核心DNA: '双当前冲突' },
+        '林秋·常服[当前]': { 姓名: '林秋·常服[当前]', 本名: '', 核心DNA: '被锁不应改', 服装DNA: '新衣', 武器装备dna: '武器1{type:staff}' },
+        新角色: { _global: true, 姓名: '新角色', 核心DNA: '全新', 武器装备dna: '武器1{type:bow}' },
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(res)), { added: 1, replaced: 1, skipped: 4 });
+    assert.equal(localLib.entries.锁档.核心DNA, '本地锁住');
+    assert.equal(localLib.entries['封印·旧态[当前]'], undefined);
+    assert.equal(localLib.entries.全局角色, undefined);
+    assert.equal(localLib.entries['林秋·战斗[当前]'], undefined);
+    assert.equal(localLib.entries['林秋·常服[当前]'].核心DNA, '锁定银发');
+    assert.equal(localLib.entries['林秋·常服[当前]'].服装DNA, '新衣');
+    assert.equal(localLib.entries['林秋·常服[当前]'].本名, '林秋');
+    assert.equal(localLib.entries['林秋·常服[当前]'].武器装备DNA, '武器1{type:staff}');
+    assert.equal(localLib.entries['林秋·常服[当前]'].武器装备dna, undefined);
+    assert.equal(localLib.entries.新角色._global, undefined);
+    assert.equal(localLib.entries.新角色.武器装备DNA, '武器1{type:bow}');
+});
+

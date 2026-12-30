@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.7';
+const DNA_VERSION = '3.1.8';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -866,19 +866,39 @@ function recordSame(oldRec, newRec) {
     return true;
 }
 
+function renameEquipmentKey(obj, key = '武器装备dna') {
+    if (!obj || typeof obj !== 'object' || !Object.hasOwn(obj, key)) return;
+    const next = key.slice(0, -3) + 'DNA';
+    if (obj[next] == null || obj[next] === '') obj[next] = obj[key];
+    delete obj[key];
+}
+
+function equipmentFields(fields) {
+    if (!Array.isArray(fields) || !fields.includes('武器装备dna')) return fields;
+    const mapped = fields.map((k) => k === '武器装备dna' ? '武器装备DNA' : k);
+    return mapped.filter((k, i) => k !== '武器装备DNA' || mapped.indexOf(k) === i);
+}
+
 /* 回档：把这一版原样写回档案。当前这一版也会被压进历史，所以点错了还能再回回来。 */
 function restoreHistory(name, idx, b = libOfName(name)) {
     if (!b) return false;
     const rec = b.entries[name];
-    if (!rec) return false;
+    if (!rec || rec._locked) return false;
     const hist = Array.isArray(rec._hist) ? rec._hist : [];
     const snap = hist[idx];
     if (!snap) return false;
     const out = { '姓名': name };
     for (const k of Object.keys(snap)) {
         /* 锁 / 强制发送是「现在的状态」，不跟着旧版本一起退回去 */
-        if (['_hist', '_locked', '_forceSend', '_global', '_fieldLocks'].includes(k)) continue;
-        out[k] = snap[k];
+        if (['姓名', '本名', '_hist', '_locked', '_forceSend', '_global', '_fieldLocks'].includes(k)) continue;
+        if (!fieldLocked(name, k, rec)) out[k] = snap[k];
+    }
+    const identity = formInfo(name, rec);
+    out['本名'] = fieldLocked(name, '本名', rec)
+        ? String(rec['本名'] == null ? '' : rec['本名'])
+        : (identity.isCurrent ? identity.base : identity.isForm ? '' : (rec['本名'] ?? identity.base));
+    for (const k of Object.keys(rec)) {
+        if (!k.startsWith('_') && k !== '姓名' && fieldLocked(name, k, rec)) out[k] = rec[k];
     }
     if (rec._global) out._global = true;
     if (rec._fieldLocks) out._fieldLocks = rec._fieldLocks;
@@ -900,47 +920,60 @@ function saveRecord(profile, floor) {
     if (!name) return 'skipped';
     const curLib = bucket(cardKey(), true);
     /* 这条已经是全局角色：更新也要更新那一份，不然当前库会另外长出一条影子档案 */
-    const b = !curLib.entries[name] && globalBoxOn() && globalEntries()[name] ? bucket(SHARED, true) : curLib;
+    const visible = currentEntries();
     const fi = formInfo(name, profile);
     /* 形态档案：同一角色同一形态只留一条。标记变了（[当前] ↔ [非当前]）也算同一条，
        以这次的新内容为准，旧名字那条退场，避免同一个形态在库里出现两份。
        v2.9.29：AI 换一种写法（「A」/「A [当前]」/「A（当前）」/「A·原形[当前]」）也是同一个人的同一个形态，
        不能当成新角色再建一条——以前只认「本名·形态名」精确相等，所以库里会冒出两个 A。 */
     const nameKey = (n) => {
-        const o = formInfo(n, n === name ? profile : b.entries[n]);
-        return o.base.replace(/\s+/g, '') + '·' + String(o.form || '').replace(/\s+/g, '');
+        const o = formInfo(n, n === name ? profile : visible[n]);
+        const base = o.base.replace(/\s+/g, '');
+        const form = String(o.form || '').replace(/\s+/g, '');
+        return form ? base + '·' + form : base;
     };
     const myKey = nameKey(name);
+    const names = Object.keys(visible);
+    // 同一形态即使换了标记，也不能由生成结果解除永久封印。
+    if (names.some((k) => nameKey(k) === myKey && formInfo(k, visible[k]).isSealed)) return 'locked';
     let sameName = '';
     /* 精确同名由下面的 b.entries[name] 处理；这里只管「名字写法不同但其实是同一个人」 */
-    if (!b.entries[name]) {
+    if (!Object.hasOwn(visible, name)) {
         /* ① 本名 + 形态名都一样（不管 [当前]/[非当前] 标记）→ 同一条 */
-        sameName = Object.keys(b.entries).find((k) => nameKey(k) === myKey) || '';
+        sameName = names.find((k) => nameKey(k) === myKey) || '';
         if (!sameName && !fi.form) {
             /* ② 这次没写形态名、只多了个标记：库里那条纯本名就是它 */
-            sameName = Object.keys(b.entries).find((k) => {
-                const o = formInfo(k, b.entries[k]);
+            sameName = names.find((k) => {
+                const o = formInfo(k, visible[k]);
                 return o.base === fi.base && !o.form;
             }) || '';
         }
         if (!sameName && !fi.form) {
             /* ③ 库里本体已经被写成「A·原形[当前]」这种默认形态名 → 也认它，
                不然 AI 下次只写「A」就又冒出一条 */
-            sameName = Object.keys(b.entries).find((k) => {
-                const o = formInfo(k, b.entries[k]);
+            sameName = names.find((k) => {
+                const o = formInfo(k, visible[k]);
                 return o.base === fi.base && (o.form === '原形' || o.form === '本体');
             }) || '';
         }
-        /* 只是多了个标记、没有真正的形态名：名字保持库里那条的原样，
-           别把好好的「A」改成「A [当前]」这种没意义的写法 */
-        /* 本次没有真正的形态名：命中纯本名 → 用回原名；命中的是「·原形」这种默认包装 → 归一成纯本名，
-           免得库里留下「A [当前]」这种没意义的写法 */
-        if (sameName && !fi.form) name = formInfo(sameName, b.entries[sameName]).form ? fi.base : sameName;
+        if (sameName && !fi.form) name = sameName;
     }
-    const old = b.entries[name] || (sameName ? b.entries[sameName] : null);
+    const previousKey = sameName || name;
+    const b = Object.hasOwn(visible, previousKey) ? (libOfName(previousKey) || curLib) : curLib;
+    const old = b.entries[previousKey] || null;
     /* 锁定的档案：AI 一律不许改（自动记录 / 手动生成都会走到这里被挡住） */
     if (b === S.records[SHARED] && old?._global && !globalBoxOn()) return 'skipped';
-    if (old && old._locked) return 'locked';
+    if (old && (old._locked || formInfo(previousKey, old).isSealed)) return 'locked';
+    if (previousKey !== name && old && (fieldLocked(previousKey, '姓名', old) || fieldLocked(previousKey, '本名', old))) return 'locked';
+    if (fi.isCurrent && (fi.form || !fi.base.includes('·'))) {
+        for (const k of names) {
+            const other = formInfo(k, visible[k]);
+            if (k === previousKey || !other.isCurrent || other.base !== fi.base) continue;
+            if (visible[k]._locked || fieldLocked(k, '姓名', visible[k]) || fieldLocked(k, '本名', visible[k])) return 'locked';
+            const demoted = other.form ? retagName(k, '非当前') : `${fi.base}·原形[非当前]`;
+            if (demoted !== k && visible[demoted]) return 'skipped';
+        }
+    }
     if (old && !S.updateExisting) return 'skipped';
     /* 保留旧模板/自定义模板留下的字段，避免换模板后下一次 AI 更新静默删数据。 */
     const currentFields = new Set(tplFields());
@@ -954,11 +987,16 @@ function saveRecord(profile, floor) {
     for (const k of tplFields()) {
         if (k === '姓名') continue;
         rec[k] = profile[k] || '';
+        if (k === '武器装备DNA' && old && !Object.hasOwn(profile, k)) rec[k] = old[k] || '';
         /* 别称只增不减：老档案里记下的小名，AI 这轮没提到也不能丢 */
         if (old && k === ALIAS_FIELD) rec[k] = aliasMerge(old[k], rec[k]);
         /* 这个字段被锁住 → 一律照抄老值。老值是空的就保持空：
            以前要求"老值非空"才锁，结果是空字段锁了照样能被 AI 填进去 */
-        if (old && fieldLocked(sameName || name, k, old)) rec[k] = String(old[k] == null ? '' : old[k]);
+        if (old && fieldLocked(previousKey, k, old)) rec[k] = String(old[k] == null ? '' : old[k]);
+    }
+    const savedForm = formInfo(name, rec);
+    if (savedForm.tag && (!old || !fieldLocked(previousKey, '本名', old))) {
+        rec['本名'] = savedForm.isCurrent ? savedForm.base : '';
     }
     /* 强制发送是用户自己勾的，AI 更新档案时不能丢 */
     if (old && old._forceSend) rec._forceSend = true;
@@ -972,8 +1010,9 @@ function saveRecord(profile, floor) {
         : [];
     if (old && !recordSame(old, rec)) rec._hist = [snapshotRecord(old)].concat(prevHist).slice(0, HIST_MAX);
     else if (prevHist.length) rec._hist = prevHist.slice(0, HIST_MAX);
-    if (sameName && b.entries[sameName]) {
-        if (!old._fieldLocks) moveFieldLocks(sameName, name);
+    if (sameName && sameName !== name && b.entries[sameName]) {
+        if (selected === sameName) selected = name;
+        if (!old?._fieldLocks) moveFieldLocks(sameName, name);
         delete b.entries[sameName];
     }
     b.entries[name] = rec;
@@ -1488,12 +1527,12 @@ function restoreChatu8RegexUI(scene) {
    两样都从那边原样读，这里不再自己写一份。 */
 /* 档案字段：与「重要角色表」的列一一对应（row_id 是表格行号，不进档案内容）。
    这个数组同时决定写入顺序、复制顺序和详情里的展示顺序。 */
-const DNA_FIELDS = ['姓名', '别称', '物种', '性别/年龄', '外貌特征', '当前衣着/装扮', '核心DNA', '服装DNA', '本名', '外貌串', '服装串'];
+const DNA_FIELDS = ['姓名', '别称', '物种', '性别/年龄', '外貌特征', '当前衣着/装扮', '核心DNA', '服装DNA', '武器装备DNA', '本名', '外貌串', '服装串'];
 
 const FIELD_RULES = [
-    "只输出这 11 个字段：姓名 / 别称 / 物种 / 性别/年龄 / 外貌特征 / 当前衣着/装扮 / 核心DNA / 服装DNA / 本名 / 外貌串 / 服装串，",
+    "只输出这 12 个字段：姓名 / 别称 / 物种 / 性别/年龄 / 外貌特征 / 当前衣着/装扮 / 核心DNA / 服装DNA / 武器装备DNA / 本名 / 外貌串 / 服装串，",
     "一个都不许少，也不许自己增加别的字段（不要性格、身份、关系、能力、好感度这类）。",
-    "允许留空的是「别称」：正文没提到小名外号就写空字符串，但这个键必须存在。",
+    "没有别称或武器装备时，对应值写空字符串，键必须存在。本名按形态规则填写。",
     "",
     "【姓名】正文里的具体名字，原样照抄，不要改写成代称。",
     "多形态：同一角色的不同形态各占一条档案，姓名写成「原名·形态名」，并在末尾标注 [当前] / [非当前] / [永久封印]。",
@@ -1553,6 +1592,16 @@ const FIELD_RULES = [
     "- 妆容与唇妆写当前实际视觉，素颜写 no makeup、自然唇色写 natural lips。",
     "- 裸腿写：腿部穿着{none}; 腿部可见状态{bare legs};",
     "- 决定角色辨识度的配饰在槽位值末尾加【签名件】。",
+    "",
+    "【武器装备DNA】",
+    "只记正文、设定、可靠参考图或已有档案明确属于该角色该形态的武器与独立功能装备（不含穿戴式防具）。不得按职业或场景猜配，不收录旁人或场景物品。初次无依据或确认没有写空字符串 \"\"，不写 none、无或占位物品，保留键。",
+    "单行字符串，逐件写武器1{…}、武器2{…}、装备1{…}等，用中文分号分隔。括号内用英文短语，属性用 | 分隔，只写有依据的细节：ownership（signature 专属 / regular 常备 / temporary 临时持有）、name（专名可保留原文）、type、shape、size（尺寸或相对比例）、color（分区配色）、material、structure（各部件造型）、details（图案、纹章、镶嵌位置）、effect（可见特效及触发状态）、accessories（鞘、套、背带等）、position（角色左右及佩戴位置）、state（手持、收纳、未携带、破损、展开等）。不写战力数值和技能说明。",
+    "更新时返回完整清单。未提及或被遮挡沿用旧档；收鞘、换手只改位置和状态，变形、升级按新外观更新，不复制一件。专属和常备物品暂未携带时保留外观并标记 not carried，生图不画；临时捡起或借用时加入，归还、丢弃、确认丢失、永久转交或彻底销毁时移除对应物品，全部移除才清空。",
+    "服装分工：普通衣物、首饰、一般腰带、兽形常规鞍具及穿戴式防具全部归服装DNA，不写入武器装备DNA。分件盔甲按部位逐件写：头盔、面甲归头部，护颈归颈部，肩甲、胸甲、背甲、防弹衣、战术背心按层次归上身内层或上身外层，臂甲、护腕、金属手套归手腕手部，腰甲归腰部，甲裙归下身主层，腿甲、护膝、护胫归腿部穿着，战靴、足甲归足部。一体式全身铠甲、动力装甲或穿戴式外骨骼只在「连体」槽详写一次，下身主层按连体规则处理。",
+    "防具沿用服装六属性，按已知资料写清配色、材质、甲片结构、覆盖范围、雕刻、镶边、纹章、宝石、符文与可见特效。更换、脱下按原服装状态规则处理，服装串同步，不能从武器装备DNA把旧盔甲穿回来。",
+    "武器装备DNA只收独立武器、武器附件和独立功能装备。盾牌即使绑在前臂也归此栏；装甲上的臂炮只记炮体、安装位置和效果，不重复描述装甲。剑鞘随剑，不重复登记成腰带。战术背包、喷气背包归此栏。不把独立装备复制进外貌串或服装串。换衣不自动卸下独立装备，换装备不改核心DNA。",
+    "旧档更新时优先执行此分工：将误记的穿戴式防具按实际穿戴状态归回服装DNA，合并已有细节，不凭旧记录推定已穿上。仅从武器装备DNA移除防具，保留其余物品。只有盔甲、没有独立武器装备时，此栏写空字符串。",
+    "示例：武器1{ownership:signature | type:longsword | shape:straight double-edged blade | color:silver | details:blue gem on guard | position:left hip | state:sheathed}；装备1{ownership:temporary | type:round shield | color:black | position:left forearm | state:equipped}",
     "",
     "【本名】非必填，按形态状态判定：",
     "- 无形态的普通角色（姓名里没有「·」也没有标记）：本名 = 姓名原文。",
@@ -1676,8 +1725,8 @@ const COLLECT_RULES = [
 
 const JSON_TEMPLATE = [
     '[',
-    '  {"姓名":"甲","别称":"明明、明哥","物种":"人类","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","本名":"甲","外貌串":"这是生图的外貌提示词：girl, …","服装串":"这是生图的服装提示词：…"},',
-    '  {"姓名":"乙","别称":"…","物种":"精灵","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","本名":"乙","外貌串":"这是生图的外貌提示词：boy, …","服装串":"这是生图的服装提示词：…"}',
+    '  {"姓名":"甲","别称":"明明、明哥","物种":"人类","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","武器装备DNA":"武器1{ownership:signature | type:longsword | shape:straight double-edged blade | color:silver | details:blue gem on guard | position:left hip | state:sheathed}","本名":"甲","外貌串":"这是生图的外貌提示词：girl, …","服装串":"这是生图的服装提示词：…"},',
+    '  {"姓名":"乙","别称":"…","物种":"精灵","性别/年龄":"…","外貌特征":"…","当前衣着/装扮":"…","核心DNA":"…","服装DNA":"…","武器装备DNA":"","本名":"乙","外貌串":"这是生图的外貌提示词：boy, …","服装串":"这是生图的服装提示词：…"}',
     ']'
 ].join('\n');
 
@@ -1685,7 +1734,7 @@ const JSON_TEMPLATE = [
 /* v2.9.15 起：模板只管「这份档案有哪些字段」——决定落盘顺序、详情展示顺序、buildContent 输出什么。
    「每个字段怎么写 / JSON 长什么样」这类提示词不再存在模板里，统一由上下文预设提供；
    所以改了模板字段之后，必须同步改对应的上下文预设，否则模型输出对不上字段。
-   内置默认模板就是那套十一段（姓名 + 别称 + 物种 + 8 个，改不了、删不掉）；导入/自建的模板存在 S.dnaTemplates 里按名切换。
+   内置默认模板就是那套十二段（姓名 + 别称 + 物种 + 武器装备DNA 等，改不了、删不掉）；导入/自建的模板存在 S.dnaTemplates 里按名切换。
    导出的 JSON 就是「可以改完再导回来」的样子：{ name, fields:[…] }。 */
 function normalizeTemplate(raw, fallbackName) {
     const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
@@ -1697,7 +1746,7 @@ function normalizeTemplate(raw, fallbackName) {
         .filter(Boolean);
     if (!fields.length) throw new Error('模板里没有字段列表（fields）');
     /* 姓名必须是第一个：档案以姓名为键 */
-    fields = ['姓名'].concat(fields.filter((f) => f !== '姓名'));
+    fields = equipmentFields(['姓名'].concat(fields.filter((f) => f !== '姓名')));
     /* 旧模板文件里的 rules / format 直接忽略：模板不再保存提示词（v2.9.15） */
     return {
         name,
@@ -1823,7 +1872,7 @@ function genericFieldRule(k) {
 }
 
 /* 字段规范 / 输出格式：跟着当前模板的字段走。
-   默认那十一个字段 → 逐字用内置那套（跟以前完全一样）；
+   默认那十二个字段 → 逐字用内置那套（跟以前完全一样）；
    换成自建模板 → 内置字段沿用原有说明，新加的字段补一条通用规范。 */
 function tplRules() {
     if (tplIsDefaultFields()) return FIELD_RULES.join('\n');
@@ -1851,7 +1900,7 @@ function tplFormat() {
     return '[\n  ' + demo('甲') + ',\n  ' + demo('乙') + '\n]';
 }
 
-/* 预设里那份字段表是写死的（内置预设写的就是固定十一个字段），
+/* 预设里那份字段表是写死的（内置预设写的就是固定十二个字段），
    自建模板加了字段以后必须补一段把它掰回来，否则模型按预设那句「不许增加字段」直接不输出。 */
 function tplFieldSpecBlock() {
     const extra = tplExtraFields();
@@ -2457,8 +2506,8 @@ const DEFAULT_GEN_PRESET_NAME = '昆仑DNA建档版 · 世界书角色';
 /* 内置预设的版本号：动了 presets/ 里那两个文件的内容，就把这里一起改掉。
    老用户下次进来自动重装内置预设（自己导入 / 新建的预设一律不动）。
    以前只看「装过没有」，所以插件升级后规则改了，用户库里那份永远不会变——这就是「改了没生效」。 */
-const BUILTIN_PRESET_VER = 'v3.1.0';
-const STORY_PRESET_VERSION = 'v3.1.0';
+const BUILTIN_PRESET_VER = 'v3.1.8';
+const STORY_PRESET_VERSION = 'v3.1.8';
 
 function freePresetName(bag, base) {
     let name = base;
@@ -2466,7 +2515,7 @@ function freePresetName(bag, base) {
     return name;
 }
 
-// 仅就地升级 3.0.8 随包发布的原版预设。改过内容或开关的预设保留原名和选择。
+// 仅就地升级 3.0.8 / 3.1.0 随包发布的原版预设。改过内容或开关的预设保留原名和选择。
 // 长度与滚动校验值基于 normalizePresetEntries，忽略安装时间和自动补的启动条目。
 function isStockPreset308(preset, scope) {
     if (preset?.source !== '内置默认预设' || !Array.isArray(preset.entries)) return false;
@@ -2475,8 +2524,12 @@ function isStockPreset308(preset, scope) {
     const text = JSON.stringify(normalizePresetEntries(entries));
     let sum = 0;
     for (let i = 0; i < text.length; i++) sum = (Math.imul(sum, 31) + text.charCodeAt(i)) >>> 0;
-    return scope === 'gen' ? text.length === 54667 && sum === 2924044966
-        : text.length === 52242 && sum === 821647751;
+    if (scope === 'gen') {
+        return (text.length === 54667 && sum === 2924044966)
+            || (text.length === 53944 && sum === 2992824188);
+    }
+    return (text.length === 52242 && sum === 821647751)
+        || (text.length === 51519 && sum === 3277353799);
 }
 
 function installStoryPreset(found) {
@@ -3601,6 +3654,7 @@ function normalizeProfile(raw, name) {
         '当前衣着/装扮': ['当前衣着/装扮', '当前衣着', '当前装扮', '衣着', '装扮', '服装', 'current_outfit', 'outfit'],
         '核心DNA': ['核心DNA', '核心dna', 'core_dna', 'DNA', '核心基因'],
         '服装DNA': ['服装DNA', '服装dna', 'clothing_dna', '服饰DNA', '衣物DNA'],
+        '武器装备DNA': ['武器装备DNA', '武器装备dna', '武器装备', 'weapon_equipment_dna', 'weaponequipmentdna', 'equipment_dna'],
         '本名': ['本名', '原名', '原始姓名', 'original_name', 'realname'],
         '外貌串': ['外貌串', '外貌提示词', '外貌prompt', 'appearance_prompt', 'appearanceprompt'],
         '服装串': ['服装串', '服装提示词', '服装prompt', 'outfit_prompt', 'outfitprompt']
@@ -3610,6 +3664,8 @@ function normalizeProfile(raw, name) {
     for (const f of tplFields()) {
         if (f === '姓名') continue;
         const keys = ALIAS[f] ? [f].concat(ALIAS[f]) : [f];
+        // 旧预设缺键不代表装备被移除；只有显式返回该键（含空串）才覆盖或清空。
+        if (f === '武器装备DNA' && !keys.some((k) => Object.hasOwn(flat, norm(k)))) continue;
         const v = pick.apply(null, keys);
         out[f] = v;
         if (v) filled++;
@@ -5287,8 +5343,8 @@ function sanitizeAliases() {
     for (const n of Object.keys(entries)) {
         const rec = entries[n];
         if (!rec) continue;
-        /* 别称这个字段被单独锁住：等于用户明说"这个别动"，清理也跳过 */
-        if (fieldLocked(n, ALIAS_FIELD, rec)) continue;
+        /* 锁定、永久封印或别称被单独锁住：跳过清理 */
+        if (rec._locked || formInfo(n, rec).isSealed || fieldLocked(n, ALIAS_FIELD, rec)) continue;
         const before = String(rec[ALIAS_FIELD] || '');
         if (!before.trim()) continue;
         const after = aliasClean(before);
@@ -11152,29 +11208,68 @@ function exportRecords() {
     log('已导出 ' + n + ' 份档案');
 }
 
-/* 把一批外来档案并进某个档案库（导入用），返回新增/覆盖数 */
+/* 把一批外来档案并进某个档案库（导入用），返回新增/合并/跳过数 */
 function mergeEntries(b, src) {
-    let added = 0, replaced = 0;
+    let added = 0, replaced = 0, skipped = 0;
+    const visible = currentEntries();
+    const identity = (n, rec) => {
+        const x = formInfo(n, rec);
+        const base = x.base.replace(/\s+/g, '');
+        const form = String(x.form || '').replace(/\s+/g, '');
+        return form ? base + '·' + form : base;
+    };
+    const keys = new Map(Object.keys(visible).map((k) => [identity(k, visible[k]), k]));
+    const active = new Set(Object.keys(visible).filter((k) => formInfo(k, visible[k]).isCurrent).map((k) => formInfo(k, visible[k]).base));
     for (const name in src) {
         const rec = src[name];
         if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
         const nm = String(rec['姓名'] || name).trim();
         if (!nm) continue;
         const prev = b.entries[nm];
-        if (prev) replaced++; else added++;
-        const merged = Object.assign({}, rec, { '姓名': nm });
-        /* 锁是本地状态：导入覆盖时别把它冲掉（导入文件自己带 _locked 的话以文件为准） */
-        if (prev && prev._locked) merged._locked = true;
-        if (prev && prev._forceSend) merged._forceSend = true;
-        if (b !== S.records[SHARED]) delete merged._global;
-        else if (prev?._global) merged._global = true;
-        if (prev?._fieldLocks) merged._fieldLocks = prev._fieldLocks;
-        if (prev && !recordSame(prev, merged)) merged._hist = [snapshotRecord(prev)].concat(Array.isArray(prev._hist) ? prev._hist : []).slice(0, HIST_MAX);
+        const info = formInfo(nm, prev || rec);
+        const idKey = identity(nm, prev || rec);
+        // 不用旧备份的另一种标记绕开锁，也不在当前库创建全局档案的影子或双 [当前]。
+        const existing = keys.get(idKey);
+        if (prev?._locked || (prev && info.isSealed) || (existing && (existing !== nm || !prev)) ||
+            (!prev && info.isCurrent && active.has(info.base))) {
+            skipped++;
+            continue;
+        }
+        const incoming = Object.assign({}, rec);
+        renameEquipmentKey(incoming);
+        if (Array.isArray(incoming._hist)) {
+            incoming._hist = incoming._hist.map((snap) => {
+                if (!snap || typeof snap !== 'object') return snap;
+                const copy = Object.assign({}, snap);
+                renameEquipmentKey(copy);
+                return copy;
+            });
+        }
+        const merged = prev ? Object.assign({}, prev) : Object.assign({}, incoming);
+        if (prev) {
+            for (const [k, v] of Object.entries(incoming)) {
+                if (k.startsWith('_') || k === '姓名' || k === '本名' || fieldLocked(nm, k, prev)) continue;
+                if (typeof v === 'string' && v.trim()) merged[k] = v;
+            }
+            if (JSON.stringify(merged) === JSON.stringify(prev)) {
+                skipped++;
+                continue;
+            }
+            merged._hist = [snapshotRecord(prev)].concat(Array.isArray(prev._hist) ? prev._hist : []).slice(0, HIST_MAX);
+            merged._updated = Date.now();
+            replaced++;
+        } else {
+            if (b !== S.records[SHARED]) delete merged._global;
+            added++;
+        }
+        merged['姓名'] = nm;
         b.entries[nm] = merged;
+        keys.set(idKey, nm);
+        if (info.isCurrent) active.add(info.base);
     }
     b.card = cardLabel();
     b.updated = Date.now();
-    return { added, replaced };
+    return { added, replaced, skipped };
 }
 
 function importRecords(ev) {
@@ -11199,8 +11294,8 @@ function importRecords(ev) {
             const r = mergeEntries(b, src);
             saveSettings(true);
             renderList();
-            log('导入完成：新增 ' + r.added + '，覆盖 ' + r.replaced);
-            toast('导入完成：新增 ' + r.added + '，覆盖 ' + r.replaced);
+            log('导入完成：新增 ' + r.added + '，合并 ' + r.replaced + '，跳过 ' + r.skipped);
+            toast('导入完成：新增 ' + r.added + '，合并 ' + r.replaced + '，跳过 ' + r.skipped);
         } catch (e) {
             log('导入失败：' + (e && e.message ? e.message : e), 'error');
             toast('导入失败：' + (e && e.message ? e.message : e), 'error');
