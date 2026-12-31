@@ -707,3 +707,59 @@ test('mergeEntries protects locked, sealed, field-locked, global-shadow, and dua
     assert.equal(localLib.entries.新角色.武器装备DNA, '武器1{type:bow}');
 });
 
+test('Atlas 【⚔️武器装备】 relay override omits DNA 武器装备DNA without dropping unaffected clothes or roles', () => {
+    const d = fixture({
+        records: {
+            'A.png': {
+                name: 'A',
+                entries: {
+                    林秋: {
+                        姓名: '林秋',
+                        核心DNA: '银发蓝眼',
+                        服装DNA: '白衬衣黑长裤',
+                        武器装备DNA: '武器1{ownership:signature | type:longsword}',
+                    },
+                    沈墨: {
+                        姓名: '沈墨',
+                        核心DNA: '黑发灰眼',
+                        服装DNA: '深灰风衣',
+                        武器装备DNA: '装备1{ownership:regular | type:compass}',
+                    },
+                },
+            },
+        },
+    });
+    const recs = [
+        { name: '林秋', base: '林秋', content: d.buildContent(d.currentEntries().林秋, true) },
+        { name: '沈墨', base: '沈墨', content: d.buildContent(d.currentEntries().沈墨, true) },
+    ];
+
+    const equipOnly = d.buildSendBlock(
+        recs,
+        '【剧组造型与衣柜锁定令（优先级高于末尾原始DNA）】\n- 林秋：[📌锁原装] 【⚔️武器装备】武器1{type:magic_staff}'
+    );
+    assert.match(equipOnly, /本轮武器装备按图鉴衣柜指令执行。/);
+    assert.match(equipOnly, /服装DNA：白衬衣黑长裤/);
+    assert.doesNotMatch(equipOnly, /type:longsword/);
+    assert.match(equipOnly, /type:compass/);
+
+    const both = d.buildSendBlock(
+        recs,
+        '【剧组造型与衣柜锁定令（优先级高于末尾原始DNA）】\n- 林秋：[👗衣柜已锁定(swimsuit)] white bikini 【⚔️武器装备】武器1{type:parasol}'
+    );
+    assert.match(both, /本轮服装与武器装备按图鉴衣柜指令执行。/);
+    assert.doesNotMatch(both, /白衬衣黑长裤/);
+    assert.doesNotMatch(both, /type:longsword/);
+    assert.match(both, /深灰风衣/);
+    assert.match(both, /type:compass/);
+
+    const clothesOnly = d.buildSendBlock(
+        recs,
+        '【剧组造型与衣柜锁定令（优先级高于末尾原始DNA）】\n- 林秋：[👗衣柜已锁定(swimsuit)] white bikini'
+    );
+    assert.match(clothesOnly, /本轮服装按图鉴衣柜指令执行。/);
+    assert.doesNotMatch(clothesOnly, /白衬衣黑长裤/);
+    assert.match(clothesOnly, /type:longsword/);
+});
+
+

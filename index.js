@@ -264,6 +264,7 @@ import { extension_settings as extension_settings113 } from "../../../extensions
 import { saveSettingsDebounced as saveSettingsDebounced72 } from "../../../../script.js";
 import { extension_settings as extension_settings114 } from "../../../extensions.js";
 import { eventSource as eventSource45, event_types as event_types6 } from "../../../../script.js";
+import * as stScript from "../../../../script.js";
 import { extension_settings as extension_settings115 } from "../../../extensions.js";
 import { getContext as getContext22 } from "../../../st-context.js";
 import { extension_settings as extension_settings118 } from "../../../extensions.js";
@@ -2783,6 +2784,10 @@ var init_config = __esm({
       enablePregen: "false",
       autoLLMImageGen: "false",
       // 自动LLM请求生图
+      autoLLMMinLength: 500,
+      // 自动LLM生图最小正文字数（剔除思考标签后）
+      autoLLMAllowFirstMessage: "false",
+      // 是否允许开场白触发自动LLM生图
       imageAlignment: "center",
       // 图片对齐方式：left（靠左）、center（居中）、right（靠右）
       imageSizeScale: "100",
@@ -4029,6 +4034,29 @@ function detectMimeFromBuffer(buffer, isVideo = false) {
   }
   return isVideo ? "video/mp4" : "image/png";
 }
+async function runWithGalleryTransaction(storeNames, mode, executor) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const dbInstance = await openDB();
+    let transaction;
+    try {
+      transaction = dbInstance.transaction(storeNames, mode);
+    } catch (err) {
+      if (attempt === 0 && err?.name === "InvalidStateError") {
+        console.warn(`[DB] \u521B\u5EFA\u4E8B\u52A1\u5931\u8D25 (${err.name})\uFF0C\u53EF\u80FD\u8FDE\u63A5\u5DF2\u88AB\u6D4F\u89C8\u5668\u5173\u95ED\uFF0C\u6B63\u5728\u91CD\u7F6E\u5E76\u91CD\u8FDE:`, err.message || err);
+        if (db === dbInstance) {
+          db = null;
+        }
+        try {
+          dbInstance.close();
+        } catch (_) {
+        }
+        continue;
+      }
+      throw err;
+    }
+    return await executor(transaction);
+  }
+}
 function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -5061,17 +5089,22 @@ async function openDB() {
   if (db) {
     return db;
   }
-  return new Promise((resolve, reject) => {
+  if (openDbPromise) {
+    return openDbPromise;
+  }
+  openDbPromise = new Promise((resolve, reject) => {
     let settled = false;
     const openTimeout = setTimeout(() => {
       if (!settled) {
         settled = true;
+        openDbPromise = null;
         reject(new Error("[DB] \u6253\u5F00\u6570\u636E\u5E93\u8D85\u65F6 (30000ms)\uFF0C\u53EF\u80FD\u88AB\u540E\u53F0\u5347\u7EA7\u6216\u8FDE\u63A5\u6B7B\u9501\u963B\u6B62"));
       }
     }, 3e4);
     const cleanupTimer = () => {
       settled = true;
       clearTimeout(openTimeout);
+      openDbPromise = null;
     };
     const request = indexedDB.open(dbName, dbVersion);
     request.onblocked = (event) => {
@@ -5140,20 +5173,47 @@ async function openDB() {
       reject(event.target.error);
     };
     request.onsuccess = (event) => {
-      if (settled) return;
+      const openedDb = event.target.result;
+      if (settled) {
+        try {
+          openedDb.close();
+        } catch (_) {
+        }
+        return;
+      }
       cleanupTimer();
-      db = event.target.result;
+      openedDb.onclose = () => {
+        console.warn(`[DB] \u6570\u636E\u5E93 '${dbName}' \u8FDE\u63A5\u88AB\u6D4F\u89C8\u5668\u5173\u95ED\uFF0C\u5DF2\u6E05\u7406\u7F13\u5B58\u53E5\u67C4\u4EE5\u4FBF\u4E0B\u6B21\u81EA\u52A8\u91CD\u8FDE\u3002`);
+        if (db === openedDb) {
+          db = null;
+        }
+      };
+      openedDb.onversionchange = () => {
+        console.warn(`[DB] \u6570\u636E\u5E93 '${dbName}' \u68C0\u6D4B\u5230\u7248\u672C\u53D8\u66F4\uFF0C\u6B63\u5728\u4E3B\u52A8\u5173\u95ED\u65E7\u8FDE\u63A5\u3002`);
+        try {
+          openedDb.close();
+        } catch (_) {
+        }
+        if (db === openedDb) {
+          db = null;
+        }
+      };
+      openedDb.onerror = (errEvent) => {
+        console.warn(`[DB] \u6570\u636E\u5E93 '${dbName}' \u8FDE\u63A5\u7EA7\u9519\u8BEF:`, errEvent?.target?.error || errEvent);
+      };
+      db = openedDb;
       console.log(`[DB] \u6570\u636E\u5E93 '${dbName}' v${dbVersion} \u6253\u5F00\u6210\u529F\u3002`);
-      resolve(db);
+      resolve(openedDb);
     };
   });
+  return openDbPromise;
 }
 async function storeReadWrite(data) {
-  const dbInstance = db || await openDB();
-  const transaction = dbInstance.transaction([objectStoreName], "readwrite");
-  const objectStore = transaction.objectStore(objectStoreName);
-  const request = objectStore.put(data);
-  return await awaitIdbRequest(request, transaction, 6e4);
+  return await runWithGalleryTransaction([objectStoreName], "readwrite", (transaction) => {
+    const objectStore = transaction.objectStore(objectStoreName);
+    const request = objectStore.put(data);
+    return awaitIdbRequest(request, transaction, 6e4);
+  });
 }
 async function getManualTags() {
   const db2 = await openDB();
@@ -5200,18 +5260,18 @@ async function deleteTagByName(tagName) {
   });
 }
 async function storeReadOnly(id) {
-  const dbInstance = db || await openDB();
-  const transaction = dbInstance.transaction([objectStoreName], "readonly");
-  const objectStore = transaction.objectStore(objectStoreName);
-  const request = objectStore.get(id);
-  return await awaitIdbRequest(request, transaction, 3e4);
+  return await runWithGalleryTransaction([objectStoreName], "readonly", (transaction) => {
+    const objectStore = transaction.objectStore(objectStoreName);
+    const request = objectStore.get(id);
+    return awaitIdbRequest(request, transaction, 3e4);
+  });
 }
 async function storeDelete(id) {
-  const dbInstance = db || await openDB();
-  const transaction = dbInstance.transaction([objectStoreName], "readwrite");
-  const objectStore = transaction.objectStore(objectStoreName);
-  const request = objectStore.delete(id);
-  return await awaitIdbRequest(request, transaction, 3e4);
+  return await runWithGalleryTransaction([objectStoreName], "readwrite", (transaction) => {
+    const objectStore = transaction.objectStore(objectStoreName);
+    const request = objectStore.delete(id);
+    return awaitIdbRequest(request, transaction, 3e4);
+  });
 }
 function __chatu8T03Enabled() {
   if (__chatu8T03EnabledMemo === void 0) {
@@ -5512,7 +5572,6 @@ async function updateImageIndex(tag, index) {
     return;
   }
   await syncIndexToStorage(md5, index, merged.images);
-  await updateStegoImage();
 }
 async function deleteImage(tag, index) {
   const md5 = CryptoJS.MD5(tag).toString();
@@ -7099,7 +7158,7 @@ async function deleteStegoImage() {
     console.warn("[Stego] \u5220\u9664\u65E7\u56FE\u7247\u5931\u8D25\uFF08\u53EF\u80FD\u4E0D\u5B58\u5728\uFF09:", error);
   }
 }
-var objectStoreName, metadataId, db, oldDbName, dbName, dbVersion, migrationFlag, __chatu8T03Cache, __chatu8T03Pending, __chatu8T03Gen, __chatu8T03EnabledMemo, __chatu8T03TtlMemo, __chatu8T03Stats, sizeCalcTask, sizeCalcListeners, STEGO_FOLDER, STEGO_FILENAME, dbs;
+var objectStoreName, metadataId, db, openDbPromise, oldDbName, dbName, dbVersion, migrationFlag, __chatu8T03Cache, __chatu8T03Pending, __chatu8T03Gen, __chatu8T03EnabledMemo, __chatu8T03TtlMemo, __chatu8T03Stats, sizeCalcTask, sizeCalcListeners, STEGO_FOLDER, STEGO_FILENAME, dbs;
 var init_database = __esm({
   "utils/database.js"() {
     init_config();
@@ -7111,6 +7170,7 @@ var init_database = __esm({
     init_settingsSaveScheduler();
     objectStoreName = "tupianhuancun";
     metadataId = "tupianshuju";
+    openDbPromise = null;
     oldDbName = "tupian";
     dbName = "chatu8_gallery";
     dbVersion = 6;
@@ -7251,6 +7311,29 @@ __export(configDatabase_exports, {
   saveSdCache: () => saveSdCache
 });
 
+async function runWithConfigTransaction(storeNames, mode, executor) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const dbInstance = await openConfigDB();
+    let transaction;
+    try {
+      transaction = dbInstance.transaction(storeNames, mode);
+    } catch (err) {
+      if (attempt === 0 && err?.name === "InvalidStateError") {
+        console.warn(`[ConfigDB] \u521B\u5EFA\u4E8B\u52A1\u5931\u8D25 (${err.name})\uFF0C\u53EF\u80FD\u8FDE\u63A5\u5DF2\u88AB\u6D4F\u89C8\u5668\u5173\u95ED\uFF0C\u6B63\u5728\u91CD\u7F6E\u5E76\u91CD\u8FDE:`, err.message || err);
+        if (configDb === dbInstance) {
+          configDb = null;
+        }
+        try {
+          dbInstance.close();
+        } catch (_) {
+        }
+        continue;
+      }
+      throw err;
+    }
+    return await executor(transaction);
+  }
+}
 function generateUUID2() {
   if (crypto && crypto.randomUUID) {
     return crypto.randomUUID();
@@ -7294,7 +7377,10 @@ async function openConfigDB() {
   if (configDb) {
     return configDb;
   }
-  return new Promise((resolve, reject) => {
+  if (openConfigDbPromise) {
+    return openConfigDbPromise;
+  }
+  openConfigDbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(CONFIG_DB_NAME, CONFIG_DB_VERSION);
     request.onupgradeneeded = (event) => {
       const db2 = event.target.result;
@@ -7304,53 +7390,76 @@ async function openConfigDB() {
       }
     };
     request.onerror = (event) => {
+      openConfigDbPromise = null;
       console.error("[ConfigDB] \u6253\u5F00\u6570\u636E\u5E93\u5931\u8D25:", event.target.error);
       reject(event.target.error);
     };
     request.onsuccess = (event) => {
-      configDb = event.target.result;
+      openConfigDbPromise = null;
+      const openedDb = event.target.result;
+      openedDb.onclose = () => {
+        console.warn(`[ConfigDB] \u6570\u636E\u5E93 '${CONFIG_DB_NAME}' \u8FDE\u63A5\u88AB\u6D4F\u89C8\u5668\u5173\u95ED\uFF0C\u5DF2\u6E05\u7406\u7F13\u5B58\u53E5\u67C4\u4EE5\u4FBF\u4E0B\u6B21\u81EA\u52A8\u91CD\u8FDE\u3002`);
+        if (configDb === openedDb) {
+          configDb = null;
+        }
+      };
+      openedDb.onversionchange = () => {
+        console.warn(`[ConfigDB] \u6570\u636E\u5E93 '${CONFIG_DB_NAME}' \u68C0\u6D4B\u5230\u7248\u672C\u53D8\u66F4\uFF0C\u6B63\u5728\u4E3B\u52A8\u5173\u95ED\u65E7\u8FDE\u63A5\u3002`);
+        try {
+          openedDb.close();
+        } catch (_) {
+        }
+        if (configDb === openedDb) {
+          configDb = null;
+        }
+      };
+      openedDb.onerror = (errEvent) => {
+        console.warn(`[ConfigDB] \u6570\u636E\u5E93 '${CONFIG_DB_NAME}' \u8FDE\u63A5\u7EA7\u9519\u8BEF:`, errEvent?.target?.error || errEvent);
+      };
+      configDb = openedDb;
       console.log(`[ConfigDB] \u6570\u636E\u5E93 '${CONFIG_DB_NAME}' \u6253\u5F00\u6210\u529F\u3002`);
-      resolve(configDb);
+      resolve(openedDb);
     };
   });
+  return openConfigDbPromise;
 }
 async function dbWriteConfigImage(id, imageBuffer) {
-  const db2 = await openConfigDB();
-  const transaction = db2.transaction([CONFIG_STORE_NAME], "readwrite");
-  const store = transaction.objectStore(CONFIG_STORE_NAME);
-  return new Promise((resolve, reject) => {
-    let record;
-    if (imageBuffer && typeof imageBuffer === "object" && "data" in imageBuffer && !(imageBuffer instanceof Blob) && !(imageBuffer instanceof ArrayBuffer) && !ArrayBuffer.isView(imageBuffer)) {
-      record = { ...imageBuffer, id, date: imageBuffer.date || Date.now() };
-    } else {
-      record = { id, data: imageBuffer, date: Date.now() };
-    }
-    const request = store.put(record);
-    request.onsuccess = () => {
-      console.log(`[ConfigDB] \u6210\u529F\u5199\u5165 IndexedDB: ${id}`);
-      resolve();
-    };
-    request.onerror = (event) => reject(event.target.error);
+  return await runWithConfigTransaction([CONFIG_STORE_NAME], "readwrite", (transaction) => {
+    const store = transaction.objectStore(CONFIG_STORE_NAME);
+    return new Promise((resolve, reject) => {
+      let record;
+      if (imageBuffer && typeof imageBuffer === "object" && "data" in imageBuffer && !(imageBuffer instanceof Blob) && !(imageBuffer instanceof ArrayBuffer) && !ArrayBuffer.isView(imageBuffer)) {
+        record = { ...imageBuffer, id, date: imageBuffer.date || Date.now() };
+      } else {
+        record = { id, data: imageBuffer, date: Date.now() };
+      }
+      const request = store.put(record);
+      request.onsuccess = () => {
+        console.log(`[ConfigDB] \u6210\u529F\u5199\u5165 IndexedDB: ${id}`);
+        resolve();
+      };
+      request.onerror = (event) => reject(event.target.error);
+    });
   });
 }
 async function dbReadConfigImage(id) {
-  const db2 = await openConfigDB();
-  const transaction = db2.transaction([CONFIG_STORE_NAME], "readonly");
-  const store = transaction.objectStore(CONFIG_STORE_NAME);
-  return new Promise((resolve, reject) => {
-    const request = store.get(id);
-    request.onsuccess = (event) => resolve(event.target.result);
-    request.onerror = (event) => reject(event.target.error);
+  return await runWithConfigTransaction([CONFIG_STORE_NAME], "readonly", (transaction) => {
+    const store = transaction.objectStore(CONFIG_STORE_NAME);
+    return new Promise((resolve, reject) => {
+      const request = store.get(id);
+      request.onsuccess = (event) => resolve(event.target.result);
+      request.onerror = (event) => reject(event.target.error);
+    });
   });
 }
 async function dbDeleteConfigImage(id) {
-  const db2 = await openConfigDB();
-  const transaction = db2.transaction([CONFIG_STORE_NAME], "readwrite");
-  const store = transaction.objectStore(CONFIG_STORE_NAME);
-  return new Promise((resolve, reject) => {
-    const request = store.delete(id);
-    request.onsuccess = () => resolve(true);
-    request.onerror = (event) => reject(event.target.error);
+  return await runWithConfigTransaction([CONFIG_STORE_NAME], "readwrite", (transaction) => {
+    const store = transaction.objectStore(CONFIG_STORE_NAME);
+    return new Promise((resolve, reject) => {
+      const request = store.delete(id);
+      request.onsuccess = () => resolve(true);
+      request.onerror = (event) => reject(event.target.error);
+    });
   });
 }
 function ensureServerStorage() {
@@ -7865,11 +7974,14 @@ async function _saveJsonData(storageKey, data) {
       }
       const result = await response.json();
       const storage = ensureServerStorage();
+      const isNewPath = !storage[storageKey] || storage[storageKey].path !== result.path;
       storage[storageKey] = {
         path: result.path,
         date: Date.now()
       };
-      scheduleSettingsSave("registry");
+      if (isNewPath) {
+        scheduleSettingsSave("registry");
+      }
       console.log(`[ConfigDB] JSON \u6570\u636E\u5DF2\u4FDD\u5B58\u5230\u670D\u52A1\u5668: ${storageKey}`);
       try {
         await dbWriteConfigImage(storageKey, imageBuffer);
@@ -8051,31 +8163,62 @@ async function deleteChatData(chatId) {
   const storageKey = `ai_chat_data_${chatId}`;
   return await _deleteStorageData(storageKey);
 }
+async function _saveLocalJsonData(storageKey, data) {
+  const jsonString = JSON.stringify(data);
+  const base64Data = utf8ToBase64(jsonString);
+  const imageBuffer = base64ToArrayBuffer2(base64Data);
+  await dbWriteConfigImage(storageKey, imageBuffer);
+}
+async function _getLocalJsonData(storageKey) {
+  try {
+    const dbEntry = await dbReadConfigImage(storageKey);
+    if (dbEntry && dbEntry.data) {
+      const base64Data = arrayBufferToBase642(dbEntry.data);
+      const jsonString = base64ToUtf8(base64Data);
+      const parsed = JSON.parse(jsonString);
+      if (parsed) {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.error(`[ConfigDB] \u8BFB\u53D6\u672C\u5730\u65E5\u5FD7 IndexedDB \u6570\u636E\u5931\u8D25 (${storageKey}):`, e);
+  }
+  return null;
+}
+async function _deleteLocalStorageData(storageKey) {
+  try {
+    await dbDeleteConfigImage(storageKey);
+    return true;
+  } catch (e) {
+    console.error(`[ConfigDB] \u5220\u9664\u672C\u5730\u65E5\u5FD7 IndexedDB \u6570\u636E\u5931\u8D25 (${storageKey}):`, e);
+    return false;
+  }
+}
 async function saveLogIndex(indexData) {
   if (!indexData.version) {
     indexData.version = 1;
   }
-  await _saveJsonData("log_session_index", indexData);
+  await _saveLocalJsonData("log_session_index", indexData);
 }
 async function getLogIndex() {
-  return await _getJsonData("log_session_index");
+  return await _getLocalJsonData("log_session_index");
 }
 async function saveLogSessionData(sessionId, sessionData) {
   if (!sessionId) {
     throw new Error("[ConfigDB] saveLogSessionData: sessionId \u4E0D\u80FD\u4E3A\u7A7A");
   }
   const storageKey = `log_session_data_${sessionId}`;
-  await _saveJsonData(storageKey, sessionData);
+  await _saveLocalJsonData(storageKey, sessionData);
 }
 async function getLogSessionData(sessionId) {
   if (!sessionId) return null;
   const storageKey = `log_session_data_${sessionId}`;
-  return await _getJsonData(storageKey);
+  return await _getLocalJsonData(storageKey);
 }
 async function deleteLogSessionData(sessionId) {
   if (!sessionId) return false;
   const storageKey = `log_session_data_${sessionId}`;
-  return await _deleteStorageData(storageKey);
+  return await _deleteLocalStorageData(storageKey);
 }
 async function saveChatImage(imageBase64, opts = {}) {
   const { mimeType = "image/png", name = "", chatId = "" } = opts;
@@ -8528,7 +8671,7 @@ async function migrateCacheToDatabase() {
     return { success: false, migratedComfyui: false, migratedSd: false };
   }
 }
-var CONFIG_DB_NAME, CONFIG_DB_VERSION, CONFIG_STORE_NAME, configDb, _candidateDirsCache, _candidateDirsCacheTimestamp, CANDIDATE_DIRS_CACHE_TTL;
+var CONFIG_DB_NAME, CONFIG_DB_VERSION, CONFIG_STORE_NAME, configDb, openConfigDbPromise, _candidateDirsCache, _candidateDirsCacheTimestamp, CANDIDATE_DIRS_CACHE_TTL;
 var init_configDatabase = __esm({
   "utils/configDatabase.js"() {
     init_config();
@@ -8538,6 +8681,7 @@ var init_configDatabase = __esm({
     CONFIG_DB_VERSION = 2;
     CONFIG_STORE_NAME = "config_images";
     configDb = null;
+    openConfigDbPromise = null;
     _candidateDirsCache = null;
     _candidateDirsCacheTimestamp = 0;
     CANDIDATE_DIRS_CACHE_TTL = 3e5;
@@ -8564,13 +8708,13 @@ function getDefaultLogIndex() {
   };
 }
 function ensureLogStateContainer() {
-  if (!extension_settings3[extensionName].logState || typeof extension_settings3[extensionName].logState !== "object") {
-    extension_settings3[extensionName].logState = getDefaultLogIndex();
+  if (!_logState || typeof _logState !== "object") {
+    _logState = getDefaultLogIndex();
   }
-  if (!Array.isArray(extension_settings3[extensionName].logState.sessions)) {
-    extension_settings3[extensionName].logState.sessions = [];
+  if (!Array.isArray(_logState.sessions)) {
+    _logState.sessions = [];
   }
-  return extension_settings3[extensionName].logState;
+  return _logState;
 }
 function cleanupExpiredSessionMeta(indexData, now = getNow()) {
   const cutoff = now - LOG_RETENTION_MS;
@@ -8644,12 +8788,13 @@ function schedulePersist() {
   }, delay2);
 }
 async function removeExpiredLogSessions(indexData, previousSessions = null) {
-  if (_expiredLogCleanupRunning || _expiredLogCleanupBudgetRemaining <= 0) return;
+  if (_expiredLogCleanupRunning || _expiredLogCleanupBudgetRemaining <= 0) return 0;
   const existingIds = new Set((indexData?.sessions || []).map((session) => session.id));
-  const candidateList = Array.isArray(previousSessions) ? previousSessions : extension_settings3[extensionName].logState?.sessions || [];
+  const candidateList = Array.isArray(previousSessions) ? previousSessions : _logState?.sessions || [];
   const staleIds = candidateList.map((item) => item?.id).filter((id) => id && !existingIds.has(id));
-  if (staleIds.length === 0) return;
+  if (staleIds.length === 0) return 0;
   _expiredLogCleanupRunning = true;
+  let deletedCount = 0;
   try {
     const toDelete = staleIds.slice(0, Math.min(staleIds.length, _expiredLogCleanupBudgetRemaining));
     _expiredLogCleanupBudgetRemaining -= toDelete.length;
@@ -8659,6 +8804,7 @@ async function removeExpiredLogSessions(indexData, previousSessions = null) {
         try {
           if (typeof sessionId === "string" && sessionId.trim()) {
             await deleteLogSessionData(sessionId);
+            deletedCount++;
           }
         } catch (error) {
           console.warn("[LogPersistence] \u5220\u9664\u8FC7\u671F\u65E5\u5FD7\u4F1A\u8BDD\u5931\u8D25:", sessionId, error);
@@ -8666,6 +8812,7 @@ async function removeExpiredLogSessions(indexData, previousSessions = null) {
       }));
       await new Promise((r) => setTimeout(r, 16));
     }
+    return deletedCount;
   } finally {
     _expiredLogCleanupRunning = false;
   }
@@ -8694,7 +8841,7 @@ async function persistActiveLogSession() {
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
     entryCount: meta.entryCount || 0,
-    content: extension_settings3[extensionName].log || ""
+    content: _currentLog || ""
   });
   await persistLogIndex();
 }
@@ -8706,8 +8853,8 @@ async function ensureActiveLogSession() {
   const meta = createSessionMeta();
   state3.activeSessionId = meta.id;
   state3.sessions.push(meta);
-  if (typeof extension_settings3[extensionName].log !== "string") {
-    extension_settings3[extensionName].log = "";
+  if (typeof _currentLog !== "string") {
+    _currentLog = "";
   }
   await persistActiveLogSession();
   return meta.id;
@@ -8715,41 +8862,80 @@ async function ensureActiveLogSession() {
 async function initializeLogPersistence() {
   if (!logPersistenceStatePromise) {
     logPersistenceStatePromise = (async () => {
+      const settingsObj = extension_settings3[extensionName];
+      const legacyLog = settingsObj && typeof settingsObj.log === "string" ? settingsObj.log : "";
+      const legacyLogState = settingsObj && settingsObj.logState && typeof settingsObj.logState === "object" ? settingsObj.logState : null;
       const storedIndex = await getLogIndex();
-      const rawStoredSessions = storedIndex && Array.isArray(storedIndex.sessions) ? [...storedIndex.sessions] : [];
-      const merged = cleanupExpiredSessionMeta(storedIndex && typeof storedIndex === "object" ? {
-        version: storedIndex.version || 1,
-        activeSessionId: storedIndex.activeSessionId || "",
+      const sourceIndex = storedIndex && typeof storedIndex === "object" ? storedIndex : legacyLogState;
+      const hasValidStoredIndex = Boolean(storedIndex && typeof storedIndex === "object");
+      const rawStoredSessions = sourceIndex && Array.isArray(sourceIndex.sessions) ? [...sourceIndex.sessions] : [];
+      const prevActiveId = sourceIndex ? sourceIndex.activeSessionId || "" : "";
+      const merged = cleanupExpiredSessionMeta(sourceIndex ? {
+        version: sourceIndex.version || 1,
+        activeSessionId: prevActiveId,
         sessions: rawStoredSessions
       } : getDefaultLogIndex());
-      extension_settings3[extensionName].logState = merged;
-      await removeExpiredLogSessions(merged, rawStoredSessions);
+      _logState = merged;
+      let indexNeedsPersist = !hasValidStoredIndex || merged.sessions.length !== rawStoredSessions.length || merged.activeSessionId !== prevActiveId;
+      const removedExpiredCount = await removeExpiredLogSessions(merged, rawStoredSessions);
+      if (removedExpiredCount > 0) {
+        indexNeedsPersist = true;
+      }
+      let sessionAlreadyPersisted = false;
+      let migratedLegacyLog = false;
       if (merged.activeSessionId) {
         const activeData = await getLogSessionData(merged.activeSessionId);
-        extension_settings3[extensionName].log = activeData?.content || extension_settings3[extensionName].log || "";
-        if (activeData) {
+        if (activeData && typeof activeData.content === "string") {
+          _currentLog = activeData.content;
           updateSessionMeta(merged.activeSessionId, (session) => {
             session.createdAt = activeData.createdAt || session.createdAt;
             session.updatedAt = activeData.updatedAt || session.updatedAt;
             session.entryCount = activeData.entryCount || session.entryCount || 0;
           });
+        } else if (legacyLog.trim() !== "") {
+          _currentLog = legacyLog;
+          migratedLegacyLog = true;
+          updateSessionMeta(merged.activeSessionId, (session) => {
+            session.updatedAt = getNow();
+            session.entryCount = _currentLog.split("\n").filter(Boolean).length;
+          });
+        } else {
+          _currentLog = "";
         }
-      } else if (typeof extension_settings3[extensionName].log === "string" && extension_settings3[extensionName].log.trim() !== "") {
+      } else if (legacyLog.trim() !== "") {
         const initialMeta = createSessionMeta();
-        initialMeta.entryCount = extension_settings3[extensionName].log.split("\n").filter(Boolean).length;
+        initialMeta.entryCount = legacyLog.split("\n").filter(Boolean).length;
+        _currentLog = legacyLog;
         merged.activeSessionId = initialMeta.id;
         merged.sessions.push(initialMeta);
         await persistActiveLogSession();
+        sessionAlreadyPersisted = true;
+        indexNeedsPersist = false;
       } else {
-        extension_settings3[extensionName].log = "";
+        _currentLog = "";
         await ensureActiveLogSession();
+        sessionAlreadyPersisted = true;
+        indexNeedsPersist = false;
       }
-      await persistLogIndex();
+      if (settingsObj) {
+        if ("log" in settingsObj) delete settingsObj.log;
+        if ("logState" in settingsObj) delete settingsObj.logState;
+      }
+      if (migratedLegacyLog && !sessionAlreadyPersisted) {
+        await persistActiveLogSession();
+        sessionAlreadyPersisted = true;
+        indexNeedsPersist = false;
+      }
+      if (indexNeedsPersist && !sessionAlreadyPersisted) {
+        await persistLogIndex();
+      }
       _logInitialized = true;
+      let flushedBufferedLogs = false;
       if (_pendingLogBuffer.length > 0) {
+        flushedBufferedLogs = true;
         const buffered = _pendingLogBuffer.join("");
         _pendingLogBuffer = [];
-        extension_settings3[extensionName].log = (extension_settings3[extensionName].log || "") + buffered;
+        _currentLog = (_currentLog || "") + buffered;
         const state3 = ensureLogStateContainer();
         const lineCount = buffered.split("\n").filter(Boolean).length;
         if (state3.activeSessionId) {
@@ -8760,7 +8946,7 @@ async function initializeLogPersistence() {
         }
         const logTextarea = document.getElementById("ch-log-textarea");
         if (logTextarea) {
-          logTextarea.value = extension_settings3[extensionName].log || "";
+          logTextarea.value = _currentLog || "";
           logTextarea.scrollTop = 0;
         }
       }
@@ -8768,10 +8954,13 @@ async function initializeLogPersistence() {
         if (_persistDebounceTimer !== null) {
           clearTimeout(_persistDebounceTimer);
           _persistDebounceTimer = null;
+          _persistFirstRequestTime = 0;
+          queueLogPersistence(() => persistActiveLogSession());
         }
-        queueLogPersistence(() => persistActiveLogSession());
       }, { once: true });
-      schedulePersist();
+      if (flushedBufferedLogs) {
+        schedulePersist();
+      }
     })().catch((error) => {
       logPersistenceStatePromise = null;
       console.error("[LogPersistence] \u521D\u59CB\u5316\u5931\u8D25:", error);
@@ -8792,7 +8981,7 @@ async function getRecentPersistedLogSessions() {
         createdAt: session.createdAt,
         updatedAt: session.updatedAt,
         entryCount: session.entryCount || 0,
-        content: extension_settings3[extensionName].log || ""
+        content: _currentLog || ""
       });
       continue;
     }
@@ -9841,23 +10030,23 @@ function addLog(message) {
     scheduleLogDomUpdate();
     return;
   }
-  if (!extension_settings3[extensionName].log) {
-    extension_settings3[extensionName].log = "";
+  if (!_currentLog) {
+    _currentLog = "";
   }
-  extension_settings3[extensionName].log += logEntry;
-  if (extension_settings3[extensionName].log.length > MAX_LOG_STORE_CHARS) {
-    let trimmed = extension_settings3[extensionName].log.substring(extension_settings3[extensionName].log.length - LOG_ROLLING_TRIM_TARGET);
+  _currentLog += logEntry;
+  if (_currentLog.length > MAX_LOG_STORE_CHARS) {
+    let trimmed = _currentLog.substring(_currentLog.length - LOG_ROLLING_TRIM_TARGET);
     const newlineIdx = trimmed.indexOf("\n");
     if (newlineIdx !== -1) {
       trimmed = trimmed.substring(newlineIdx + 1);
     }
-    extension_settings3[extensionName].log = "\uFF08...\u65E9\u671F\u65E5\u5FD7\u5DF2\u81EA\u52A8\u6EDA\u52A8\u622A\u65AD\uFF0C\u4FDD\u7559\u6700\u65B0\u8BE6\u7EC6\u8BCA\u65AD\u8BB0\u5F55...\uFF09\n" + trimmed;
+    _currentLog = "\uFF08...\u65E9\u671F\u65E5\u5FD7\u5DF2\u81EA\u52A8\u6EDA\u52A8\u622A\u65AD\uFF0C\u4FDD\u7559\u6700\u65B0\u8BE6\u7EC6\u8BCA\u65AD\u8BB0\u5F55...\uFF09\n" + trimmed;
   }
   const state3 = ensureLogStateContainer();
   if (state3.activeSessionId) {
     updateSessionMeta(state3.activeSessionId, (session) => {
       session.updatedAt = getNow();
-      session.entryCount = extension_settings3[extensionName].log.split("\n").filter(Boolean).length;
+      session.entryCount = _currentLog.split("\n").filter(Boolean).length;
     });
   }
   scheduleLogDomUpdate();
@@ -9867,7 +10056,7 @@ function clearLog() {
   // Keep a pending NovelAI request and its outcome in the same log session
   // during background regex checks and batch dispatch. Manual clearAllLogs is separate.
   if (activeAbortControllers?.size) return;
-  const oldLog = extension_settings3[extensionName].log || "";
+  const oldLog = _currentLog || "";
   const hasContent = oldLog.trim() !== "";
   const state3 = _logInitialized ? ensureLogStateContainer() : null;
   const oldSessionId = state3?.activeSessionId || null;
@@ -9876,7 +10065,7 @@ function clearLog() {
     state3.activeSessionId = nextMeta.id;
     state3.sessions.push(nextMeta);
   }
-  extension_settings3[extensionName].log = "";
+  _currentLog = "";
   if (_logDomUpdateTimer !== null) {
     clearTimeout(_logDomUpdateTimer);
     _logDomUpdateTimer = null;
@@ -9911,7 +10100,7 @@ function clearAllLogs() {
     state3.activeSessionId = nextMeta.id;
     state3.sessions = [nextMeta];
   }
-  extension_settings3[extensionName].log = "";
+  _currentLog = "";
   if (_logDomUpdateTimer !== null) {
     clearTimeout(_logDomUpdateTimer);
     _logDomUpdateTimer = null;
@@ -9935,7 +10124,7 @@ function clearAllLogs() {
   });
 }
 function getLog() {
-  return extension_settings3[extensionName].log || "";
+  return _currentLog || "";
 }
 async function prepareImageForUpload(input, options = {}) {
   const {
@@ -10343,7 +10532,7 @@ function normalizePromptTag(tag) {
   const substituted = safeSubstituteParams(tag);
   return substituted.trim().replaceAll("\r", "").replaceAll("\n", "").replaceAll("\u300A", "<").replaceAll("\u300B", ">").replace(/，/g, ",").replace(/；/g, ";").replace(/：/g, ":");
 }
-var REFERENCE_PIXEL_COUNT, SIGMA_MAGIC_NUMBER, SIGMA_MAGIC_NUMBER_V4_5, LOG_RETENTION_MS, MAX_PERSISTED_LOG_SESSIONS, MAX_LOG_STORE_CHARS, LOG_ROLLING_TRIM_TARGET, logPersistenceStatePromise, logWriteQueue, _logInitialized, _pendingLogBuffer, _persistDebounceTimer, LOG_PERSIST_DEBOUNCE_MS, LOG_PERSIST_MAX_WAIT_MS, _persistFirstRequestTime, _expiredLogCleanupRunning, _expiredLogCleanupBudgetRemaining, SerialLockManager, serialLock, ComfyUIConcurrencyManager, comfyuiConcurrencyLock, _logDomUpdateTimer, _logDomLastUpdate, MAX_MACRO_CACHE_ENTRIES, macroSubstitutionCache;
+var REFERENCE_PIXEL_COUNT, SIGMA_MAGIC_NUMBER, SIGMA_MAGIC_NUMBER_V4_5, LOG_RETENTION_MS, MAX_PERSISTED_LOG_SESSIONS, MAX_LOG_STORE_CHARS, LOG_ROLLING_TRIM_TARGET, logPersistenceStatePromise, logWriteQueue, _logInitialized, _pendingLogBuffer, _persistDebounceTimer, LOG_PERSIST_DEBOUNCE_MS, LOG_PERSIST_MAX_WAIT_MS, _persistFirstRequestTime, _currentLog, _logState, _expiredLogCleanupRunning, _expiredLogCleanupBudgetRemaining, SerialLockManager, serialLock, ComfyUIConcurrencyManager, comfyuiConcurrencyLock, _logDomUpdateTimer, _logDomLastUpdate, MAX_MACRO_CACHE_ENTRIES, macroSubstitutionCache;
 var init_utils = __esm({
   "utils/utils.js"() {
     init_config();
@@ -10365,6 +10554,8 @@ var init_utils = __esm({
     LOG_PERSIST_DEBOUNCE_MS = 5e3;
     LOG_PERSIST_MAX_WAIT_MS = 15e3;
     _persistFirstRequestTime = 0;
+    _currentLog = "";
+    _logState = null;
     _expiredLogCleanupRunning = false;
     _expiredLogCleanupBudgetRemaining = 2e3;
     SerialLockManager = class {
@@ -18172,7 +18363,7 @@ function ensureProfiles() {
     settings3.current_word_replacement_profile = "\u9ED8\u8BA4";
   }
 }
-function loadWRProfiles() {
+function loadWRProfiles(isInit = false) {
   ensureProfiles();
   const settings3 = extension_settings11[extensionName];
   const profiles = settings3.word_replacement_profiles;
@@ -18183,11 +18374,14 @@ function loadWRProfiles() {
     wrProfileSelect.append(option);
   });
   if (wrProfileSelect.val()) {
-    wrProfileSelect.trigger("change");
+    if (isInit) {
+      applyWRProfileToUI(wrProfileSelect.val(), { skipSave: true });
+    } else {
+      wrProfileSelect.trigger("change");
+    }
   }
 }
-function onWRProfileSelectChange() {
-  const profileName = $(this).val();
+function applyWRProfileToUI(profileName, { skipSave = false } = {}) {
   if (!profileName) return;
   const settings3 = extension_settings11[extensionName];
   const profiles = settings3.word_replacement_profiles;
@@ -18195,9 +18389,17 @@ function onWRProfileSelectChange() {
   if (profile) {
     wrTextEditor.val(profile.textReplacement || "");
     wrAiEditor.val(profile.aiReplacement || "");
-    settings3.current_word_replacement_profile = profileName;
-    saveSettingsDebounced8();
+    const changed = settings3.current_word_replacement_profile !== profileName;
+    if (changed) {
+      settings3.current_word_replacement_profile = profileName;
+    }
+    if (!skipSave && changed) {
+      saveSettingsDebounced8();
+    }
   }
+}
+function onWRProfileSelectChange() {
+  applyWRProfileToUI($(this).val());
 }
 function onWRSaveProfile() {
   const profileName = wrProfileSelect.val();
@@ -18347,7 +18549,7 @@ function initWordReplacementSettings() {
   $("#ch-import-word-replace-profile-button").on("click", onWRImportProfile);
   $("#ch-export-word-replace-profile-button").on("click", onWRExportProfile);
   $("#ch-delete-word-replace-profile-button").on("click", onWRDeleteProfile);
-  loadWRProfiles();
+  loadWRProfiles(true);
 }
 var wrProfileSelect, wrTextEditor, wrAiEditor;
 var init_wordReplacement = __esm({
@@ -18938,7 +19140,71 @@ function parseImagesFromPrompt(text) {
   }
   return images;
 }
-async function insertImagesIntoElement(rootElement, images) {
+function getMessageGenFinishedKey(msg) {
+  const val = msg?.gen_finished;
+  if (val instanceof Date) return String(val.getTime());
+  return val ? String(val) : "";
+}
+function validateAutoWriteBackTarget(mesId, currentContext, options = {}) {
+  if (!options || options.isAuto !== true) {
+    return { ok: true };
+  }
+  if (options.expectedChatId !== void 0 && currentContext?.chatId !== options.expectedChatId) {
+    return {
+      ok: false,
+      reason: "chat_changed",
+      expectedChatId: options.expectedChatId,
+      currentChatId: currentContext?.chatId
+    };
+  }
+  const hasExpectedId = Number.isInteger(options.expectedMessageId);
+  const targetId = hasExpectedId ? options.expectedMessageId : mesId;
+  if (!Number.isInteger(targetId) || targetId < 0) {
+    return { ok: false, reason: "invalid_message_id", targetId };
+  }
+  if (hasExpectedId && Number.isInteger(mesId) && mesId !== options.expectedMessageId) {
+    return {
+      ok: false,
+      reason: "message_id_mismatch",
+      mesId,
+      expectedMessageId: options.expectedMessageId
+    };
+  }
+  const targetMsg = currentContext?.chat?.[targetId];
+  if (!targetMsg) {
+    return { ok: false, reason: "message_missing", targetId };
+  }
+  if (targetMsg.is_user === true || targetMsg.is_system === true) {
+    return {
+      ok: false,
+      reason: "non_assistant_message",
+      targetId,
+      is_user: !!targetMsg.is_user,
+      is_system: !!targetMsg.is_system
+    };
+  }
+  if (options.expectedSwipeId !== void 0 && (targetMsg.swipe_id ?? 0) !== options.expectedSwipeId) {
+    return {
+      ok: false,
+      reason: "swipe_changed",
+      targetId,
+      expectedSwipeId: options.expectedSwipeId,
+      currentSwipeId: targetMsg.swipe_id ?? 0
+    };
+  }
+  if (options.expectedGenFinished) {
+    const currentGenFinished = getMessageGenFinishedKey(targetMsg);
+    if (currentGenFinished && currentGenFinished !== options.expectedGenFinished) {
+      return {
+        ok: false,
+        reason: "message_replaced",
+        targetId
+      };
+    }
+  }
+  return { ok: true, targetId };
+}
+async function insertImagesIntoElement(rootElement, images, options = {}) {
   const timer = debugTimer("imageInserter.insertImagesIntoElement", "\u5C06\u56FE\u7247\u6807\u7B7E\u63D2\u5165\u5230 DOM");
   if (!rootElement || !images || images.length === 0) {
     debugBranch("insertImagesIntoElement", "\u8F93\u5165\u65E0\u6548 - \u8DF3\u8FC7", true, {
@@ -18993,9 +19259,9 @@ async function insertImagesIntoElement(rootElement, images) {
           mesId,
           mes\u957F\u5EA6: chat[mesId].mes.length
         });
-        await saveImageGroup(images, "", rootElement);
-        timer.end("insertOriginalText \u5FEB\u901F\u8DEF\u5F84\u5B8C\u6210");
-        return;
+        const saved2 = await saveImageGroup(images, "", rootElement, options);
+        timer.end(saved2 === false ? "insertOriginalText \u81EA\u52A8\u56DE\u586B\u5DF2\u4E2D\u6B62" : "insertOriginalText \u5FEB\u901F\u8DEF\u5F84\u5B8C\u6210");
+        return saved2;
       } else {
         console.log("[insertImagesIntoElement] insertOriginalText \u6761\u4EF6\u4E0D\u6EE1\u8DB3\uFF0C\u9000\u56DE DOM \u903B\u8F91");
       }
@@ -19207,8 +19473,9 @@ async function insertImagesIntoElement(rootElement, images) {
       \u5339\u914D\u6570\u91CF: matches.length
     });
     console.log("[insertImagesIntoElement] Non-insertOriginalText mode - saving data only, skipping DOM insertion");
-    await saveImageGroup(positionedImages, logicalText, rootElement);
-    timer.end(`\u4FDD\u5B58 ${positionedImages.length} \u4E2A\u56FE\u7247\u6570\u636E\uFF08\u8DF3\u8FC7 DOM \u63D2\u5165\uFF09`);
+    const saved2 = await saveImageGroup(positionedImages, logicalText, rootElement, options);
+    timer.end(saved2 === false ? "\u81EA\u52A8\u56DE\u586B\u5DF2\u4E2D\u6B62" : `\u4FDD\u5B58 ${positionedImages.length} \u4E2A\u56FE\u7247\u6570\u636E\uFF08\u8DF3\u8FC7 DOM \u63D2\u5165\uFF09`);
+    if (saved2 === false) return false;
     console.log("[insertImagesIntoElement] Saved image group with", positionedImages.length, "images (DOM insertion skipped)");
     return;
   }
@@ -19292,8 +19559,9 @@ async function insertImagesIntoElement(rootElement, images) {
     \u8DF3\u8FC7: skippedCount,
     \u603B\u8BA1: matches.length
   });
-  await saveImageGroup(positionedImages, logicalText, rootElement);
-  timer.end(`\u63D2\u5165 ${insertedCount} \u4E2A\u6807\u7B7E`);
+  const saved = await saveImageGroup(positionedImages, logicalText, rootElement, options);
+  timer.end(saved === false ? "\u81EA\u52A8\u56DE\u586B\u5DF2\u4E2D\u6B62" : `\u63D2\u5165 ${insertedCount} \u4E2A\u6807\u7B7E`);
+  if (saved === false) return false;
   console.log("[insertImagesIntoElement] Saved image group with", positionedImages.length, "images");
 }
 function generateElKey2(text) {
@@ -19380,7 +19648,7 @@ async function renderMessage(messageId) {
     messageId
   );
 }
-async function saveImageGroup(images, logicalText, el) {
+async function saveImageGroup(images, logicalText, el, options = {}) {
   const timer = debugTimer("imageInserter.saveImageGroup", "\u4FDD\u5B58\u56FE\u7247\u7EC4\u4F4D\u7F6E\u4FE1\u606F");
   if (!images || images.length === 0) {
     debugBranch("saveImageGroup", "\u65E0\u56FE\u7247 - \u8DF3\u8FC7\u4FDD\u5B58", true);
@@ -19594,8 +19862,15 @@ async function saveImageGroup(images, logicalText, el) {
               return htmlComments[index] || match;
             });
           }
-          chat[mesId].mes = mes;
           const context = getContext();
+          const autoCheck = validateAutoWriteBackTarget(mesId, context, options);
+          if (!autoCheck.ok) {
+            console.warn("[imageInserter] Auto LLM write-back aborted (insertOriginalText):", autoCheck.reason, autoCheck);
+            debugBranch("saveImageGroup", "\u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u5931\u8D25 - \u8DF3\u8FC7\u5199\u5165", true, autoCheck);
+            timer.end("\u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u5931\u8D25");
+            return false;
+          }
+          chat[mesId].mes = mes;
           if (context.chat[mesId]?.extra?.images) {
             const swipeKey = context.chat[mesId].swipe_id ?? 0;
             if (context.chat[mesId].extra.images[swipeKey]) {
@@ -19641,6 +19916,11 @@ async function saveImageGroup(images, logicalText, el) {
     const grandParent = el.parentElement?.parentElement;
     const idStr = grandParent?.getAttribute("mesid");
     if (!idStr) {
+      if (options?.isAuto === true) {
+        console.warn("[imageInserter] Auto LLM write-back aborted: mesid not found");
+        timer.end("\u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u5931\u8D25 (mesid\u672A\u627E\u5230)");
+        return false;
+      }
       debugBranch("saveImageGroup", "mesid \u672A\u627E\u5230 - \u9000\u56DE metadata", true);
       console.warn("[imageInserter] mes_text element but mesid not found, falling back to chatMetadata");
       await saveToMetadata(images, logicalText);
@@ -19649,6 +19929,13 @@ async function saveImageGroup(images, logicalText, el) {
     }
     const id = parseInt(idStr, 10);
     const context = getContext();
+    const autoCheck = validateAutoWriteBackTarget(id, context, options);
+    if (!autoCheck.ok) {
+      console.warn("[imageInserter] Auto LLM write-back aborted (extra.images):", autoCheck.reason, autoCheck);
+      debugBranch("saveImageGroup", "\u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u5931\u8D25 - \u8DF3\u8FC7\u5199\u5165", true, autoCheck);
+      timer.end("\u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u5931\u8D25");
+      return false;
+    }
     if (!context.chat || !context.chat[id]) {
       debugBranch("saveImageGroup", "chat \u6D88\u606F\u4E0D\u5B58\u5728 - \u9000\u56DE metadata", true, {
         id
@@ -19694,6 +19981,11 @@ async function saveImageGroup(images, logicalText, el) {
       await renderMessage(id);
     }
   } else {
+    if (options?.isAuto === true) {
+      console.warn("[imageInserter] Auto LLM write-back aborted: target is not .mes_text");
+      timer.end("\u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u5931\u8D25 (\u975E mes_text)");
+      return false;
+    }
     debugBranch("saveImageGroup", "\u4FDD\u5B58\u5230 chatMetadata (\u975E mes_text)", true);
     await saveToMetadata(images, logicalText);
     timer.end("\u4FDD\u5B58\u5230 metadata");
@@ -25652,7 +25944,7 @@ function bindEntryEvents() {
     showEntryEditModal($(this));
   });
 }
-function loadLLMProfiles() {
+function loadLLMProfiles(isInit = false) {
   const profiles = extension_settings19[extensionName].llm_profiles || {};
   const currentProfileName = extension_settings19[extensionName].current_llm_profile;
   profileSelect.empty();
@@ -25661,10 +25953,14 @@ function loadLLMProfiles() {
     profileSelect.append(option);
   });
   if (profileSelect.val()) {
-    profileSelect.trigger("change");
+    if (isInit) {
+      applySelectedProfileToUI(profileSelect.val(), { skipSave: true });
+    } else {
+      profileSelect.trigger("change");
+    }
   }
 }
-function loadTestContextProfiles() {
+function loadTestContextProfiles(isInit = false) {
   const profiles = extension_settings19[extensionName].test_context_profiles || {};
   const currentProfileName = extension_settings19[extensionName].current_test_context_profile;
   testContextSelect.empty();
@@ -25673,7 +25969,11 @@ function loadTestContextProfiles() {
     testContextSelect.append(option);
   });
   if (testContextSelect.val()) {
-    testContextSelect.trigger("change");
+    if (isInit) {
+      applySelectedTestContextToUI(testContextSelect.val(), { skipSave: true });
+    } else {
+      testContextSelect.trigger("change");
+    }
   }
 }
 function setChannelTypeUI(channel) {
@@ -25704,7 +26004,9 @@ function updateVertexCredentialsUI() {
   }
 }
 function onProfileSelectChange() {
-  const profileName = $(this).val();
+  applySelectedProfileToUI($(this).val());
+}
+function applySelectedProfileToUI(profileName, { skipSave = false } = {}) {
   if (!profileName) return;
   const profiles = extension_settings19[extensionName].llm_profiles;
   const profile = profiles[profileName];
@@ -25788,8 +26090,13 @@ function onProfileSelectChange() {
     if (customBodyParamsTextarea && customBodyParamsTextarea.length > 0) {
       customBodyParamsTextarea.val(profile.custom_body_params || "");
     }
-    extension_settings19[extensionName].current_llm_profile = profileName;
-    saveSettingsDebounced11();
+    const profileChanged = extension_settings19[extensionName].current_llm_profile !== profileName;
+    if (profileChanged) {
+      extension_settings19[extensionName].current_llm_profile = profileName;
+    }
+    if (!skipSave && profileChanged) {
+      saveSettingsDebounced11();
+    }
   }
 }
 function updateModelParamControlsState() {
@@ -25822,7 +26129,9 @@ function updateModelParamControlsState() {
   }
 }
 function onTestContextSelectChange() {
-  const contextName = $(this).val();
+  applySelectedTestContextToUI($(this).val());
+}
+function applySelectedTestContextToUI(contextName, { skipSave = false } = {}) {
   if (!contextName) return;
   const contexts = extension_settings19[extensionName].test_context_profiles;
   let context = contexts[contextName];
@@ -25834,8 +26143,13 @@ function onTestContextSelectChange() {
       context = migratedContext;
     }
     renderPresetEntries(context.entries || []);
-    extension_settings19[extensionName].current_test_context_profile = contextName;
-    saveSettingsDebounced11();
+    const contextChanged = extension_settings19[extensionName].current_test_context_profile !== contextName;
+    if (contextChanged) {
+      extension_settings19[extensionName].current_test_context_profile = contextName;
+    }
+    if (!skipSave && contextChanged) {
+      saveSettingsDebounced11();
+    }
   }
 }
 function updateToolCallUIVisibility() {
@@ -28086,8 +28400,8 @@ function initLLMCompletionSoundSettings() {
 }
 
 function loadInitialData() {
-  loadLLMProfiles();
-  loadTestContextProfiles();
+  loadLLMProfiles(true);
+  loadTestContextProfiles(true);
   loadRequestTypeProfiles(true);
   loadGlobalToolAndTailSettingsToUI();
   const rawHistoryDepth = extension_settings19[extensionName].llm_history_depth ?? 0;
@@ -30894,7 +31208,8 @@ function loadOutfitPresetList() {
   }
   select.value = settings3.outfitPresetId;
 }
-function loadOutfitPreset() {
+function loadOutfitPreset(options) {
+  const skipSave = options?.skipSave === true;
   const settings3 = extension_settings24[extensionName];
   const select = document.getElementById("outfit_preset_id");
   if (!select) return;
@@ -30924,9 +31239,14 @@ function loadOutfitPreset() {
       return;
     }
   }
-  settings3.outfitPresetId = newPresetId;
+  const changed = currentPresetId !== newPresetId;
+  if (changed) {
+    settings3.outfitPresetId = newPresetId;
+  }
   loadOutfitPresetData(newPresetId);
-  saveSettingsDebounced16();
+  if (!skipSave && changed) {
+    saveSettingsDebounced16();
+  }
 }
 function loadOutfitPresetData(presetId) {
   const settings3 = extension_settings24[extensionName];
@@ -34428,7 +34748,8 @@ function loadCharacterPresetList() {
   }
   select.value = settings3.characterPresetId;
 }
-function loadCharacterPreset() {
+function loadCharacterPreset(options) {
+  const skipSave = options?.skipSave === true;
   const settings3 = extension_settings29[extensionName];
   const select = document.getElementById("character_preset_id");
   if (!select) return;
@@ -34457,9 +34778,14 @@ function loadCharacterPreset() {
       return;
     }
   }
-  settings3.characterPresetId = newPresetId;
+  const changed = currentPresetId !== newPresetId;
+  if (changed) {
+    settings3.characterPresetId = newPresetId;
+  }
   loadCharacterPresetData(newPresetId);
-  saveSettingsDebounced21();
+  if (!skipSave && changed) {
+    saveSettingsDebounced21();
+  }
 }
 function updateCharacterButtonColorUI(color = "") {
   const normalized = normalizeButtonColor(color);
@@ -37029,12 +37355,16 @@ function loadCharacterEnablePresetList() {
   }
   select.value = settings3.characterEnablePresetId;
 }
-function loadCharacterEnablePreset() {
+function loadCharacterEnablePreset(options) {
+  const skipSave = options?.skipSave === true;
   const settings3 = extension_settings31[extensionName];
   const select = document.getElementById("character_enable_preset_id");
   if (!select) return;
   const presetId = select.value;
-  settings3.characterEnablePresetId = presetId;
+  const changed = settings3.characterEnablePresetId !== presetId;
+  if (changed) {
+    settings3.characterEnablePresetId = presetId;
+  }
   const preset = settings3.characterEnablePresets[presetId];
   if (preset) normalizeCharacterEnablePreset(preset);
   const textarea = document.getElementById("character_enable_list");
@@ -37049,7 +37379,9 @@ function loadCharacterEnablePreset() {
   if (bindChatInput && preset) {
     bindChatInput.value = preset.bindChatId || "";
   }
-  saveSettingsDebounced22();
+  if (!skipSave && changed) {
+    saveSettingsDebounced22();
+  }
   refreshAllCharacterButtonHighlights(settings3);
 }
 function updateCharacterEnablePreset() {
@@ -37898,18 +38230,24 @@ function loadOutfitEnablePresetList() {
   }
   select.value = settings3.outfitEnablePresetId;
 }
-function loadOutfitEnablePreset() {
+function loadOutfitEnablePreset(options) {
+  const skipSave = options?.skipSave === true;
   const settings3 = extension_settings32[extensionName];
   const select = document.getElementById("outfit_enable_preset_id");
   if (!select) return;
   const presetId = select.value;
-  settings3.outfitEnablePresetId = presetId;
+  const changed = settings3.outfitEnablePresetId !== presetId;
+  if (changed) {
+    settings3.outfitEnablePresetId = presetId;
+  }
   const preset = settings3.outfitEnablePresets[presetId];
   const textarea = document.getElementById("outfit_enable_list");
   if (textarea && preset) {
     textarea.value = (preset.outfits || []).join("\n");
   }
-  saveSettingsDebounced23();
+  if (!skipSave && changed) {
+    saveSettingsDebounced23();
+  }
 }
 function updateOutfitEnablePreset() {
   const settings3 = extension_settings32[extensionName];
@@ -38291,18 +38629,24 @@ function loadCharacterCommonPresetList() {
   }
   select.value = settings3.characterCommonPresetId;
 }
-function loadCharacterCommonPreset() {
+function loadCharacterCommonPreset(options) {
+  const skipSave = options?.skipSave === true;
   const settings3 = extension_settings33[extensionName];
   const select = document.getElementById("character_common_preset_id");
   if (!select) return;
   const presetId = select.value;
-  settings3.characterCommonPresetId = presetId;
+  const changed = settings3.characterCommonPresetId !== presetId;
+  if (changed) {
+    settings3.characterCommonPresetId = presetId;
+  }
   const preset = settings3.characterCommonPresets[presetId];
   const textarea = document.getElementById("character_common_list");
   if (textarea && preset) {
     textarea.value = (preset.characters || []).join("\n");
   }
-  saveSettingsDebounced24();
+  if (!skipSave && changed) {
+    saveSettingsDebounced24();
+  }
   refreshAllCharacterButtonHighlights(settings3);
 }
 function updateCharacterCommonPreset() {
@@ -38753,12 +39097,16 @@ function loadBananaCharacterPresetList() {
   }
   select.value = settings3.bananaCharacterPresetId;
 }
-async function loadBananaCharacterPreset() {
+async function loadBananaCharacterPreset(options) {
+  const skipSave = options?.skipSave === true;
   const settings3 = extension_settings34[extensionName];
   const select = document.getElementById("banana_char_preset_id");
   if (!select) return;
   const presetId = select.value;
-  settings3.bananaCharacterPresetId = presetId;
+  const changed = settings3.bananaCharacterPresetId !== presetId;
+  if (changed) {
+    settings3.bananaCharacterPresetId = presetId;
+  }
   const preset = settings3.bananaCharacterPresets[presetId];
   if (!preset) return;
   let migrated = false;
@@ -38793,7 +39141,9 @@ async function loadBananaCharacterPreset() {
   }
   updateBananaImageUI("user", userImage);
   updateBananaImageUI("model", modelImage);
-  saveSettingsDebounced25();
+  if (!skipSave && changed) {
+    saveSettingsDebounced25();
+  }
 }
 function updateBananaCharacterPreset() {
   const settings3 = extension_settings34[extensionName];
@@ -39369,20 +39719,20 @@ function refreshCharacterSettings(container) {
   console.log("[Character] Refreshing character settings...");
   ensureCharacterSettings();
   loadCharacterPresetList();
-  loadCharacterPreset();
+  loadCharacterPreset({ skipSave: true });
   loadOutfitPresetList();
-  loadOutfitPreset();
+  loadOutfitPreset({ skipSave: true });
   loadCharacterEnablePresetList();
-  loadCharacterEnablePreset();
+  loadCharacterEnablePreset({ skipSave: true });
   loadCharacterSelector();
   loadOutfitEnablePresetList();
-  loadOutfitEnablePreset();
+  loadOutfitEnablePreset({ skipSave: true });
   loadOutfitEnableSelector();
   loadCharacterCommonPresetList();
-  loadCharacterCommonPreset();
+  loadCharacterCommonPreset({ skipSave: true });
   loadCharacterCommonSelector();
   loadBananaCharacterPresetList();
-  loadBananaCharacterPreset();
+  loadBananaCharacterPreset({ skipSave: true });
   updateInjectionTemplateUI(container);
   refreshAllSelectSearch();
   resetSubNavigation(container);
@@ -42663,6 +43013,7 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
   }
   toastr.info(`\u6B63\u5728\u5904\u7406${title}\u8BF7\u6C42...`);
   let context = getContext12();
+  const initialChatId = context?.chatId;
   const historyDepth = (extension_settings41[extensionName]?.llm_history_depth ?? 2) + 1;
   const keepImageTagInHistory = extension_settings41[extensionName]?.historyKeepImageTag === true;
   debugLog(requestType, "\u83B7\u53D6\u4E0A\u4E0B\u6587", {
@@ -43063,10 +43414,52 @@ async function processImageLikeRequest(el, gestureId, requestType, title, llmFun
     void playLLMCompletionSound();
   }
   if (images.length > 0 && el) {
+    let autoWriteOptions = {};
+    if (isAutoTrigger) {
+      const currentContext = getContext12();
+      const mesBlock = el?.closest?.(".mes") || el?.parentElement?.closest?.(".mes");
+      const domMesId = mesBlock ? parseInt(mesBlock.getAttribute("mesid"), 10) : NaN;
+      const expectedMessageId = Number.isInteger(options?.expectedMessageId) ? options.expectedMessageId : domMesId;
+      autoWriteOptions = {
+        isAuto: true,
+        expectedChatId: initialChatId,
+        expectedMessageId,
+        expectedSwipeId: options?.expectedSwipeId,
+        expectedGenFinished: options?.expectedGenFinished
+      };
+      const writeCheck = validateAutoWriteBackTarget(Number.isNaN(domMesId) ? expectedMessageId : domMesId, currentContext, autoWriteOptions);
+      if (!writeCheck.ok) {
+        console.warn("[promptReq] \u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u672A\u901A\u8FC7\uFF0C\u8DF3\u8FC7\u5199\u5165:", writeCheck.reason, writeCheck);
+        debugBranch(requestType, "\u81EA\u52A8LLM\u56DE\u586B\u4E8C\u6B21\u6821\u9A8C\u5931\u8D25 - \u8DF3\u8FC7\u5199\u5165", true, writeCheck);
+        mainTimer.end("\u81EA\u52A8LLM\u56DE\u586B\u6821\u9A8C\u5931\u8D25");
+        return;
+      }
+      let targetMesEl = el?.isConnected ? el.closest?.(".mes") || el.parentElement?.closest?.(".mes") : null;
+      if (!targetMesEl && Number.isInteger(expectedMessageId)) {
+        const reboundMesEl = document.querySelector(`div.mes[mesid="${expectedMessageId}"]`);
+        const reboundMesText = reboundMesEl && reboundMesEl.getAttribute("is_user") !== "true" && reboundMesEl.getAttribute("is_system") !== "true" ? reboundMesEl.querySelector(".mes_text") : null;
+        if (!reboundMesText) {
+          console.warn("[promptReq] \u81EA\u52A8LLM\u56DE\u586B\u65F6\u672A\u627E\u5230\u6709\u6548\u7684\u975E\u7528\u6237\u6D88\u606F DOM:", expectedMessageId);
+          mainTimer.end("\u81EA\u52A8LLM\u56DE\u586B\u76EE\u6807DOM\u5931\u6548");
+          return;
+        }
+        el = reboundMesText;
+        targetMesEl = reboundMesEl;
+      }
+      if (targetMesEl && (targetMesEl.getAttribute("is_user") === "true" || targetMesEl.getAttribute("is_system") === "true")) {
+        console.warn("[promptReq] \u81EA\u52A8LLM\u56DE\u586B\u76EE\u6807 DOM \u4E3A\u975E AI \u697C\u5C42\uFF0C\u8DF3\u8FC7\u5199\u5165:", expectedMessageId);
+        mainTimer.end("\u81EA\u52A8LLM\u56DE\u586B\u76EE\u6807DOM\u89D2\u8272\u4E0D\u5339\u914D");
+        return;
+      }
+    }
     debugLog(requestType, "\u63D2\u5165\u56FE\u7247\u6807\u7B7E\u5230 DOM");
     const insertTimer = debugTimer("insertImagesIntoElement", "\u63D2\u5165\u56FE\u7247\u6807\u7B7E");
-    await insertImagesIntoElement(el, images);
+    const insertResult = await insertImagesIntoElement(el, images, autoWriteOptions);
     insertTimer.end("\u63D2\u5165\u5B8C\u6210");
+    if (insertResult === false) {
+      mainTimer.end("\u81EA\u52A8LLM\u56DE\u586B\u5DF2\u4E2D\u6B62");
+      return;
+    }
     const autoClickEnabled = String(extension_settings41[extensionName]?.zidongdianji) === "true";
     if (autoClickEnabled && batchEpoch === autoClickEpoch) {
       const { taskQueue: taskQueue2, TaskType: TaskType2, TaskStatus: TaskStatus2 } = await Promise.resolve().then(() => (init_taskQueue(), taskQueue_exports));
@@ -55802,8 +56195,9 @@ function createAndShowImage(container, imageUrl, alt, button, change, isVideo = 
       }
     };
     div._mountChatImage = () => {
-      if (media.src !== imageUrl) {
-        media.src = imageUrl;
+      const targetSrc = media.dataset.fullSrc || imageUrl;
+      if (targetSrc && media.getAttribute("src") !== targetSrc) {
+        media.src = targetSrc;
       }
     };
   }
@@ -56836,6 +57230,10 @@ var init_generation = __esm({
           } else {
             startGenerationProcess();
           }
+        }).catch((err) => {
+          console.warn("[st-chatu8] getItemImg \u5F02\u5E38\uFF0C\u76F4\u63A5\u8FDB\u5165\u751F\u56FE\u6D41\u7A0B:", err);
+          addLog(`\u8BFB\u53D6\u56FE\u7247\u7F13\u5B58\u5F02\u5E38\uFF0C\u76F4\u63A5\u8FDB\u5165\u751F\u56FE: ${err?.message || err}`);
+          startGenerationProcess();
         });
       }
     };
@@ -57289,44 +57687,81 @@ function isButtonEligibleForAutoClick(button) {
   }
   return true;
 }
-async function tryMountImageFromDB(button, span, settings3, imageAlt = "Generated Image") {
-  if (!button || !span) return false;
+function tryMountImageFromDB(button, span, settings3, imageAlt = "Generated Image", allowAttachGenerating = true) {
+  if (!button || !span) return Promise.resolve(false);
   if (span.querySelector("img, video, .st-chatu8-video-fallback")) {
-    return true;
+    return Promise.resolve(true);
+  }
+  const existingMountPromise = pendingSpanMounts.get(span);
+  if (existingMountPromise) {
+    return existingMountPromise;
   }
   const link = button.dataset.link;
-  if (!link) return false;
-  if (isGenerating(link)) {
+  if (!link) return Promise.resolve(false);
+  if (allowAttachGenerating && isGenerating(link)) {
     triggerGeneration(button, true);
-    return false;
+    return Promise.resolve(false);
   }
-  try {
-    const [imageUrl, change, , isVideo, originalUrl, video, activeMode] = await getItemImg(link);
-    if (change) {
-      button.dataset.change = change;
-    }
-    syncButtonCharacterHighlight(button, settings3);
-    if (video) {
-      button.dataset.video = video;
-    }
-    const resolvedMode = activeMode || (video && !change ? "video" : link && /asset_manifest\s*:/i.test(link) ? "video" : "image");
-    button.dataset.activeMode = resolvedMode;
-    if (!button.hasAttribute("data-loading")) {
-      button.textContent = resolvedMode === "video" ? "\u751F\u6210\u89C6\u9891" : "\u751F\u6210\u56FE\u7247";
-    }
-    if (imageUrl) {
-      createAndShowImage(span, imageUrl, imageAlt, button, change, isVideo, originalUrl, video, resolvedMode);
-      if (settings3?.dbclike === "true") {
-        button.style.setProperty("display", "none", "important");
+  const mountPromise = (async () => {
+    try {
+      const [imageUrl, change, , isVideo, originalUrl, video, activeMode] = await getItemImg(link);
+      if (change) {
+        button.dataset.change = change;
       }
-      return true;
-    } else if (isGenerating(link)) {
-      triggerGeneration(button, true);
+      syncButtonCharacterHighlight(button, settings3);
+      if (video) {
+        button.dataset.video = video;
+      }
+      const resolvedMode = activeMode || (video && !change ? "video" : link && /asset_manifest\s*:/i.test(link) ? "video" : "image");
+      button.dataset.activeMode = resolvedMode;
+      if (!button.hasAttribute("data-loading")) {
+        button.textContent = resolvedMode === "video" ? "\u751F\u6210\u89C6\u9891" : "\u751F\u6210\u56FE\u7247";
+      }
+      if (imageUrl) {
+        if (!span.querySelector("img, video, .st-chatu8-video-fallback")) {
+          createAndShowImage(span, imageUrl, imageAlt, button, change, isVideo, originalUrl, video, resolvedMode);
+        }
+        if (settings3?.dbclike === "true") {
+          button.style.setProperty("display", "none", "important");
+        }
+        return true;
+      } else if (allowAttachGenerating && isGenerating(link)) {
+        triggerGeneration(button, true);
+      }
+    } catch (e) {
+      console.warn("[iframe] tryMountImageFromDB \u5C1D\u8BD5\u52A0\u8F7D\u56FE\u7247\u51FA\u9519:", link?.substring(0, 40), e);
+    } finally {
+      pendingSpanMounts.delete(span);
     }
-  } catch (e) {
-    console.warn("[iframe] tryMountImageFromDB \u5C1D\u8BD5\u52A0\u8F7D\u56FE\u7247\u51FA\u9519:", link?.substring(0, 40), e);
+    return false;
+  })();
+  pendingSpanMounts.set(span, mountPromise);
+  return mountPromise;
+}
+async function mountExistingImagesInElement(rootElement, imageAlt = "Generated Image", options = {}) {
+  if (!rootElement) return;
+  const { requireProcessed = true, allowAttachGenerating = false } = options;
+  if (requireProcessed && rootElement.dataset?.chatu8Processed !== "true") {
+    return;
   }
-  return false;
+  const buttons = rootElement.querySelectorAll("button.image-tag-button");
+  if (!buttons || buttons.length === 0) {
+    return;
+  }
+  const settings3 = extension_settings56[extensionName];
+  const mountPromises = [];
+  for (const btn of buttons) {
+    const requestId = btn.dataset?.requestId;
+    if (!requestId) continue;
+    const sibling = btn.nextElementSibling;
+    const span = sibling && sibling.matches?.(`span[data-request-id="${requestId}"]`) ? sibling : rootElement.querySelector(`span[data-request-id="${requestId}"]`);
+    if (span && !span.querySelector("img, video, .st-chatu8-video-fallback")) {
+      mountPromises.push(tryMountImageFromDB(btn, span, settings3, imageAlt, allowAttachGenerating));
+    }
+  }
+  if (mountPromises.length > 0) {
+    await Promise.all(mountPromises);
+  }
 }
 async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image", taskId = null) {
   const batchEpoch = autoClickEpoch;
@@ -57688,7 +58123,7 @@ async function findAndReplaceInElement(rootElement, imageAlt = "Generated Image"
     rootElement.dataset.chatu8ContentLength = String(rootElement.textContent?.length || 0);
   }
 }
-var handledAutoClickRequestIds, handledAutoClickPromptMd5s;
+var handledAutoClickRequestIds, handledAutoClickPromptMd5s, pendingSpanMounts;
 var init_placeholder = __esm({
   "utils/iframe/placeholder.js"() {
     init_config();
@@ -57703,15 +58138,79 @@ var init_placeholder = __esm({
     init_iframe();
     handledAutoClickRequestIds = /* @__PURE__ */ new Set();
     handledAutoClickPromptMd5s = /* @__PURE__ */ new Set();
+    pendingSpanMounts = /* @__PURE__ */ new WeakMap();
   }
 });
 
 // utils/iframe/chatProcessor.js
 var chatProcessor_exports = {};
 __export(chatProcessor_exports, {
+  mountCachedImagesInVisibleElements: () => mountCachedImagesInVisibleElements,
   processIframes: () => processIframes,
   processMesTextElements: () => processMesTextElements
 });
+
+
+function mountCachedImagesInVisibleElements() {
+  if (!isPluginEnabled()) {
+    return;
+  }
+  const elements = document.getElementsByClassName("mes_text");
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (element.dataset?.chatu8Processed !== "true") {
+      continue;
+    }
+    if (!isElementVisible(element, 0)) {
+      continue;
+    }
+    mountExistingImagesInElement(element, "Generated Image", {
+      requireProcessed: true,
+      allowAttachGenerating: false
+    });
+  }
+  const iframes = document.querySelectorAll("iframe");
+  iframes.forEach((iframe) => {
+    if (!isIframeVisible(iframe, 0)) {
+      return;
+    }
+    try {
+      const iframeDoc = iframe.contentDocument;
+      if (!iframeDoc?.body || iframeDoc.readyState !== "complete") {
+        return;
+      }
+      const iframeWindow = iframeDoc.defaultView;
+      const viewportHeight = iframeWindow?.innerHeight || 800;
+      const viewportWidth = iframeWindow?.innerWidth || 600;
+      const isVisibleInIframe = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+        const style = iframeWindow?.getComputedStyle(el);
+        if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+        return rect.bottom >= 0 && rect.top <= viewportHeight && rect.right >= 0 && rect.left <= viewportWidth;
+      };
+      const processedNodes = iframeDoc.body.querySelectorAll('[data-chatu8-processed="true"]');
+      if (processedNodes.length > 0) {
+        processedNodes.forEach((node) => {
+          if (!isVisibleInIframe(node)) {
+            return;
+          }
+          mountExistingImagesInElement(node, "Generated Image", {
+            requireProcessed: true,
+            allowAttachGenerating: false
+          });
+        });
+      } else {
+        mountExistingImagesInElement(iframeDoc.body, "Generated Image", {
+          requireProcessed: false,
+          allowAttachGenerating: false
+        });
+      }
+    } catch (e) {
+    }
+  });
+}
 
 
 function processMesTextElements() {
@@ -58031,31 +58530,62 @@ function showImagePreview(img, button, autoFullscreen = false) {
         background-color: #1a1a2e;
         overflow: hidden;
     `;
-  function syncPreviewSelectionToChat(newIndex) {
+  let chatMedia = img;
+  let syncToken = 0;
+  let lastSyncedIndex = null;
+  let syncQueue = Promise.resolve();
+  function syncPreviewSelectionToChat(newIndex, force = false) {
     if (!images || images.length === 0 || !(newIndex >= 0 && newIndex < images.length)) {
       return;
     }
-    updateImageIndex(currentTag, newIndex);
-    const selectedIsVideo = mediaInfos[newIndex]?.isVideo || false;
-    const originalIsVideo = img && img.tagName === "VIDEO";
-    getItemImg(currentTag, newIndex).then(([newSrc, change, , isVideo, origUrl]) => {
-      if (!newSrc || !img) return;
-      if (selectedIsVideo !== originalIsVideo) {
-        const collapseWrapper = img.closest(".st-chatu8-collapse-wrapper");
-        const imageContainer2 = img.closest(".st-chatu8-image-container");
-        const spanContainer = collapseWrapper ? collapseWrapper.parentElement : imageContainer2?.parentElement;
-        if (spanContainer) {
-          createAndShowImage(spanContainer, newSrc, "Generated Image", button, change, isVideo, origUrl || "");
-        }
-      } else {
-        if (img.tagName === "VIDEO" && newSrc.startsWith("data:")) {
-          applyVideoSrc(img, newSrc, origUrl || "");
+    if (!force && lastSyncedIndex === newIndex) {
+      return;
+    }
+    const myToken = ++syncToken;
+    lastSyncedIndex = newIndex;
+    syncQueue = syncQueue.catch(() => {
+    }).then(async () => {
+      if (myToken !== syncToken) return;
+      const selectedIsVideo = mediaInfos[newIndex]?.isVideo || false;
+      const currentChatMedia = chatMedia;
+      const originalIsVideo = currentChatMedia && currentChatMedia.tagName === "VIDEO";
+      try {
+        const [newSrc, change, , isVideo, origUrl] = await getItemImg(currentTag, newIndex);
+        if (myToken !== syncToken) return;
+        if (!newSrc || !currentChatMedia) return;
+        const actualIsVideo = typeof isVideo === "boolean" ? isVideo : selectedIsVideo;
+        if (actualIsVideo !== originalIsVideo) {
+          const collapseWrapper = currentChatMedia.closest(".st-chatu8-collapse-wrapper");
+          const imageContainerEl = currentChatMedia.closest(".st-chatu8-image-container");
+          const spanContainer = collapseWrapper ? collapseWrapper.parentElement : imageContainerEl?.parentElement;
+          if (spanContainer) {
+            const wasExpanded = collapseWrapper?.dataset?.collapsed === "false";
+            createAndShowImage(spanContainer, newSrc, "Generated Image", button, change, actualIsVideo, origUrl || "");
+            const nextWrapper = spanContainer.querySelector(".st-chatu8-collapse-wrapper");
+            if (wasExpanded && nextWrapper) {
+              const nextHeader = nextWrapper.querySelector(".st-chatu8-collapse-header");
+              if (nextHeader) nextHeader.click();
+            }
+            chatMedia = spanContainer.querySelector("img, video") || currentChatMedia;
+          }
         } else {
-          img.src = newSrc;
+          if (currentChatMedia.tagName === "VIDEO" && newSrc.startsWith("data:")) {
+            applyVideoSrc(currentChatMedia, newSrc, origUrl || "");
+          } else {
+            currentChatMedia.dataset.fullSrc = newSrc;
+            currentChatMedia.src = newSrc;
+          }
+        }
+      } catch (err) {
+        console.warn("[imagePreview] \u540C\u6B65\u56FE\u7247\u81F3\u804A\u5929\u754C\u9762\u51FA\u9519:", err);
+        if (myToken === syncToken) {
+          try {
+            await updateImageIndex(currentTag, newIndex);
+          } catch (idxErr) {
+            console.warn("[imagePreview] \u515C\u5E95\u66F4\u65B0\u56FE\u7247\u5E8F\u53F7\u51FA\u9519:", idxErr);
+          }
         }
       }
-    }).catch((err) => {
-      console.warn("[imagePreview] \u540C\u6B65\u56FE\u7247\u81F3\u804A\u5929\u754C\u9762\u51FA\u9519:", err);
     });
   }
   const closeButton = doc.createElement("div");
@@ -58761,8 +59291,8 @@ function showImagePreview(img, button, autoFullscreen = false) {
     const md5 = CryptoJS.MD5(tag).toString();
     const merged = await dbs.getMergedAndSortedImages(md5);
     if (merged.images.length === 0) {
-      const collapseWrapper = img.closest(".st-chatu8-collapse-wrapper");
-      const parentContainer = img.closest(".st-chatu8-image-container");
+      const collapseWrapper = chatMedia?.closest(".st-chatu8-collapse-wrapper");
+      const parentContainer = chatMedia?.closest(".st-chatu8-image-container");
       if (collapseWrapper) {
         collapseWrapper.remove();
       } else if (parentContainer) {
@@ -58792,6 +59322,7 @@ function showImagePreview(img, button, autoFullscreen = false) {
     if (newIndex >= images.length) {
       newIndex = Math.max(0, images.length - 1);
     }
+    lastSyncedIndex = null;
     updateLargeImage(newIndex);
     (async () => {
       const thumbnailPromises = merged.images.map(async (imageEntry, index) => {
@@ -58843,26 +59374,7 @@ function showImagePreview(img, button, autoFullscreen = false) {
       if (newIndex2 >= images.length) {
         newIndex2 = images.length - 1;
       }
-      updateLargeImage(newIndex2);
-      const [newImgSrc, change, , isVideoNew, origUrl] = await getItemImg(tag, newIndex2);
-      if (newImgSrc) {
-        const newIsVideo = isVideoNew || false;
-        const originalIsVideo = img.tagName === "VIDEO";
-        if (newIsVideo !== originalIsVideo) {
-          const collapseWrapper = img.closest(".st-chatu8-collapse-wrapper");
-          const imageContainer2 = img.closest(".st-chatu8-image-container");
-          const spanContainer = collapseWrapper ? collapseWrapper.parentElement : imageContainer2?.parentElement;
-          if (spanContainer) {
-            createAndShowImage(spanContainer, newImgSrc, "Generated Image", button, change, newIsVideo, origUrl || "");
-          }
-        } else {
-          if (img.tagName === "VIDEO" && newImgSrc.startsWith("data:")) {
-            applyVideoSrc(img, newImgSrc, origUrl || "");
-          } else {
-            img.src = newImgSrc;
-          }
-        }
-      }
+      syncPreviewSelectionToChat(newIndex2, true);
     }
   };
   function buildSlot(index, isCurrent = false) {
@@ -59260,6 +59772,7 @@ __export(iframe_exports, {
   activateAutoClickWindow: () => activateAutoClickWindow,
   deactivateAutoClickWindow: () => deactivateAutoClickWindow,
   initializeImageProcessing: () => initializeImageProcessing,
+  mountCachedImagesInVisibleElements: () => mountCachedImagesInVisibleElements,
   processAllImagePlaceholders: () => processAllImagePlaceholders,
   processImagePlaceholdersForElement: () => processImagePlaceholdersForElement
 });
@@ -59489,6 +60002,11 @@ var init_iframe = __esm({
     }, 200);
     eventSource29.on(event_types4.GENERATION_ENDED, async (data) => {
       activateAutoClickWindow();
+      processLatestMessagesNow();
+      setTimeout(processLatestMessagesNow, 80);
+    });
+    eventSource29.on(event_types4.GENERATION_STOPPED || "generation_stopped", async () => {
+      mountCachedImagesInVisibleElements();
       processLatestMessagesNow();
       setTimeout(processLatestMessagesNow, 80);
     });
@@ -60735,7 +61253,25 @@ function getWorldBookConfig() {
   if (migrateWorldEntryStateValues(settings3.worldBookConfig)) saveSettingsDebounced60();
   return settings3.worldBookConfig;
 }
-function recalculateEffectiveWorldBooks() {
+function areSelectionMapsEqual(a = {}, b = {}) {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+function areEntrySelectionMapsEqual(a = {}, b = {}) {
+  const aWorlds = Object.keys(a);
+  const bWorlds = Object.keys(b);
+  if (aWorlds.length !== bWorlds.length) return false;
+  for (const w of aWorlds) {
+    if (!areSelectionMapsEqual(a[w], b[w])) return false;
+  }
+  return true;
+}
+function recalculateEffectiveWorldBooks({ forceSave = false } = {}) {
   const config = getWorldBookConfig();
   const baseSelections = config.savedSelections || {};
   const effectiveSelections = {};
@@ -60749,7 +61285,6 @@ function recalculateEffectiveWorldBooks() {
       effectiveSelections[worldName] = true;
     }
   }
-  config.worldBookSelections = effectiveSelections;
   const baseEntries = config.savedEntrySelections || {};
   const effectiveEntries = {};
   for (const wName in baseEntries) {
@@ -60767,8 +61302,12 @@ function recalculateEffectiveWorldBooks() {
       }
     }
   }
+  const selectionsChanged = !areSelectionMapsEqual(config.worldBookSelections, effectiveSelections) || !areEntrySelectionMapsEqual(config.worldEntrySelections, effectiveEntries);
+  config.worldBookSelections = effectiveSelections;
   config.worldEntrySelections = effectiveEntries;
-  saveSettingsDebounced60();
+  if (forceSave || selectionsChanged) {
+    saveSettingsDebounced60();
+  }
 }
 function saveWorldBookConfig() {
   const config = getWorldBookConfig();
@@ -60782,7 +61321,7 @@ function saveWorldBookConfig() {
   }
   config.savedSelections = userSelections;
   config.savedEntrySelections = JSON.parse(JSON.stringify(worldEntrySelections));
-  recalculateEffectiveWorldBooks();
+  recalculateEffectiveWorldBooks({ forceSave: true });
 }
 function toggleWorldEntryState(worldName, entryUid, newState = null) {
   entryUid = worldEntrySelectionKeys.get(worldName)?.get(String(entryUid)) ?? entryUid;
@@ -61569,11 +62108,13 @@ function initSendData(settingsModal) {
     let conet = getContext17();
     const settings3 = extension_settings89[extensionName];
     if (conet && conet.chatId && conet.chat && conet.chat.length > 0) {
+      clearInterval(intervalId);
       if (!conet.chatMetadata) conet.chatMetadata = {};
       if (!conet.chatMetadata.variables) conet.chatMetadata.variables = {};
-      conet.chatMetadata.variables.zhihuiji = settings3.scriptEnabled;
-      await saveMetadata();
-      clearInterval(intervalId);
+      if (conet.chatMetadata.variables.zhihuiji !== settings3.scriptEnabled) {
+        conet.chatMetadata.variables.zhihuiji = settings3.scriptEnabled;
+        await saveMetadata();
+      }
     }
   }, 2e3);
   eventSource36.on(event_types5.CHAT_CHANGED, async () => {
@@ -61592,7 +62133,10 @@ function initSendData(settingsModal) {
     if (conet && conet.chatId && conet.chat && conet.chat.length > 0) {
       if (!conet.chatMetadata) conet.chatMetadata = {};
       if (!conet.chatMetadata.variables) conet.chatMetadata.variables = {};
-      conet.chatMetadata.variables.zhihuiji = settings3.scriptEnabled;
+      const zhihuijiChanged = conet.chatMetadata.variables.zhihuiji !== settings3.scriptEnabled;
+      if (zhihuijiChanged) {
+        conet.chatMetadata.variables.zhihuiji = settings3.scriptEnabled;
+      }
       console.log("1231", conet);
       if (conet.name2 && settings3.characterEnablePresets) {
         let matchedPresets = [];
@@ -61632,7 +62176,9 @@ function initSendData(settingsModal) {
           refreshAllCharacterButtonHighlights(settings3);
         }
       }
-      await saveMetadata();
+      if (zhihuijiChanged) {
+        await saveMetadata();
+      }
     }
   });
 }
@@ -95113,6 +95659,66 @@ var typeTexts = {
   [TaskType.BANANA]: "Banana \u751F\u56FE",
   [TaskType.SD]: "SD \u751F\u56FE"
 };
+var taskDurationTimer = null;
+function getTaskMetaText(task) {
+  const statusText = statusTexts[task.status] || task.status;
+  const typeText = typeTexts[task.type] || task.type;
+  let durationText = "";
+  if (task.completedAt && (task.startedAt || task.createdAt)) {
+    const start = task.startedAt || task.createdAt;
+    const duration = ((task.completedAt - start) / 1e3).toFixed(1);
+    durationText = ` \xB7 \u8017\u65F6 ${duration}s`;
+  } else if (task.status === TaskStatus.RUNNING && (task.startedAt || task.createdAt)) {
+    const start = task.startedAt || task.createdAt;
+    const duration = ((Date.now() - start) / 1e3).toFixed(0);
+    durationText = ` \xB7 \u8FD0\u884C\u4E2D ${duration}s`;
+  }
+  return `${typeText} \xB7 ${statusText}${durationText}`;
+}
+function stopTaskDurationTimer() {
+  if (taskDurationTimer !== null) {
+    clearInterval(taskDurationTimer);
+    taskDurationTimer = null;
+  }
+}
+function updateRunningTaskDurations() {
+  if (document.hidden) return;
+  const container = document.getElementById("ch-task-list");
+  if (!container || container.getClientRects().length === 0) return;
+  let hasRunning = false;
+  for (const task of taskQueue.tasks.values()) {
+    if (task.status === TaskStatus.RUNNING) {
+      hasRunning = true;
+      break;
+    }
+  }
+  if (!hasRunning) {
+    stopTaskDurationTimer();
+    return;
+  }
+  container.querySelectorAll(".st-chatu8-task-item").forEach((itemEl) => {
+    const taskId = itemEl.getAttribute("data-task-id");
+    if (!taskId) return;
+    const task = taskQueue.tasks.get(taskId);
+    if (!task || task.status !== TaskStatus.RUNNING) return;
+    const metaEl = itemEl.querySelector(".task-meta");
+    if (!metaEl) return;
+    const nextText = getTaskMetaText(task);
+    if (metaEl.textContent !== nextText) {
+      metaEl.textContent = nextText;
+    }
+  });
+}
+function syncTaskDurationTimer(tasks) {
+  const hasRunning = Array.isArray(tasks) && tasks.some((t) => t.status === TaskStatus.RUNNING);
+  if (hasRunning) {
+    if (taskDurationTimer === null) {
+      taskDurationTimer = setInterval(updateRunningTaskDurations, 1e3);
+    }
+  } else {
+    stopTaskDurationTimer();
+  }
+}
 function renderTaskList(tasks) {
   const container = document.getElementById("ch-task-list");
   if (!container) return;
@@ -95122,25 +95728,14 @@ function renderTaskList(tasks) {
   }
   const html = tasks.map((task) => {
     const icon = statusIcons[task.status] || "\u2753";
-    const statusText = statusTexts[task.status] || task.status;
-    const typeText = typeTexts[task.type] || task.type;
     const canCancel = task.status === TaskStatus.QUEUED || task.status === TaskStatus.RUNNING;
-    let durationText = "";
-    if (task.completedAt && (task.startedAt || task.createdAt)) {
-      const start = task.startedAt || task.createdAt;
-      const duration = ((task.completedAt - start) / 1e3).toFixed(1);
-      durationText = ` \xB7 \u8017\u65F6 ${duration}s`;
-    } else if (task.status === TaskStatus.RUNNING && (task.startedAt || task.createdAt)) {
-      const start = task.startedAt || task.createdAt;
-      const duration = ((Date.now() - start) / 1e3).toFixed(0);
-      durationText = ` \xB7 \u8FD0\u884C\u4E2D ${duration}s`;
-    }
+    const metaText = getTaskMetaText(task);
     return `
             <div class="st-chatu8-task-item" data-task-id="${task.id}">
                 <span class="task-icon">${icon}</span>
                 <span class="task-info">
                     <span class="task-name" title="${task.prompt || task.name}">${task.name}</span>
-                    <span class="task-meta">${typeText} \xB7 ${statusText}${durationText}</span>
+                    <span class="task-meta">${metaText}</span>
                 </span>
                 ${canCancel ? `<button class="task-cancel-btn" data-task-id="${task.id}" title="\u53D6\u6D88\u4EFB\u52A1">\u274C</button>` : ""}
             </div>
@@ -95294,6 +95889,7 @@ function initTaskManager(settingsModal) {
   taskQueue.subscribe((tasks) => {
     renderTaskList(tasks);
     updateStats(tasks);
+    syncTaskDurationTimer(tasks);
   });
   settingsModal.find("#ch-cancel-all-tasks").on("click", handleCancelAll);
   settingsModal.find("#ch-clear-completed").on("click", handleClearCompleted);
@@ -95304,6 +95900,7 @@ function updateTaskManagerView() {
   const tasks = taskQueue.getAllTasks();
   renderTaskList(tasks);
   updateStats(tasks);
+  syncTaskDurationTimer(tasks);
 }
 
 // utils/settings/log.js
@@ -117416,6 +118013,8 @@ var SettingsHelpText = {
 
 > \u26A0\uFE0F \u9700\u8981\u5148\u5728 **LLM** \u9875\u9762\u6B63\u786E\u586B\u5199 api_url\u3001api_key\u3001model\u3002`
   },
+  autoLLMMinLength: "\u81EA\u52A8 LLM \u751F\u56FE\u7684\u6700\u5C0F\u6B63\u6587\u5B57\u6570\uFF08\u5254\u9664 `<think>` \u7B49\u601D\u8003\u6807\u7B7E\u540E\u8BA1\u7B97\uFF0C\u9ED8\u8BA4 `500`\uFF1B\u8BBE\u4E3A `0` \u8868\u793A\u53EA\u8981\u6B63\u6587\u975E\u7A7A\u5373\u89E6\u53D1\uFF09",
+  autoLLMAllowFirstMessage: "\u5F00\u542F\u540E\uFF0C\u89D2\u8272\u5361\u5F00\u573A\u767D\uFF08`first_message`\uFF09\u6E32\u67D3\u65F6\u4E5F\u4F1A\u89E6\u53D1\u81EA\u52A8 LLM \u751F\u56FE\uFF08\u9ED8\u8BA4\u5173\u95ED\uFF09",
   imageGenInterval: {
     short: "\u8FDE\u7EED\u751F\u56FE\u4E4B\u95F4\u7684\u6700\u5C0F\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9632\u6B62\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41",
     long: `### \u751F\u56FE\u95F4\u9694\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09
@@ -118034,13 +118633,16 @@ init_runninghub();
 // utils/iframe/autoLLMClick.js
 init_config();
 init_promptReq();
+init_utils();
+init_imageInserter();
 init_debugLogger();
 
 
 
-var processedAutoLLMMessageIds = /* @__PURE__ */ new Set();
-var generationStartChatLength = 0;
-var generationStartSwipesLength = 0;
+var DEFAULT_AUTO_LLM_MIN_LENGTH = 500;
+var AUTO_LLM_BASE_ALLOWED_TYPES = /* @__PURE__ */ new Set(["normal", "swipe", "regenerate", "continue", "appendFinal"]);
+var processedAutoLLMKeys = /* @__PURE__ */ new Set();
+var autoLLMGenerationStopped = false;
 function isPluginEnabled2() {
   const scriptEnabled = extension_settings115[extensionName]?.scriptEnabled;
   const enabled = scriptEnabled === true || scriptEnabled === "true";
@@ -118065,22 +118667,131 @@ function isAutoLLMEnabled() {
   });
   return enabled;
 }
+function isAutoLLMFirstMessageAllowed() {
+  const val = extension_settings115[extensionName]?.autoLLMAllowFirstMessage;
+  return val === true || val === "true";
+}
+function getAutoLLMMinLength() {
+  const raw = extension_settings115[extensionName]?.autoLLMMinLength;
+  if (raw === void 0 || raw === null || raw === "") {
+    return DEFAULT_AUTO_LLM_MIN_LENGTH;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_AUTO_LLM_MIN_LENGTH;
+  }
+  return Math.floor(parsed);
+}
+function getAutoLLMBodyText(rawContent) {
+  if (typeof rawContent !== "string") return "";
+  return removeThinkingTags(rawContent).trim();
+}
+function buildAutoLLMDedupKey(messageId, msg, type) {
+  const swipeId = msg?.swipe_id ?? 0;
+  const genFinished = getMessageGenFinishedKey(msg);
+  const text = typeof msg?.mes === "string" ? msg.mes : "";
+  if (genFinished) {
+    return `${messageId}:${swipeId}:${genFinished}:${text.length}`;
+  }
+  return `${messageId}:${type || ""}:${swipeId}:${text.length}:${text.slice(0, 32)}:${text.slice(-32)}`;
+}
+function evaluateAutoLLMTrigger({ messageId, type, chat: chat4, streamSnapshot, generationStopped }) {
+  if (!isAutoLLMEnabled()) {
+    return { ok: false, reason: "disabled" };
+  }
+  const allowFirstMessage = isAutoLLMFirstMessageAllowed();
+  const isAllowedType = AUTO_LLM_BASE_ALLOWED_TYPES.has(type) || allowFirstMessage && type === "first_message";
+  if (!isAllowedType) {
+    return { ok: false, reason: "disallowed_type", type };
+  }
+  if (generationStopped) {
+    return { ok: false, reason: "generation_stopped" };
+  }
+  if (streamSnapshot?.isStopped) {
+    return { ok: false, reason: "stream_error" };
+  }
+  if (streamSnapshot?.isAborted) {
+    return { ok: false, reason: "stream_aborted" };
+  }
+  if (streamSnapshot?.hasToolCalls) {
+    return { ok: false, reason: "stream_tool_calls_intermediate" };
+  }
+  if (!Number.isInteger(messageId) || messageId < 0) {
+    return { ok: false, reason: "invalid_message_id", messageId };
+  }
+  const msg = chat4?.[messageId];
+  if (!msg) {
+    return { ok: false, reason: "message_missing", messageId };
+  }
+  if (msg.is_user === true || msg.is_system === true) {
+    return {
+      ok: false,
+      reason: "non_assistant_message",
+      messageId,
+      is_user: !!msg.is_user,
+      is_system: !!msg.is_system
+    };
+  }
+  const rawMes = msg.mes;
+  if (typeof rawMes !== "string" || !rawMes.trim() || rawMes.trim() === "...") {
+    return { ok: false, reason: "empty_or_placeholder", messageId };
+  }
+  const bodyText = getAutoLLMBodyText(rawMes);
+  const minLength = getAutoLLMMinLength();
+  if (bodyText.length <= minLength) {
+    return {
+      ok: false,
+      reason: "body_too_short",
+      messageId,
+      rawLength: rawMes.length,
+      bodyLength: bodyText.length,
+      minLength
+    };
+  }
+  const dedupKey = buildAutoLLMDedupKey(messageId, msg, type);
+  if (processedAutoLLMKeys.has(dedupKey)) {
+    return { ok: false, reason: "already_processed", messageId, dedupKey };
+  }
+  return {
+    ok: true,
+    dedupKey,
+    bodyText,
+    rawLength: rawMes.length,
+    bodyLength: bodyText.length,
+    minLength,
+    swipeId: msg.swipe_id ?? 0,
+    genFinishedKey: getMessageGenFinishedKey(msg)
+  };
+}
 async function findElement(messageId) {
   const timer = debugTimer("autoLLMClick.findElement", "\u67E5\u627E\u76EE\u6807\u5143\u7D20");
   const maxWaitMs = 1e3;
   const intervalMs = 50;
   const startTime = Date.now();
   while (Date.now() - startTime < maxWaitMs) {
-    const realMesText = document.querySelector(`div.mes[mesid="${messageId}"] .mes_text`);
-    if (realMesText) {
-      console.log("[st-chatu8] Found real mes_text element for messageId:", messageId, "in", Date.now() - startTime, "ms");
-      debugBranch("autoLLMClick.findElement", "\u627E\u5230\u771F\u5B9EDOM\u5143\u7D20", true, {
-        messageId,
-        \u8017\u65F6: Date.now() - startTime
-      });
-      debugElement("autoLLMClick.findElement", "\u771F\u5B9Emes_text\u5143\u7D20", realMesText);
-      timer.end("\u627E\u5230\u771F\u5B9E\u5143\u7D20");
-      return realMesText;
+    const mesEl = document.querySelector(`div.mes[mesid="${messageId}"]`);
+    if (mesEl) {
+      if (mesEl.getAttribute("is_user") === "true" || mesEl.getAttribute("is_system") === "true") {
+        console.log("[st-chatu8] Target DOM is non-assistant message, skipping. messageId:", messageId);
+        debugBranch("autoLLMClick.findElement", "\u76EE\u6807DOM\u4E3A\u975EAI\u697C\u5C42", false, {
+          messageId,
+          is_user: mesEl.getAttribute("is_user"),
+          is_system: mesEl.getAttribute("is_system")
+        });
+        timer.end("\u8DF3\u8FC7 - \u975EAI\u697C\u5C42");
+        return null;
+      }
+      const realMesText = mesEl.querySelector(".mes_text");
+      if (realMesText) {
+        console.log("[st-chatu8] Found real mes_text element for messageId:", messageId, "in", Date.now() - startTime, "ms");
+        debugBranch("autoLLMClick.findElement", "\u627E\u5230\u771F\u5B9EDOM\u5143\u7D20", true, {
+          messageId,
+          \u8017\u65F6: Date.now() - startTime
+        });
+        debugElement("autoLLMClick.findElement", "\u771F\u5B9Emes_text\u5143\u7D20", realMesText);
+        timer.end("\u627E\u5230\u771F\u5B9E\u5143\u7D20");
+        return realMesText;
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
@@ -118091,179 +118802,133 @@ async function findElement(messageId) {
   timer.end("\u672A\u627E\u5230\u5143\u7D20");
   return null;
 }
-eventSource45.on(event_types6.GENERATION_STARTED, (data) => {
-  console.log("[st-chatu8] GENERATION_STARTED data:", data);
+eventSource45.on(event_types6.GENERATION_STARTED || "generation_started", (type, _options, dryRun) => {
+  console.log("[st-chatu8] GENERATION_STARTED type:", type, "dryRun:", dryRun);
+  if (dryRun || type === "quiet" || type === "impersonate") {
+    return;
+  }
+  autoLLMGenerationStopped = false;
   debugStartSession("\u81EA\u52A8LLM\u56FE\u7247\u751F\u6210");
   debugLog("autoLLMClick.GENERATION_STARTED", "LLM\u751F\u6210\u5F00\u59CB\u4E8B\u4EF6\u89E6\u53D1", {
-    eventData: data
+    type,
+    dryRun: !!dryRun
   });
-  const context = getContext22();
-  const chat4 = context?.chat;
-  if (chat4 && chat4.length > 0) {
-    generationStartChatLength = chat4.length;
-    const lastMessage = chat4[generationStartChatLength - 1];
-    generationStartSwipesLength = lastMessage?.swipes?.length || 0;
-    processedAutoLLMMessageIds.delete(generationStartChatLength - 1);
-    if (typeof data === "number" && !isNaN(data) && data > 0) {
-      processedAutoLLMMessageIds.delete(data - 1);
-    }
-    console.log("[st-chatu8] Chat array length:", generationStartChatLength);
-    console.log("[st-chatu8] Last message swipes length:", generationStartSwipesLength);
-    debugLog("autoLLMClick.GENERATION_STARTED", "\u8BB0\u5F55\u751F\u6210\u5F00\u59CB\u65F6\u7684\u72B6\u6001\u5E76\u91CD\u7F6E\u5F53\u524D\u6D88\u606F\u9632\u91CD\u6807\u8BB0", {
-      chatLength: generationStartChatLength,
-      swipesLength: generationStartSwipesLength
-    });
-  } else {
-    generationStartChatLength = 0;
-    generationStartSwipesLength = 0;
-    console.log("[st-chatu8] Chat array is empty or not available");
-    debugBranch("autoLLMClick.GENERATION_STARTED", "Chat\u4E3A\u7A7A", true, {
-      chatExists: !!chat4,
-      chatLength: chat4?.length
-    });
-  }
 });
-eventSource45.on(event_types6.GENERATION_ENDED, async (data) => {
-  const timer = debugTimer("autoLLMClick.GENERATION_ENDED", "\u5904\u7406LLM\u751F\u6210\u7ED3\u675F\u4E8B\u4EF6");
-  console.log("[st-chatu8] GENERATION_ENDED data:", data);
-  console.log("[st-chatu8] Start chat length:", generationStartChatLength, "Start swipes length:", generationStartSwipesLength);
-  debugLog("autoLLMClick.GENERATION_ENDED", "LLM\u751F\u6210\u7ED3\u675F\u4E8B\u4EF6\u89E6\u53D1", {
-    eventData: data,
-    startChatLength: generationStartChatLength,
-    startSwipesLength: generationStartSwipesLength
-  });
+eventSource45.on(event_types6.GENERATION_STOPPED || "generation_stopped", () => {
+  autoLLMGenerationStopped = true;
+  console.log("[st-chatu8] GENERATION_STOPPED received, marking autoLLM generation as stopped");
+  debugLog("autoLLMClick.GENERATION_STOPPED", "\u68C0\u6D4B\u5230\u751F\u6210\u505C\u6B62\u4E8B\u4EF6");
+});
+eventSource45.on(event_types6.CHARACTER_MESSAGE_RENDERED || "character_message_rendered", async (messageId, type) => {
+  const streamProc = stScript.streamingProcessor;
+  const streamSnapshot = {
+    isStopped: streamProc?.isStopped === true,
+    isAborted: streamProc?.abortController?.signal?.aborted === true,
+    hasToolCalls: Array.isArray(streamProc?.toolCalls) && streamProc.toolCalls.length > 0
+  };
+  const stoppedSnapshot = autoLLMGenerationStopped;
+  const timer = debugTimer("autoLLMClick.CHARACTER_MESSAGE_RENDERED", "\u5904\u7406\u89D2\u8272\u6D88\u606F\u6E32\u67D3\u4E8B\u4EF6");
   const context = getContext22();
+  const initialChatId = context?.chatId;
   const chat4 = context?.chat;
-  const currentChatLength = chat4?.length || 0;
-  const currentLastMessage = chat4 && chat4.length > 0 ? chat4[chat4.length - 1] : null;
-  const currentSwipesLength = currentLastMessage?.swipes?.length || 0;
-  console.log("[st-chatu8] Current chat length:", currentChatLength, "Current swipes length:", currentSwipesLength);
-  debugLog("autoLLMClick.GENERATION_ENDED", "\u83B7\u53D6\u5F53\u524D\u72B6\u6001", {
-    currentChatLength,
-    currentSwipesLength
+  const parsedMessageId = typeof messageId === "number" ? messageId : Number(messageId);
+  const decision = evaluateAutoLLMTrigger({
+    messageId: parsedMessageId,
+    type,
+    chat: chat4,
+    streamSnapshot,
+    generationStopped: stoppedSnapshot
   });
-  const isChatIncreased = currentChatLength > generationStartChatLength;
-  const isSwipesIncreased = !isChatIncreased && currentSwipesLength > generationStartSwipesLength;
-  console.log("[st-chatu8] Chat increased:", isChatIncreased, "Swipes increased:", isSwipesIncreased);
-  debugBranch("autoLLMClick.GENERATION_ENDED", "Chat\u6216Swipes\u53D8\u5316\u68C0\u6D4B", isChatIncreased || isSwipesIncreased, {
-    isChatIncreased,
-    isSwipesIncreased,
-    chatDelta: currentChatLength - generationStartChatLength,
-    swipesDelta: currentSwipesLength - generationStartSwipesLength
+  debugLog("autoLLMClick.CHARACTER_MESSAGE_RENDERED", "\u51C6\u5165\u68C0\u67E5\u7ED3\u679C", {
+    messageId: parsedMessageId,
+    type,
+    streamSnapshot,
+    stoppedSnapshot,
+    decision: { ...decision, bodyText: void 0 }
   });
-  if (!isChatIncreased && !isSwipesIncreased) {
-    console.log("[st-chatu8] No chat or swipes increase detected, skipping");
-    debugLog("autoLLMClick.GENERATION_ENDED", "\u65E0\u53D8\u5316 - \u8DF3\u8FC7\u5904\u7406", {
-      \u539F\u56E0: "Chat\u548CSwipes\u5747\u672A\u589E\u52A0"
+  if (!decision.ok) {
+    console.log("[st-chatu8] autoLLM skipped:", decision.reason, {
+      messageId: parsedMessageId,
+      type,
+      bodyLength: decision.bodyLength,
+      minLength: decision.minLength
     });
-    timer.end("\u8DF3\u8FC7 - \u65E0\u53D8\u5316");
+    debugBranch("autoLLMClick.CHARACTER_MESSAGE_RENDERED", `\u8DF3\u8FC7 - ${decision.reason}`, false, {
+      messageId: parsedMessageId,
+      type,
+      rawLength: decision.rawLength,
+      bodyLength: decision.bodyLength,
+      minLength: decision.minLength
+    });
+    timer.end(`\u8DF3\u8FC7 - ${decision.reason}`);
     return;
   }
-  if (!isAutoLLMEnabled()) {
-    console.log("[st-chatu8] autoLLMImageGen is disabled, skipping");
-    debugBranch("autoLLMClick.GENERATION_ENDED", "\u81EA\u52A8LLM\u751F\u56FE\u672A\u542F\u7528", true, {
-      \u6761\u4EF6: "isAutoLLMEnabled()"
+  const el = await findElement(parsedMessageId);
+  if (!el) {
+    console.log("[st-chatu8] Element not found for messageId:", parsedMessageId, "- skipping");
+    debugBranch("autoLLMClick.CHARACTER_MESSAGE_RENDERED", "\u5143\u7D20\u67E5\u627E\u5931\u8D25", false, {
+      messageId: parsedMessageId,
+      \u539F\u56E0: "DOM\u5143\u7D20\u672A\u627E\u5230\u6216\u4E3A\u975EAI\u697C\u5C42"
     });
-    timer.end("\u8DF3\u8FC7 - \u529F\u80FD\u672A\u542F\u7528");
+    timer.end("\u8DF3\u8FC7 - \u5143\u7D20\u67E5\u627E\u5931\u8D25");
     return;
   }
-  let messageId = -1;
-  if (typeof data === "number" && !isNaN(data) && data > 0) {
-    messageId = data - 1;
-  } else if (chat4 && chat4.length > 0) {
-    messageId = chat4.length - 1;
+  const latestContext = getContext22();
+  const latestMsg = latestContext?.chat?.[parsedMessageId];
+  const latestTargetOk = latestContext?.chatId === initialChatId && latestMsg && latestMsg.is_user !== true && latestMsg.is_system !== true && (latestMsg.swipe_id ?? 0) === decision.swipeId && !autoLLMGenerationStopped && !processedAutoLLMKeys.has(decision.dedupKey);
+  if (!latestTargetOk) {
+    console.log("[st-chatu8] Target state changed while waiting for DOM, skipping autoLLM. messageId:", parsedMessageId);
+    timer.end("\u8DF3\u8FC7 - \u7B49\u5F85DOM\u671F\u95F4\u72B6\u6001\u5DF2\u53D8\u5316");
+    return;
   }
-  debugLog("autoLLMClick.GENERATION_ENDED", "\u8BA1\u7B97\u6D88\u606FID", {
-    eventData: data,
-    messageId
-  });
-  if (messageId >= 0) {
-    if (processedAutoLLMMessageIds.has(messageId)) {
-      console.log("[st-chatu8] Message ID already processed for autoLLM:", messageId, "- skipping");
-      timer.end("\u8DF3\u8FC7 - \u8BE5\u6D88\u606F\u5DF2\u89E6\u53D1\u8FC7\u81EA\u52A8LLM\u751F\u56FE");
-      return;
+  if (extension_settings115[extensionName]?.insertOriginalText !== "true") {
+    extension_settings115[extensionName].insertOriginalText = "true";
+    console.log(`[st-chatu8] Auto-enabled insertOriginalText due to body length > ${decision.minLength}`);
+    debugLog("autoLLMClick.CHARACTER_MESSAGE_RENDERED", "\u81EA\u52A8\u542F\u7528 insertOriginalText", {
+      \u539F\u56E0: `\u6B63\u6587\u957F\u5EA6 ${decision.bodyLength} > ${decision.minLength}`
+    });
+    const insertTextSwitch = document.getElementById("insertOriginalText");
+    if (insertTextSwitch) {
+      insertTextSwitch.checked = true;
     }
-    if (chat4 && chat4[messageId]) {
-      const messageContent = chat4[messageId].mes;
-      console.log("[st-chatu8] Message ID:", messageId);
-      console.log("[st-chatu8] Message content:", messageContent);
-      debugContent("autoLLMClick.GENERATION_ENDED", "\u6D88\u606F\u5185\u5BB9", messageContent, 300);
-      if (!messageContent || messageContent.length <= 500) {
-        console.log("[st-chatu8] Message content too short (<=500), skipping. Length:", messageContent?.length || 0);
-        debugBranch("autoLLMClick.GENERATION_ENDED", "\u6D88\u606F\u957F\u5EA6\u68C0\u67E5", false, {
-          \u6761\u4EF6: "messageContent.length > 500",
-          \u5B9E\u9645\u957F\u5EA6: messageContent?.length || 0,
-          \u8981\u6C42: "> 500"
-        });
-        timer.end("\u8DF3\u8FC7 - \u6D88\u606F\u8FC7\u77ED");
-        return;
-      }
-      debugBranch("autoLLMClick.GENERATION_ENDED", "\u6D88\u606F\u957F\u5EA6\u68C0\u67E5\u901A\u8FC7", true, {
-        \u6D88\u606F\u957F\u5EA6: messageContent.length
-      });
-      if (extension_settings115[extensionName]?.insertOriginalText !== "true") {
-        extension_settings115[extensionName].insertOriginalText = "true";
-        console.log("[st-chatu8] Auto-enabled insertOriginalText due to message length > 500");
-        debugLog("autoLLMClick.GENERATION_ENDED", "\u81EA\u52A8\u542F\u7528 insertOriginalText", {
-          \u539F\u56E0: "\u6D88\u606F\u957F\u5EA6 > 500"
-        });
-        const insertTextSwitch = document.getElementById("insertOriginalText");
-        if (insertTextSwitch) {
-          insertTextSwitch.checked = true;
-        }
-        try {
-          const { saveSettingsDebounced: saveSettingsDebounced75 } = await import("../../../../script.js");
-          saveSettingsDebounced75();
-        } catch (e) {
-          console.warn("[st-chatu8] Failed to save settings:", e);
-        }
-      }
-      const el = await findElement(messageId);
-      if (!el) {
-        console.log("[st-chatu8] Element not found for messageId:", messageId, "- skipping");
-        debugBranch("autoLLMClick.GENERATION_ENDED", "\u5143\u7D20\u67E5\u627E\u5931\u8D25", false, {
-          messageId,
-          \u539F\u56E0: "DOM\u5143\u7D20\u672A\u627E\u5230"
-        });
-        return;
-      }
-      console.log("[st-chatu8] Got element for messageId:", messageId, "isConnected:", el.isConnected);
-      debugElement("autoLLMClick.GENERATION_ENDED", "\u76EE\u6807\u5143\u7D20", el);
-      processedAutoLLMMessageIds.add(messageId);
-      try {
-        console.log("[st-chatu8] Triggering handlePromptRequest with gesture1 for messageId:", messageId);
-        debugMilestone("autoLLMClick.GENERATION_ENDED", "\u5F00\u59CB\u89E6\u53D1 handlePromptRequest");
-        debugLog("autoLLMClick.GENERATION_ENDED", "\u8C03\u7528 handlePromptRequest (\u81EA\u52A8\u89E6\u53D1\u6A21\u5F0F)", {
-          gestureId: "gesture1",
-          messageId,
-          elementConnected: el.isConnected,
-          source: "auto"
-        });
-        handlePromptRequest(el, "gesture1", { source: "auto", isAuto: true, skipDemandPopup: true });
-      } catch (error) {
-        console.error("[st-chatu8] handlePromptRequest failed:", error);
-        debugLog("autoLLMClick.GENERATION_ENDED", "handlePromptRequest \u8C03\u7528\u5931\u8D25", {
-          error: error.message
-        });
-      }
-    } else {
-      console.log("[st-chatu8] No message found for ID:", messageId);
-      debugBranch("autoLLMClick.GENERATION_ENDED", "\u6D88\u606F\u67E5\u627E", false, {
-        messageId,
-        chatExists: !!chat4,
-        \u539F\u56E0: "\u6D88\u606F\u4E0D\u5B58\u5728"
-      });
+    try {
+      const { saveSettingsDebounced: saveSettingsDebounced75 } = await import("../../../../script.js");
+      saveSettingsDebounced75();
+    } catch (e) {
+      console.warn("[st-chatu8] Failed to save settings:", e);
     }
-  } else {
-    debugBranch("autoLLMClick.GENERATION_ENDED", "messageId\u6709\u6548\u6027\u68C0\u67E5", false, {
-      messageId,
-      \u539F\u56E0: "messageId < 0"
+  }
+  processedAutoLLMKeys.add(decision.dedupKey);
+  try {
+    console.log("[st-chatu8] Triggering handlePromptRequest with gesture1 for messageId:", parsedMessageId, "type:", type);
+    debugMilestone("autoLLMClick.CHARACTER_MESSAGE_RENDERED", "\u5F00\u59CB\u89E6\u53D1 handlePromptRequest");
+    debugLog("autoLLMClick.CHARACTER_MESSAGE_RENDERED", "\u8C03\u7528 handlePromptRequest (\u81EA\u52A8\u89E6\u53D1\u6A21\u5F0F)", {
+      gestureId: "gesture1",
+      messageId: parsedMessageId,
+      type,
+      swipeId: decision.swipeId,
+      elementConnected: el.isConnected,
+      source: "auto"
+    });
+    handlePromptRequest(el, "gesture1", {
+      source: "auto",
+      isAuto: true,
+      skipDemandPopup: true,
+      expectedMessageId: parsedMessageId,
+      expectedSwipeId: decision.swipeId,
+      expectedGenFinished: decision.genFinishedKey
+    });
+  } catch (error) {
+    console.error("[st-chatu8] handlePromptRequest failed:", error);
+    debugLog("autoLLMClick.CHARACTER_MESSAGE_RENDERED", "handlePromptRequest \u8C03\u7528\u5931\u8D25", {
+      error: error.message
     });
   }
   timer.end("\u5904\u7406\u5B8C\u6210");
 });
-eventSource45.on(event_types6.CHAT_CHANGED, () => {
-  processedAutoLLMMessageIds.clear();
+eventSource45.on(event_types6.CHAT_CHANGED || "chat_id_changed", () => {
+  processedAutoLLMKeys.clear();
+  autoLLMGenerationStopped = false;
 });
 function initAutoLLMClick() {
   console.log("[st-chatu8] autoLLMClick module initialized");
@@ -118581,6 +119246,14 @@ async function initUI({ check_update: check_update2 }) {
       settings2.vibeJiuguanchucun = defaultSettings.vibeJiuguanchucun;
       saveSettingsDebounced73();
     }
+    if (settings2.autoLLMMinLength === void 0) {
+      settings2.autoLLMMinLength = defaultSettings.autoLLMMinLength;
+      saveSettingsDebounced73();
+    }
+    if (settings2.autoLLMAllowFirstMessage === void 0) {
+      settings2.autoLLMAllowFirstMessage = defaultSettings.autoLLMAllowFirstMessage;
+      saveSettingsDebounced73();
+    }
     if (!settings2.cacheStorageMigrated) {
       console.log("[UI] \u68C0\u6D4B\u5230\u672A\u8FC1\u79FB\u7684 cache \u6570\u636E\uFF0C\u5F00\u59CB\u8FC1\u79FB...");
       const result = await migrateCacheToDatabase();
@@ -118612,7 +119285,7 @@ async function initUI({ check_update: check_update2 }) {
       settings2.theme_id = "\u9ED8\u8BA4-\u767D\u5929";
     }
     applyTheme(settings2.themes[settings2.theme_id]);
-    const mainKeys = ["scriptEnabled", "helpTipsEnabled", "disablePluginToast", "newlineFixEnabled", "mode", "client", "displayMode", "heavyFrontendMode", "insertOriginalText", "dbclike", "collapseImage", "zidongdianji", "zidongdianji2", "longPressToEdit", "clickToPreview", "startTag", "endTag", "cache", "sdUrl", "st_chatu8_sd_auth", "comfyuiUrl", "comfyui_max_concurrency", "comfyui_timeout", "novelaiApi", "novelaisite", "novelaiOtherSite", "enableCloudQueue", "cloudQueueUrl", "cloudQueueGreeting", "showQueueGreeting", "novelaimode", "novelai_v5_effort", "novelai_sampler", "Schedule", "novelai_v5_schedule", "nai3Scale", "cfg_rescale", "AI_use_coords", "sm", "dyn", "nai3Variety", "nai3Deceisp", "sd_cwidth", "sd_cheight", "sd_csteps", "sd_cseed", "sdCfgScale", "restoreFaces", "novelai_lock_size", "novelai_width", "novelai_height", "novelai_steps", "novelai_seed", "nai3VibeTransfer", "enableVibeGroupTransfer", "randomVibeGroup", "normalizeRefStrength", "InformationExtracted", "ReferenceStrength", "nai3CharRef", "nai5PreciseCharRef", "nai3StylePerception", "comfyui_width", "comfyui_height", "comfyui_steps", "comfyui_seed", "cfg_comfyui", "worker", "ipa", "c_fenwei", "c_xijie", "c_quanzhong", "c_idquanzhong", "AQT_sd", "UCP_sd", "AQT_novelai", "UCP_novelai", "AQT_comfyui", "UCP_comfyui", "addFurryDataset", "sd_cupscale_factor", "sd_chires_fix", "sd_chires_steps", "sd_cdenoising_strength", "sd_cclip_skip", "sd_cadetailer", "worldBookEnabled", "ai_temperature", "ai_top_p", "ai_presence_penalty", "ai_frequency_penalty", "ai_stream", "ai_private", "ai_token", "vocabulary_search_startswith", "vocabulary_search_limit", "vocabulary_search_sort", "enablePregen", "autoLLMImageGen", "randomYushe", "aiAutonomousResolution", "videoChannel", "imageAlignment", "imageSizeScale", "imageGenInterval", "translation_system_prompt", "ai_test_system", "ai_test_user", "ai_test_output", "jiuguanchucun", "vibeJiuguanchucun", "convertToJpegStorage", "weilin_lora_fix"];
+    const mainKeys = ["scriptEnabled", "helpTipsEnabled", "disablePluginToast", "newlineFixEnabled", "mode", "client", "displayMode", "heavyFrontendMode", "insertOriginalText", "dbclike", "collapseImage", "zidongdianji", "zidongdianji2", "longPressToEdit", "clickToPreview", "startTag", "endTag", "cache", "sdUrl", "st_chatu8_sd_auth", "comfyuiUrl", "comfyui_max_concurrency", "comfyui_timeout", "novelaiApi", "novelaisite", "novelaiOtherSite", "enableCloudQueue", "cloudQueueUrl", "cloudQueueGreeting", "showQueueGreeting", "novelaimode", "novelai_v5_effort", "novelai_sampler", "Schedule", "novelai_v5_schedule", "nai3Scale", "cfg_rescale", "AI_use_coords", "sm", "dyn", "nai3Variety", "nai3Deceisp", "sd_cwidth", "sd_cheight", "sd_csteps", "sd_cseed", "sdCfgScale", "restoreFaces", "novelai_lock_size", "novelai_width", "novelai_height", "novelai_steps", "novelai_seed", "nai3VibeTransfer", "enableVibeGroupTransfer", "randomVibeGroup", "normalizeRefStrength", "InformationExtracted", "ReferenceStrength", "nai3CharRef", "nai5PreciseCharRef", "nai3StylePerception", "comfyui_width", "comfyui_height", "comfyui_steps", "comfyui_seed", "cfg_comfyui", "worker", "ipa", "c_fenwei", "c_xijie", "c_quanzhong", "c_idquanzhong", "AQT_sd", "UCP_sd", "AQT_novelai", "UCP_novelai", "AQT_comfyui", "UCP_comfyui", "addFurryDataset", "sd_cupscale_factor", "sd_chires_fix", "sd_chires_steps", "sd_cdenoising_strength", "sd_cclip_skip", "sd_cadetailer", "worldBookEnabled", "ai_temperature", "ai_top_p", "ai_presence_penalty", "ai_frequency_penalty", "ai_stream", "ai_private", "ai_token", "vocabulary_search_startswith", "vocabulary_search_limit", "vocabulary_search_sort", "enablePregen", "autoLLMImageGen", "autoLLMMinLength", "autoLLMAllowFirstMessage", "randomYushe", "aiAutonomousResolution", "videoChannel", "imageAlignment", "imageSizeScale", "imageGenInterval", "translation_system_prompt", "ai_test_system", "ai_test_user", "ai_test_output", "jiuguanchucun", "vibeJiuguanchucun", "convertToJpegStorage", "weilin_lora_fix"];
     mainKeys.forEach((key) => {
       const element = document.getElementById(key);
       if (element) {
@@ -119989,6 +120662,7 @@ async function initUI({ check_update: check_update2 }) {
 init_banana();
 init_runninghub();
 init_utils();
+init_iframe2();
 init_comfyui();
 init_newline_fix();
 
@@ -120590,6 +121264,7 @@ async function check_update(expectedDnaVersion = "") {
 }
 async function chenk() {
   if (checkSendBuClass()) {
+    mountCachedImagesInVisibleElements();
     return;
   }
   replaceWithcomfyui();

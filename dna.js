@@ -69,7 +69,7 @@
 import { eventSource, event_types, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 
-const DNA_VERSION = '3.1.8';
+const DNA_VERSION = '3.1.9';
 const MODULE = 'st-chatu8-dna';
 const CHATU8 = 'st-chatu8';
 const SHARED = '__shared__';
@@ -1680,13 +1680,14 @@ function batchPrompt(text, pack) {
     return lines.join('\n');
 }
 
-function buildContent(profile, sendOnly, omitClothes = false) {
+function buildContent(profile, sendOnly, omitClothes = false, omitEquip = false) {
     const lines = [];
     for (const k of tplFields()) {
         /* sendOnly：这条是发出去给 AI 看的，勾掉的字段就不带（复制档案走全量，不受影响）
            姓名被勾掉也不影响 AI 认人：档案块的标题本来就写着名字 */
         if (sendOnly && !sendFieldOn(k)) continue;
         if (omitClothes && /^(?:当前衣着[／/]装扮|当前衣着|衣着|服装|服装DNA|服装串|[上下]半身服装(?:串)?|服装提示词)$/i.test(k)) continue;
+        if (omitEquip && /^(?:武器装备DNA|武器装备)$/i.test(k)) continue;
         const v = String(profile[k] == null ? '' : profile[k]).trim();
         if (!v) continue;   /* 旧档案缺的新字段不占行 */
         lines.push(k + '：' + v);
@@ -5589,7 +5590,7 @@ function recordFloor(floor) {
 
 // 只识别图鉴中转书的逐人指令。首轮待定妆时还没有「衣柜已锁定」标志。
 function atlasWardrobe(promptText) {
-    const clothes = new Set(), standbyFaces = new Set();
+    const clothes = new Set(), equips = new Set(), standbyFaces = new Set();
     let mode = '', hasFace = false;
     for (const line of String(promptText || '').split(/\r?\n/)) {
         if (line.includes('【剧组造型与衣柜锁定令')) { mode = 'active'; continue; }
@@ -5607,30 +5608,39 @@ function atlasWardrobe(promptText) {
             (!instruction.includes('锁原装') && /@need_wardrobe_save=(?:swimsuit|erotic|lingerie_peek|theme:[a-z0-9_]+)\b/i.test(instruction))) {
             clothes.add(role);
         }
+        if (instruction.includes('【⚔️武器装备】')) {
+            equips.add(role);
+        }
     }
-    return { clothes, hasFace, standbyFaces };
+    return { clothes, equips, hasFace, standbyFaces };
 }
 
 function buildSendBlock(recs, promptText = '', sent = []) {
     if (!recs.length) return '';
-    const { clothes, hasFace, standbyFaces } = atlasWardrobe(promptText);
-    const entries = clothes.size ? currentEntries() : {};
+    const { clothes, equips, hasFace, standbyFaces } = atlasWardrobe(promptText);
+    const entries = (clothes.size || equips.size) ? currentEntries() : {};
     const counts = new Map();
     for (const r of recs) counts.set(r.base, (counts.get(r.base) || 0) + 1);
     const matchedStandbyFace = standbyFaces.size > 0 && recs.some((r) => {
         const name = retagName(r.name, '');
         return standbyFaces.has(name) || (standbyFaces.has(r.base) && counts.get(r.base) === 1);
     });
-    const header = hasFace || matchedStandbyFace || clothes.size
-        ? '【角色 DNA 档案】同名角色已锁定的皮套或本尊外貌、已锁定或待定妆的换装按本轮图鉴指令执行，相应部分不叠加原始外貌或服装。其余特征和未指定换装角色的服装严格遵循以下档案。'
+    const header = hasFace || matchedStandbyFace || clothes.size || equips.size
+        ? '【角色 DNA 档案】同名角色已锁定的皮套或本尊外貌、已锁定或待定妆的换装及武器装备按本轮图鉴指令执行，相应部分不叠加原始外貌、服装或武器装备。其余特征和未指定换装角色的服装严格遵循以下档案。'
         : '【以下角色已登记 DNA 档案，写这一段时必须严格照此设定，不得改写】';
     for (const r of recs) {
         const name = retagName(r.name, '');
         const change = clothes.has(name) || (clothes.has(r.base) && counts.get(r.base) === 1);
+        const changeEquip = equips.has(name) || (equips.has(r.base) && counts.get(r.base) === 1);
         const cameo = r.eggOnly ? '（本层正文未出场，此档案仅供本轮指定单人彩蛋番外使用，正片插图勿画该角色）\n' : '';
-        if (change && entries[r.name]) {
-            const body = buildContent(entries[r.name], true, true);
-            sent.push({ ...r, content: cameo + '本轮服装按图鉴衣柜指令执行。' + (body ? '\n' + body : '') });
+        if ((change || changeEquip) && entries[r.name]) {
+            const body = buildContent(entries[r.name], true, change, changeEquip);
+            const note = change && changeEquip
+                ? '本轮服装与武器装备按图鉴衣柜指令执行。'
+                : change
+                    ? '本轮服装按图鉴衣柜指令执行。'
+                    : '本轮武器装备按图鉴衣柜指令执行。';
+            sent.push({ ...r, content: cameo + note + (body ? '\n' + body : '') });
         } else sent.push(cameo ? { ...r, content: cameo + r.content } : r);
     }
     return header + '\n\n' +
